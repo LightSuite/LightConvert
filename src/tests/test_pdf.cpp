@@ -1,10 +1,12 @@
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 #include "deflate.h"
 #include "document_io.h"
 #include "files.h"
 #include "image.h"
+#include "jpeg_info.h"
 #include "pdf_pages.h"
 #include "test_util.h"
 
@@ -26,6 +28,26 @@ TEST_GROUP(pdf_pages)
     CHECK(pages(L"8-", 9) == "8 9 ");
     for (const wchar_t* bad : {L"0", L"4", L"2-4", L"3-2", L"x", L"1;2", L"-2", L"1,,2", L"99999999999999999999", L"1-2-3"})
         CHECK_MSG(pages(bad, 3) == "error", narrow(bad));
+
+    // The error shows the page as it was written, also when no number can hold it.
+    const auto error = [](const wchar_t* text) {
+        std::vector<int> p;
+        std::wstring e;
+        parse_pages(text, 3, &p, &e);
+        return e;
+    };
+    CHECK(error(L"1, 99999999999999999999") == L"Page 99999999999999999999 does not exist. The PDF has 3 pages");
+    CHECK(error(L"2 - 77") == L"Page 77 does not exist. The PDF has 3 pages");
+    CHECK(error(L"8-9") == L"Page 8 does not exist. The PDF has 3 pages");
+
+    // Only the kinds of JPEG that PDF readers know say how many bits they have.
+    uint8_t jpeg[] = {0xFF, 0xD8, 0xFF, 0xC0, 0, 11, 8, 0, 5, 0, 7, 1, 1, 0x11, 0, 0xFF, 0xD9};
+    for (const int kind : {0xC0, 0xC1, 0xC2, 0xC3, 0xC9, 0xCA}) {
+        JpegInfo info;
+        jpeg[3] = (uint8_t)kind;
+        read_jpeg_info(jpeg, sizeof jpeg, &info);
+        CHECK_MSG(info.width == 7 && info.bits == (kind <= 0xC2 ? 8 : 0), std::to_string(kind));
+    }
 }
 
 static Span span(const char* text, int style = 0, const char* link = "")
@@ -74,6 +96,7 @@ static std::string unpacked(const std::string& pdf)
             break;
         CHECK(inflate(pdf.data() + at + 2, size - 6, [&](const uint8_t* p, size_t n) { out.append((const char*)p, n); return true; }, 1 << 26) == InflateStatus::Ok);
         at += size;
+        out += '\f';
     }
     return out;
 }
@@ -145,6 +168,197 @@ TEST_GROUP(pdf_tables)
     CHECK(!make(d, narrow_page).empty());
 }
 
+static bool noted(const std::vector<std::wstring>& notes, const wchar_t* start)
+{
+    return std::any_of(notes.begin(), notes.end(), [&](const std::wstring& n) { return !n.compare(0, wcslen(start), start); });
+}
+
+TEST_GROUP(pdf_links)
+{
+    // An address is in the file once, whatever the number of its links.
+    Doc d;
+    std::vector<Span> spans;
+    for (int i = 0; i < 300; i++)
+        spans.push_back(span("word ", i % 2, "https://example.com/same"));
+    d.blocks.push_back(block(BlockKind::Paragraph, spans));
+    std::string pdf = make(d, Job());
+    CHECK(count(pdf, "/URI(https://example.com/same)") == 1 && count(pdf, "/Subtype/Link") > 5);
+
+    const std::string big = "https://example.com/" + std::string(100000, 'a');
+    for (Span& s : spans)
+        s.link = big;
+    d.blocks[0].spans = spans;
+    std::vector<std::wstring> notes;
+    pdf = make(d, Job(), &notes);
+    CHECK_MSG(pdf.size() < 200000 && noted(notes, L"Links with more than 4000"), std::to_string(pdf.size()));
+
+    // With both directions the area goes around all the letters.
+    d.blocks[0].spans = {span("\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D abcdefghijklmnop \xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D", 0, "https://example.com/")};
+    pdf = make(d, Job());
+    double left = 1e9, right = 0;
+    for (size_t at = 0; (at = pdf.find("/Rect[", at)) != std::string::npos; at++) {
+        double x0 = 0, y0 = 0, x1 = 0;
+        CHECK(sscanf(pdf.c_str() + at, "/Rect[%lf %lf %lf", &x0, &y0, &x1) == 3 && x1 > x0);
+        left = std::min(left, x0);
+        right = std::max(right, x1);
+    }
+    CHECK_MSG(right - left > 110 && right - left < 250, std::to_string(right - left));
+}
+
+TEST_GROUP(pdf_text)
+{
+    // A soft hyphen is drawn only where the line ends.
+    Doc d;
+    std::string text;
+    for (int i = 0; i < 40; i++)
+        text += "anti\xC2\xAD" "dis\xC2\xAD" "establish\xC2\xADment ";
+    d.blocks.push_back(block(BlockKind::Paragraph, {span(text.c_str())}));
+    CHECK(count(unpacked(make(d, Job())), "00AD>") >= 1);
+    d.blocks[0].spans[0].text = "anti\xC2\xAD" "dis";
+    CHECK(count(unpacked(make(d, Job())), "00AD>") == 0);
+
+    // A letter that no font has.
+    std::vector<std::wstring> notes;
+    d.blocks[0].spans[0].text = "a \xF3\xB1\x88\xB4";
+    make(d, Job(), &notes);
+    CHECK(notes.size() == 1);
+
+    // Each character of a group from right to left has its own text: shin with two points.
+    d.blocks[0].spans[0].text = "\xD7\xA9\xD6\xB8\xD7\x81";
+    const std::string inside = unpacked(make(d, Job()));
+    CHECK(count(inside, "FEFF05E9>") == 1 && count(inside, "FEFF05B8>") == 1 && count(inside, "FEFF05C1>") == 1);
+
+    // The disk is full, or the user stops.
+    std::wstring error;
+    CHECK(!write_doc_pdf(Job(), sample(), [](const uint8_t*, size_t) { return false; }, &notes, &error) && !error.empty());
+    std::atomic<bool> stop{true};
+    Job job;
+    job.cancel = &stop;
+    error.clear();
+    CHECK(!write_doc_pdf(job, sample(), [](const uint8_t*, size_t) { return true; }, &notes, &error) && !error.empty());
+}
+
+TEST_GROUP(pdf_images)
+{
+    static const uint8_t png[] = {
+        0x89, 'P', 'N', 'G', 13, 10, 26, 10, 0, 0, 0, 13, 'I', 'H', 'D', 'R', 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1F, 0x15, 0xC4, 0x89,
+        0, 0, 0, 13, 'I', 'D', 'A', 'T', 0x78, 0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0, 0x1F, 0, 5, 0, 1, 0xFF, 0x56, 0xC7, 0x2F, 0x0D,
+        0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xAE, 0x42, 0x60, 0x82};
+    Doc d;
+    d.images.resize(1);
+    d.images[0].mime = "image/png";
+    d.images[0].data.assign(png, png + sizeof png);
+    d.images[0].width = 200;
+    d.images[0].height = 300;
+    Span picture = span("alt");
+    picture.image = 0;
+
+    // A heading is never alone at the end of a page. The letter Q is only in the heading.
+    for (int lines = 14; lines < 30; lines++) {
+        d.blocks.assign((size_t)lines, block(BlockKind::Paragraph, {span("x")}));
+        d.blocks.push_back(block(BlockKind::Heading, {span("Q", 0, "https://example.com/")}));
+        d.blocks.back().level = 2;
+        d.blocks.push_back(block(BlockKind::Paragraph, {picture}));
+        const std::string inside = unpacked(make(d, Job()));
+        const size_t meaning = inside.find("><0051>"), image = inside.find(" Do");
+        CHECK(meaning != std::string::npos && meaning > 4 && image != std::string::npos);
+        if (meaning == std::string::npos || meaning <= 4 || image == std::string::npos)
+            break;
+        const size_t start = inside.rfind('\f', image) + 1; // of its page; 0 in the first one
+        CHECK_MSG(count(inside.substr(start, image - start), ("[<" + inside.substr(meaning - 4, 4) + ">]TJ").c_str()) == 1, std::to_string(lines));
+    }
+
+    std::vector<std::wstring> notes;
+    d.blocks = {block(BlockKind::Paragraph, {picture})};
+    CHECK(count(make(d, Job(), &notes), "/Subtype/Image") >= 1 && notes.empty());
+    d.images[0].width = INFINITY; // that size does not count
+    d.images[0].height = 1e30f;
+    CHECK(count(make(d, Job(), &notes), " Do") == 1 && notes.empty()); // a page this short is not compressed
+    d.images[0].data.resize(sizeof png - 12);
+    make(d, Job(), &notes);
+    CHECK(noted(notes, L"An image is incomplete"));
+
+    // So many parts and rows that nobody could read them.
+    Block t = block(BlockKind::Table, {});
+    t.rows.resize(60000);
+    t.rows[0].resize(20000);
+    for (TableCell& c : t.rows[0])
+        c.spans = {span("wide")};
+    d.blocks = {t};
+    std::wstring error;
+    CHECK(!write_doc_pdf(Job(), d, [](const uint8_t*, size_t) { return true; }, &notes, &error) && error.find(L"too many columns") != std::wstring::npos);
+}
+
+static void write_file(const std::wstring& path, const std::string& data)
+{
+    const HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    DWORD n = 0;
+    CHECK(h != INVALID_HANDLE_VALUE && WriteFile(h, data.data(), (DWORD)data.size(), &n, nullptr));
+    CloseHandle(h);
+}
+
+// Drawings inside drawings, ten times in each one: 2 KB that need hours.
+static std::string endless()
+{
+    std::string pdf = "%PDF-1.4\n", table = "xref\n0 14\n0000000000 65535 f \n";
+    const auto object = [&](int n, const std::string& body) {
+        char line[24];
+        snprintf(line, sizeof line, "%010u 00000 n \n", (unsigned)pdf.size());
+        table += line;
+        pdf += std::to_string(n) + " 0 obj\n" + body + "\nendobj\n";
+    };
+    const auto stream = [](const std::string& head, const std::string& data) {
+        return "<<" + head + "/Length " + std::to_string(data.size()) + ">>stream\n" + data + "\nendstream";
+    };
+    std::string ten;
+    for (int i = 0; i < 10; i++)
+        ten += "/F Do ";
+    object(1, "<</Type/Catalog/Pages 2 0 R>>");
+    object(2, "<</Type/Pages/Kids[3 0 R]/Count 1>>");
+    object(3, "<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]/Contents 4 0 R/Resources<</XObject<</F 5 0 R>>>>>>");
+    object(4, stream("", ten));
+    for (int i = 5; i < 13; i++)
+        object(i, stream("/Type/XObject/Subtype/Form/BBox[0 0 595 842]/Resources<</XObject<</F " + std::to_string(i + 1) + " 0 R>>>>", ten));
+    object(13, stream("/Type/XObject/Subtype/Form/BBox[0 0 595 842]", "0 0 m 500 700 l S 0 0 300 300 re f"));
+    const size_t at = pdf.size();
+    return pdf + table + "trailer<</Size 14/Root 1 0 R>>\nstartxref\n" + std::to_string(at) + "\n%%EOF\n";
+}
+
+TEST_GROUP(pdf_stop)
+{
+    Job job;
+    job.output_dir = test_folder();
+    job.input = job.output_dir + L"\\endless.pdf";
+    job.from = Fmt::Pdf;
+    job.to = Fmt::Png;
+    write_file(job.input, endless());
+    std::atomic<bool> stop{false};
+    job.cancel = &stop;
+    const HANDLE timer = CreateThread(nullptr, 0, [](void* s) -> DWORD {
+        Sleep(400);
+        ((std::atomic<bool>*)s)->store(true);
+        return 0;
+    }, &stop, 0, nullptr);
+    const ULONGLONG start = GetTickCount64();
+    Result r;
+    render_pdf(job, job.input, &r);
+    const ULONGLONG time = GetTickCount64() - start;
+    WaitForSingleObject(timer, INFINITE);
+    CloseHandle(timer);
+    CHECK_MSG(!r.ok && r.cancelled && time >= 390 && time < 2400, std::to_string(time) + " " + narrow(r.error));
+    WIN32_FIND_DATAW f;
+    HANDLE find = FindFirstFileW((job.output_dir + L"\\*~lc*").c_str(), &f);
+    CHECK(find == INVALID_HANDLE_VALUE);
+    if (find != INVALID_HANDLE_VALUE)
+        FindClose(find);
+
+    job.cancel = nullptr;
+    write_file(job.input, "%PDF-1.4\nnothing else");
+    r = Result();
+    render_pdf(job, job.input, &r);
+    CHECK(!r.ok && !r.cancelled && !r.error.empty() && r.files.empty());
+}
+
 TEST_GROUP(pdf_to_images)
 {
     Job job;
@@ -153,15 +367,18 @@ TEST_GROUP(pdf_to_images)
     job.from = Fmt::Pdf;
     job.to = Fmt::Png;
     job.options.dpi = 72;
-    const std::string pdf = make(sample(), job);
-    HANDLE h = CreateFileW(job.input.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
-    DWORD n = 0;
-    CHECK(h != INVALID_HANDLE_VALUE && WriteFile(h, pdf.data(), (DWORD)pdf.size(), &n, nullptr));
-    CloseHandle(h);
+    write_file(job.input, make(sample(), job));
 
+    double done = 0;
+    bool forward = true;
+    job.progress = [&](double d) {
+        forward = forward && d >= done && d <= 1;
+        done = d;
+    };
     Result r;
     render_pdf(job, job.input, &r);
     CHECK_MSG(r.ok && r.files.size() == 2, narrow(r.error));
+    CHECK(forward && done == 1);
     if (r.files.size() == 2) {
         CHECK(r.files[1] == job.output_dir + L"\\doc\\doc - page 2.png");
         ImageFile image;
