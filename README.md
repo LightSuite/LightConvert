@@ -118,4 +118,4 @@ Needs MinGW-w64 UCRT64 (`g++` and `windres`) in the `PATH`, for example the pack
 
 MIT. See [LICENSE](LICENSE). Part of [LightSuite](https://github.com/LightSuite).
 
-LightConvert has no third-party libraries inside. It uses the image, media, PDF and drawing components of Windows, and its `tar.exe` ([libarchive](https://www.libarchive.org)) to compress and decompress 7Z.
+The only code of others inside is [stb_vorbis](http://nothings.org/stb_vorbis/), by Sean Barrett and others (MIT or public domain), to read OGG. The rest uses the image, media, PDF and drawing components of Windows, and its `tar.exe` ([libarchive](https://www.libarchive.org)) to compress and decompress 7Z.
