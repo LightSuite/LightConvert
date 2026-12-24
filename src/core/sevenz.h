@@ -22,6 +22,7 @@ struct SevenData {
 struct SevenFile : SevenData {
     bool folder = false;
     bool special = false; // a link or the like, only for the reader
+    bool no_kind = false; // empty and of no kind of Unix: other programs write hard links like this
     std::string name;
     uint64_t time = 0;    // FILETIME, only for the writer
     uint32_t attributes = 0;

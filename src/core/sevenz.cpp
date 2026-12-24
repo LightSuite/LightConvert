@@ -374,6 +374,7 @@ bool read_7z_header(const std::string& header, SevenHeader* h)
                 const uint32_t kind = f.attributes & 0x8000 ? f.attributes >> 28 : 0;
                 f.folder = f.folder || kind == 4 || (!kind && f.attributes & 0x10);
                 f.special = (kind && kind != 4 && kind != 8) || f.attributes & 0x400; // 0x400 is a link of Windows
+                f.no_kind = !kind && f.attributes & 0x8000 && !f.folder && !f.size;
             }
     }
     return next == streams.size();

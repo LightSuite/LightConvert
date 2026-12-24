@@ -707,7 +707,7 @@ public:
             return false;
         // The names of a small file can expand to gigabytes.
         memory_ += e.name.size();
-        if (memory_ > 512 << 20 || std::count(e.name.begin(), e.name.end(), '/') > 255)
+        if (memory_ > 512 << 20 || std::count_if(e.name.begin(), e.name.end(), [](char c) { return c == '/' || c == '\\'; }) > 255)
             return fail(L"The names inside are too long or have too many folders one inside another, so the file was not converted");
         if (list) {
             add_row(e);
@@ -1139,9 +1139,16 @@ struct SevenTemp {
 // Runs tar.exe over a 7z file and reads the tar that it writes. It decides by itself what the
 // file is, so a 7z that is also a tar or an ISO gives something else, and it fills what it could
 // not read with zeros without saying it. So nothing is good until it is what the header says.
-// The names are numbers when the file has them in the place of the real ones.
-static bool read_with_tar(const Job& job, TarTool& tool, HANDLE file, const SevenHeader& h, bool numbers, TarReader& tar)
+// The names are numbers when the file has them in the place of the real ones. It leaves out hard
+// links, that go to skipped.
+static bool read_with_tar(const Job& job, TarTool& tool, HANDLE file, const SevenHeader& h, bool numbers, TarReader& tar, size_t* skipped)
 {
+    // The header of a 7z that is also a tar can say whatever the tar has inside.
+    uint8_t first[512];
+    DWORD got = 0;
+    const LARGE_INTEGER zero = {};
+    if (!ReadFile(file, first, sizeof first, &got, nullptr) || !SetFilePointerEx(file, zero, nullptr, FILE_BEGIN) || (got == sizeof first && is_tar_header(first)))
+        return false;
     size_t given = 0;
     uint64_t done = 0;
     uint32_t crc = 0;
@@ -1149,13 +1156,16 @@ static bool read_with_tar(const Job& job, TarTool& tool, HANDLE file, const Seve
     const auto data = std::move(tar.on_data);
     const auto end = std::move(tar.on_end);
     tar.on_entry = [&](ArchiveEntry& e) {
+        const auto bare = [](const std::string& s) { return s.substr(0, s.size() - (!s.empty() && s.back() == '/')); };
+        const auto same_name = [&] { return bare(e.name) == (numbers ? std::to_string(given) : bare(h.files[given].name)); };
+        for (; given < h.files.size() && h.files[given].no_kind && !same_name(); given++)
+            ++*skipped;
         if (given == h.files.size())
             return false;
         const SevenFile& f = h.files[given];
-        const auto bare = [](const std::string& s) { return s.substr(0, s.size() - (!s.empty() && s.back() == '/')); };
         // Links come without data.
         const bool good = e.kind == ArchiveEntry::Link || e.kind == ArchiveEntry::Other ? f.special : (e.kind == ArchiveEntry::Folder) == f.folder && e.size == f.size;
-        if (!good || bare(e.name) != (numbers ? std::to_string(given) : bare(f.name)))
+        if (!good || !same_name())
             return false;
         given++;
         crc = 0;
@@ -1177,6 +1187,8 @@ static bool read_with_tar(const Job& job, TarTool& tool, HANDLE file, const Seve
     while (const size_t n = run.read(buf.get(), 1 << 18))
         if (!tar.feed(buf.get(), n))
             return false;
+    for (; given < h.files.size() && h.files[given].no_kind; given++)
+        ++*skipped;
     return run.finish() && tar.ended() && !tar.extra && given == h.files.size();
 }
 
@@ -1198,6 +1210,7 @@ static bool read_7z(const Job& job, const InputFile& in, Flow& flow, TarTool& to
     const auto blame = [&] { return !flow.error.empty() || job.cancelled() ? false : flow.fail(tool.works() ? L"The file is damaged, or it uses a compression that Windows does not know" : need_text(Need::Tar)); };
 
     SevenHeader h;
+    size_t skipped = 0;
     for (int depth = 0;; depth++) {
         if (!read_7z_header(header, &h))
             return h.too_many ? flow.too_many() : flow.damaged();
@@ -1223,7 +1236,7 @@ static bool read_7z(const Job& job, const InputFile& in, Flow& flow, TarTool& to
             return true;
         };
         tar.on_end = [] { return true; };
-        if (!read_with_tar(job, tool, temp.file.h, h, false, tar))
+        if (!read_with_tar(job, tool, temp.file.h, h, false, tar, &skipped))
             return blame();
         header = std::move(next);
     }
@@ -1245,8 +1258,10 @@ static bool read_7z(const Job& job, const InputFile& in, Flow& flow, TarTool& to
     }
     TarReader tar;
     connect(tar, flow);
-    if (!read_with_tar(job, tool, h.plain_names ? direct.h : temp.file.h, h, !h.plain_names, tar))
+    if (!read_with_tar(job, tool, h.plain_names ? direct.h : temp.file.h, h, !h.plain_names, tar, &skipped))
         return blame();
+    if (skipped)
+        result->note(L"Hard links skipped, because Windows cannot read them: " + std::to_wstring(skipped));
     for (const SevenFile& f : h.files)
         if (f.size && !f.has_crc)
             result->note(L"The 7Z has no checksums, so it is not possible to know if it is damaged");

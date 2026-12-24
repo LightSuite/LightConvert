@@ -1,3 +1,5 @@
+#include <algorithm>
+
 #include <cstring>
 #include <map>
 
@@ -352,6 +354,9 @@ TEST_GROUP(archive_attacks)
     for (int i = 0; i < 255; i++)
         deep = "a/" + deep;
     CHECK(run(make_tar(deep, "x"), Fmt::Tar, Fmt::Zip).ok && read_zip(made) == Files({{deep, "x"}}));
+    std::string back = deep;
+    std::replace(back.begin(), back.end(), '/', '\\');
+    CHECK(run(make_tar(back, "x"), Fmt::Tar, Fmt::Zip).ok && !run(make_tar("a\\" + back, "x"), Fmt::Tar, Fmt::Zip).ok);
     CHECK(!run(make_tar("a/" + deep, "x"), Fmt::Tar, Fmt::Zip).ok && !run(make_gzip(make_tar("a/" + deep, "x")), Fmt::Tgz, Fmt::Csv).ok);
     CHECK(run(make_tar("\x1B[31m\xC2\x9B\xE2\x80\xAE\xC3\xB1", "x"), Fmt::Tar, Fmt::Csv).ok);
     Buffer list;
@@ -396,7 +401,8 @@ TEST_GROUP(archive_attacks)
     CHECK(read_zip(made) == Files({{"a.txt", good}}));
     CHECK(run(make_seven(good, 0, "", true), Fmt::SevenZ, Fmt::Zip).ok && read_zip(made) == Files({{"a.txt", good}}));
     CHECK(!run(make_seven(good, 1), Fmt::SevenZ, Fmt::Zip).ok && !run(make_seven(good, 1, "", true), Fmt::SevenZ, Fmt::Zip).ok && !run(make_seven(good, 1), Fmt::SevenZ, Fmt::Csv).ok);
-    // The start of a 7z is also a good name for a tar, and tar.exe prefers the tar.
+    // The start of a 7z is also a good name for a tar, and tar.exe prefers the tar. Never, also
+    // when the tar has what the 7z says.
     const std::pair<const char*, std::string> others[] = {{"evil.txt", good}, {"a.txt", good + "!"}, {"a.txt", std::string(good.size(), 'x')}, {"a.txt/", ""}, {"a.txt", good}};
     for (const auto& o : others) {
         const std::string other = make_tar(o.first, o.second, 1); // the date makes the first block a pax header
@@ -406,7 +412,6 @@ TEST_GROUP(archive_attacks)
         for (int i = 0; i < 512; i++)
             sum += (uint8_t)both[i];
         snprintf(&both[148], 8, "%06o", sum);
-        CHECK(run(both, Fmt::SevenZ, Fmt::Zip).ok == (&o == &others[4]));
-        CHECK(made.empty() || read_zip(made) == Files({{"a.txt", good}}));
+        CHECK(!run(both, Fmt::SevenZ, Fmt::Zip).ok);
     }
 }
