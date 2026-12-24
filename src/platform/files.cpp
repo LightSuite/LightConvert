@@ -246,9 +246,8 @@ bool place_result(std::vector<std::wstring>* files, const std::wstring& folder, 
     if (!make_folder(folder))
         return failed();
     if (files->size() == 1) {
-        const std::wstring name = file_name((*files)[0]);
-        const size_t dot = name.rfind(L'.');
-        if (!move_anywhere((*files)[0], folder, stem, dot == std::wstring::npos ? L"" : name.substr(dot + 1), &to))
+        const std::wstring name = file_name((*files)[0]), base = file_stem(name); // "a.tar.gz" keeps both parts
+        if (!move_anywhere((*files)[0], folder, stem, name.size() > base.size() ? name.substr(base.size() + 1) : L"", &to))
             return failed();
         (*files)[0] = to;
         return true;

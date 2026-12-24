@@ -340,13 +340,13 @@ void App::card_view(Ui& ui, const RECT& r, Source& s, Card& c)
                 c->automatic = false;
                 start(*s, *c);
             }
-        });
+        }, true, (c.state == Card::Failed ? L"Try again with " : L"Convert to ") + ext);
     } else if (c.saved && !c.saving) {
         const std::wstring file = c.result.files[0];
         ui.button(control_id("show", id), main, icon::Check, L"Saved. Show", Look::Normal, [this, file] { show_in_folder(file); }, true, L"Saved. Show in its folder");
     } else {
         ui.button(control_id("save", id), main, nullptr, c.saving ? L"Saving..." : L"Save", st.hover || ui.hover == control_id("save", id) ? Look::Accent : Look::Normal,
-                  [this, source_id, id] { save(source_id, id, L"", L""); }, !c.saving);
+                  [this, source_id, id] { save(source_id, id, L"", L""); }, !c.saving, L"Save " + ext);
     }
     ui.button(control_id("options", id), more, icon::Options, L"", Look::Normal, [this, id] {
         detail_ = id;
