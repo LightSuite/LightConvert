@@ -1,0 +1,385 @@
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstring>
+
+#include "engines.h"
+#include "files.h"
+#include "gif_writer.h"
+#include "image.h"
+#include "mp4_edits.h"
+#include "ogg.h"
+#include "pcm.h"
+#include "pixels.h"
+#include "resample.h"
+#include "routes.h"
+#include "song_tags.h"
+#include "test_util.h"
+
+static std::string le(uint64_t v, int n)
+{
+    std::string s;
+    for (; n--; v >>= 8)
+        s += (char)v;
+    return s;
+}
+static std::string be(uint64_t v, int n)
+{
+    std::string s = le(v, n);
+    std::reverse(s.begin(), s.end());
+    return s;
+}
+static std::string box(const char* name, const std::string& body) { return be(body.size() + 8, 4) + name + body; }
+
+static ReadAt reader(const std::string& s)
+{
+    return [&s](uint64_t at, void* to, size_t n) {
+        if (at > s.size() || n > s.size() - at)
+            return false;
+        memcpy(to, s.data() + at, n);
+        return true;
+    };
+}
+
+// Calls f with the data cut at every length and with each byte changed.
+template <class F> static void damage(const std::string& good, F f)
+{
+    for (size_t n = 0; n < good.size(); n++)
+        f(good.substr(0, n));
+    for (size_t n = 0; n < good.size(); n++)
+        for (const int x : {0xFF, 0x80, 0x01}) {
+            std::string s = good;
+            s[n] = (char)(s[n] ^ x);
+            f(s);
+        }
+}
+
+static const int kRate = 44100;
+
+// Two channels of 16 bits with a tone.
+static std::string tone_wav(int frames)
+{
+    std::string d;
+    for (int i = 0; i < frames; i++) {
+        const int v = (int)std::lround(std::sin(i * 0.0627) * 12000);
+        d += le((uint16_t)v, 2) + le((uint16_t)-v, 2);
+    }
+    return "RIFF" + le(36 + d.size(), 4) + "WAVEfmt " + le(16, 4) + le(1, 2) + le(2, 2) + le(kRate, 4) + le(kRate * 4, 4) + le(4, 2) + le(16, 2) + "data" + le(d.size(), 4) + d;
+}
+
+TEST_GROUP(media_pcm)
+{
+    const std::string wav = tone_wav(50);
+    PcmLayout l;
+    CHECK(parse_wav(reader(wav), wav.size(), &l) == PcmStatus::Ok && l.channels == 2 && l.rate == kRate && l.bits == 16 && l.data == 44 && l.frames == 50);
+    // 44100 as a number of 80 bits.
+    const std::string rate("\x40\x0E\xAC\x44\0\0\0\0\0\0", 10);
+    const std::string aiff = "FORM" + be(4 + 26 + 8 + 8 + 12, 4) + "AIFFCOMM" + be(18, 4) + be(2, 2) + be(3, 4) + be(16, 2) + rate + "SSND" + be(20, 4) + be(0, 8) + be(0x4000C000, 4) + be(0x7FFF8000, 4) + be(0, 4);
+    CHECK(parse_aiff(reader(aiff), aiff.size(), &l) == PcmStatus::Ok && l.channels == 2 && l.rate == 44100 && l.big_endian && l.frames == 3);
+    float f[6] = {};
+    pcm_to_float(l, (const uint8_t*)aiff.data() + l.data, 6, f);
+    CHECK(f[0] == 0.5f && f[1] == -0.5f && f[3] == -1.f && f[5] == 0.f);
+    uint8_t back[12];
+    float_to_pcm(f, 6, 16, back);
+    CHECK(back[1] == 0x40 && back[3] == 0xC0 && back[7] == 0x80);
+    const float loud[2] = {3.f, -3.f};
+    float_to_pcm(loud, 2, 16, back);
+    CHECK(back[0] == 0xFF && back[1] == 0x7F && back[2] == 0 && back[3] == 0x80);
+    for (const std::string& s : {wav, aiff})
+        damage(s, [&](const std::string& bad) {
+            PcmLayout x;
+            if (parse_wav(reader(bad), bad.size(), &x) == PcmStatus::Ok || parse_aiff(reader(bad), bad.size(), &x) == PcmStatus::Ok)
+                if (x.frame_bytes() < 1 || x.data + x.frames * x.frame_bytes() > bad.size())
+                    CHECK(!"sound outside the file");
+        });
+}
+
+TEST_GROUP(media_resample)
+{
+    // A tone keeps its shape and its place at another rate, whatever the size of the blocks.
+    for (const int to : {48000, 22050, 44100 * 2}) {
+        Resampler r(kRate, to, 1);
+        std::vector<float> in(4410), out;
+        for (size_t i = 0; i < in.size(); i++)
+            in[i] = (float)std::sin(i * 6.283185307 * 1000 / kRate);
+        for (size_t at = 0, n = 1; at < in.size(); at += n, n = std::min(in.size() - at, n * 3 + 1))
+            r.push(&in[at], std::min(n, in.size() - at), &out);
+        r.finish(&out);
+        CHECK(std::abs((int)out.size() - to / 10) <= 1);
+        double worst = 0;
+        for (size_t i = out.size() / 4; i < out.size() * 3 / 4; i++)
+            worst = std::max(worst, std::fabs(out[i] - std::sin(i * 6.283185307 * 1000 / to)));
+        CHECK_MSG(worst < 0.002, std::to_string(worst));
+    }
+    std::vector<float> out;
+    const float six[6] = {0.5f, 0.5f, 0, 1.f, 0, 0};
+    mix_channels(six, 1, 6, 0, 2, &out);
+    CHECK(out.size() == 2 && out[0] == out[1] && out[0] > 0.1f && out[0] < 0.5f);
+}
+
+static std::string ogg_page(int flags, int64_t granule, int number, const std::string& packet)
+{
+    std::string lacing;
+    for (size_t left = packet.size();; left -= 255) {
+        lacing += (char)std::min<size_t>(left, 255);
+        if (left < 255)
+            break;
+    }
+    return std::string("OggS", 4) + '\0' + (char)flags + le((uint64_t)granule, 8) + le(7, 4) + le((uint64_t)number, 4) + le(0, 4) + (char)lacing.size() + lacing + packet;
+}
+
+TEST_GROUP(media_ogg)
+{
+    const std::string head = "OpusHead" + le(1, 1) + le(2, 1) + le(312, 2) + le(48000, 4) + le(0, 2) + le(0, 1);
+    OpusHeader h;
+    CHECK(parse_opus_header((const uint8_t*)head.data(), head.size(), &h) && h.channels == 2 && h.skip == 312 && h.family == 0);
+    const uint8_t celt[2] = {0xFC, 0}, two[2] = {0xFD, 0};
+    CHECK(opus_packet_samples(celt, 2) == 960 && opus_packet_samples(two, 2) == 1920 && !opus_packet_samples(celt, 0));
+    const std::string file = ogg_page(2, 0, 0, head) + ogg_page(0, 960, 1, std::string(600, 'a')) + ogg_page(4, 1920, 2, "bc");
+    OggReader r((const uint8_t*)file.data(), file.size());
+    OggPacket p;
+    CHECK(r.next(&p) && p.data.size() == head.size());
+    CHECK(r.next(&p) && p.data.size() == 600 && p.granule == 960);
+    CHECK(r.next(&p) && p.data.size() == 2 && p.last && !r.next(&p));
+    CHECK(r.last_granule() == 1920 && !r.chained());
+    damage(file, [&](const std::string& bad) {
+        OggReader x((const uint8_t*)bad.data(), bad.size());
+        OggPacket q;
+        OpusHeader y;
+        int n = 0;
+        while (x.next(&q) && n < 100) {
+            parse_opus_header(q.data.data(), q.data.size(), &y);
+            opus_packet_samples(q.data.data(), q.data.size());
+            n++;
+        }
+        int64_t start = 0;
+        x.skip_to(1000, &start);
+        if (n >= 100)
+            CHECK(!"it never ends");
+    });
+}
+
+TEST_GROUP(media_tags)
+{
+    const std::string png = std::string("\x89PNG\r\n\x1A\n", 8) + "data";
+    const std::string frame_title = "TIT2" + be(6, 4) + le(0, 2) + '\3' + "Title";
+    const std::string picture = std::string(1, '\0') + "image/png" + '\0' + '\3' + '\0' + png;
+    const std::string body = frame_title + "APIC" + be(picture.size(), 4) + le(0, 2) + picture;
+    const std::string id3 = std::string("ID3\3\0\0\0\0\0", 9) + (char)body.size() + body;
+    Tags t;
+    CHECK(parse_id3((const uint8_t*)id3.data(), id3.size(), &t) && t.title == "Title" && t.cover == png);
+    const std::string vorbis = le(1, 4) + "x" + le(2, 4) + le(8, 4) + "TITLE=Hi" + le(10, 4) + "artist=You";
+    Tags v;
+    CHECK(parse_vorbis_comment((const uint8_t*)vorbis.data(), vorbis.size(), &v) && v.title == "Hi" && v.artist == "You");
+    // What is written in a WAV can be read.
+    const std::string wav = tone_wav(3) + wav_info(v);
+    Tags w;
+    read_chunk_tags(reader(wav), wav.size(), false, &w);
+    CHECK(w.title == "Hi" && w.artist == "You" && w.album.empty());
+    CHECK(flac_picture(png).size() == 4 + 32 + 9 + png.size() && flac_picture(png)[0] == 6);
+    for (const std::string& s : {id3, vorbis, wav})
+        damage(s, [&](const std::string& bad) {
+            Tags x;
+            parse_id3((const uint8_t*)bad.data(), bad.size(), &x);
+            parse_vorbis_comment((const uint8_t*)bad.data(), bad.size(), &x);
+            read_chunk_tags(reader(bad), bad.size(), false, &x);
+            read_chunk_tags(reader(bad), bad.size(), true, &x);
+        });
+}
+
+static std::string test_moov(const std::string& edits, const std::string& delays)
+{
+    const auto time = [](int scale, int length) { return be(0, 12) + be((uint64_t)scale, 4) + be((uint64_t)length, 4) + be(0, 4); };
+    const std::string table = box("minf", box("stbl", delays));
+    const std::string video = box("trak", edits + box("mdia", box("mdhd", time(15360, 76800)) + box("hdlr", be(0, 8) + "vide" + be(0, 12)) + table));
+    const std::string audio = box("trak", box("mdia", box("mdhd", time(48000, 240000)) + box("hdlr", be(0, 8) + "soun" + be(0, 12))));
+    return box("moov", box("mvhd", time(1000, 5000)) + video + audio);
+}
+
+TEST_GROUP(media_mp4_edits)
+{
+    const auto entry = [](uint32_t length, uint32_t from) { return be(length, 4) + be(from, 4) + be(0x10000, 4); };
+    const std::string wait = box("edts", box("elst", be(0, 4) + be(2, 4) + entry(700, 0xFFFFFFFF) + entry(5000, 0)));
+    const std::string file = box("ftyp", "isom") + test_moov(wait, "") + box("mdat", "x");
+    Mp4Edits e = read_mp4_edits(reader(file), file.size());
+    CHECK(e.video == -0.7 && e.audio == 0);
+    // The lists that are written say the same when they are read, and the delay is added.
+    std::string moov = test_moov("", box("ctts", be(0, 4) + be(1, 4) + be(150, 4) + be(1024, 4)));
+    CHECK(add_mp4_edits(&moov, {0, 0.25}));
+    e = read_mp4_edits(reader(moov), moov.size());
+    CHECK(std::fabs(e.video - 1024 / 15360.0) < 1e-6 && std::fabs(e.audio - 0.25) < 1e-6);
+    damage(file, [&](const std::string& bad) {
+        read_mp4_edits(reader(bad), bad.size());
+        std::string m = bad.size() > 12 ? bad.substr(12) : bad;
+        add_mp4_edits(&m, {0.1, -0.1});
+    });
+}
+
+TEST_GROUP(media_pixels)
+{
+    // Colors come back after going to NV12, in both systems.
+    const uint8_t colors[4][3] = {{40, 90, 200}, {200, 60, 30}, {128, 128, 128}, {20, 180, 60}};
+    for (const bool bt709 : {false, true})
+        for (const auto& c : colors) {
+            uint8_t in[64], y[24], uv[32], out[64];
+            for (int i = 0; i < 16; i++) {
+                memcpy(in + i * 4, c, 3);
+                in[i * 4 + 3] = 255;
+            }
+            bgra_to_nv12(in, 16, 4, 4, !bt709, y, y + 16, 4);
+            change_matrix(y, y + 16, 4, 4, 4, bt709);
+            for (int i = 0; i < 16; i++)
+                memcpy(uv + i * 2, y + 16, 2);
+            YuvColor color;
+            color.bt709 = bt709;
+            yuv_to_bgra(y, 4, uv, 8, 4, 4, color, out, 16);
+            CHECK(abs(out[0] - c[0]) < 5 && abs(out[1] - c[1]) < 5 && abs(out[2] - c[2]) < 5);
+        }
+    // A flat picture is still flat with any size, also the ones that are smaller than the filter.
+    PlaneScaler s;
+    for (const int from : {1, 3, 8, 50})
+        for (const int to : {2, 7, 90})
+            for (const int channels : {1, 2, 4}) {
+                std::vector<uint8_t> a((size_t)from * from * channels, 77), b((size_t)to * to * channels);
+                s.scale(a.data(), from * channels, from, from, channels, b.data(), to * channels, to, to);
+                CHECK(std::count(b.begin(), b.end(), 77) == (ptrdiff_t)b.size());
+            }
+    const uint8_t p[6] = {1, 2, 3, 4, 5, 6}; // 3 x 2
+    uint8_t t[6];
+    rotate_plane(p, 3, 3, 2, 1, t, 2, 90);
+    CHECK(!memcmp(t, "\4\1\5\2\6\3", 6));
+    rotate_plane(p, 3, 3, 2, 1, t, 3, 180);
+    CHECK(!memcmp(t, "\6\5\4\3\2\1", 6));
+    rotate_plane(p, 3, 3, 2, 1, t, 2, 270);
+    CHECK(!memcmp(t, "\3\6\2\5\1\4", 6));
+}
+
+static bool save(const std::wstring& path, const std::string& data)
+{
+    const HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    DWORD n = 0;
+    const bool ok = h != INVALID_HANDLE_VALUE && WriteFile(h, data.data(), (DWORD)data.size(), &n, nullptr);
+    CloseHandle(h);
+    return ok;
+}
+
+static Result run(const std::wstring& input, Fmt from, Fmt to, const Options& o = {}, const std::atomic<bool>* cancel = nullptr)
+{
+    Job j;
+    j.input = input;
+    j.output_dir = input.substr(0, input.rfind(L'\\')) + L"\\out";
+    j.from = from;
+    j.to = to;
+    j.options = o;
+    j.cancel = cancel;
+    return convert(j);
+}
+
+// Frames of a WAV file, and how many samples are far from the tone, moved by some frames.
+static uint64_t wav_frames(const std::wstring& path, int first, double limit, int* wrong)
+{
+    Buffer b;
+    std::wstring error;
+    PcmLayout l;
+    if (!read_file(path, &b, &error))
+        return 0;
+    const std::string s((const char*)b.data.get(), b.size);
+    if (parse_wav(reader(s), s.size(), &l) != PcmStatus::Ok || l.channels != 2)
+        return 0;
+    std::vector<float> f((size_t)l.frames * 2);
+    pcm_to_float(l, b.data.get() + l.data, f.size(), f.data());
+    *wrong = 0;
+    for (int i = 2000; i + 4000 < (int)l.frames; i++)
+        *wrong += std::fabs(f[(size_t)i * 2] - std::sin((i + first) * 0.0627) * 12000 / 32768) > limit;
+    return l.frames;
+}
+
+TEST_GROUP(media_convert)
+{
+    const std::wstring dir = test_folder(), wav = dir + L"\\tone.wav";
+    CHECK(save(wav, tone_wav(kRate)));
+    int wrong = 0;
+    Options cut;
+    cut.start = 0.25;
+    cut.end = 0.75;
+    // Cuts are exact, and without loss nothing changes. This also works without Media Foundation.
+    Result r = run(wav, Fmt::Wav, Fmt::Wav, cut);
+    CHECK(r.ok && wav_frames(r.files[0], kRate / 4, 1e-4, &wrong) == kRate / 2 && !wrong);
+    if (!system_function(L"mfplat.dll", "MFStartup")) {
+        CHECK(run(wav, Fmt::Wav, Fmt::Mp3).error == need_text(Need::MediaFoundation));
+        return;
+    }
+    // The delay of the MP3 encoder, and those of the other ones, must not grow.
+    const struct { Fmt to; double limit; int late, more; } ways[] = {{Fmt::Flac, 1e-4, 0, 0}, {Fmt::M4a, 0.02, 0, 1100}, {Fmt::Mp3, 0.02, 1201, 2400}, {Fmt::Wma, 0.02, 0, 3100}};
+    for (const auto& w : ways) {
+        r = run(wav, Fmt::Wav, w.to);
+        CHECK_MSG(r.ok && r.files.size() == 1, narrow(r.error));
+        if (!r.ok)
+            continue;
+        const Result back = run(r.files[0], w.to, Fmt::Wav);
+        CHECK_MSG(back.ok, narrow(back.error));
+        const int frames = back.ok ? (int)wav_frames(back.files[0], -w.late, w.limit, &wrong) : 0;
+        CHECK_MSG(frames >= kRate && frames <= kRate + w.more, std::to_string(frames));
+        if (w.to != Fmt::Mp3)
+            CHECK_MSG(!wrong, std::to_string(wrong));
+    }
+
+    // A GIF with a square that moves, to video, to a picture and to a GIF again.
+    std::string gif;
+    const int side = 96;
+    GifWriter g([&](const uint8_t* p, size_t n) { gif.append((const char*)p, n); return true; }, side, side);
+    std::vector<uint8_t> px((size_t)side * side * 4);
+    for (int i = 0; i < 10; i++) {
+        for (int p = 0; p < side * side; p++) {
+            const bool in = p % side / 9 == i && p / side < 40;
+            px[(size_t)p * 4] = in ? 30 : 220;
+            px[(size_t)p * 4 + 1] = in ? 60 : 200;
+            px[(size_t)p * 4 + 2] = in ? 220 : 40;
+        }
+        CHECK(g.add(px.data(), side * 4, i * 10));
+    }
+    CHECK(g.finish(100) && save(dir + L"\\square.gif", gif));
+    Result video = run(dir + L"\\square.gif", Fmt::Gif, Fmt::Mp4);
+    CHECK_MSG(video.ok, narrow(video.error));
+    if (video.ok) {
+        Options at;
+        at.start = 0.55;
+        r = run(video.files[0], Fmt::Mp4, Fmt::Png, at);
+        CHECK_MSG(r.ok, narrow(r.error));
+        ImageFile image;
+        Picture picture;
+        Bitmap b;
+        if (r.ok && image.open(r.files[0], Fmt::Png, &r.error) && image.load(0, 0, false, &picture, &r.error) && read_bitmap(picture.pixels.get(), &b)) {
+            const uint8_t* p = b.pixels.data.get() + 20 * b.stride();
+            CHECK(b.width == side && b.height == side);
+            CHECK(abs(p[49 * 4 + 2] - 220) < 12 && abs(p[49 * 4] - 30) < 12); // the sixth place
+            CHECK(abs(p[30 * 4 + 2] - 40) < 12 && abs(p[30 * 4] - 220) < 12);
+        } else {
+            CHECK(!"the picture cannot be read");
+        }
+        r = run(video.files[0], Fmt::Mp4, Fmt::Gif);
+        CHECK_MSG(r.ok, narrow(r.error));
+        CHECK(!run(video.files[0], Fmt::Mp4, Fmt::Mp3).ok); // no sound inside
+    }
+
+    // Stopped or damaged: an error and no files.
+    const std::atomic<bool> stop{true};
+    const std::wstring other = dir + L"\\other";
+    CreateDirectoryW(other.c_str(), nullptr);
+    CHECK(save(other + L"\\a.wav", tone_wav(3000)) && save(other + L"\\a.mp4", "\0\0\0\x18" "ftypmp42 nothing else") && save(other + L"\\a.ogg", "OggS and nothing else"));
+    for (const Fmt to : {Fmt::Wav, Fmt::Mp3, Fmt::Flac, Fmt::Wma}) {
+        r = run(other + L"\\a.wav", Fmt::Wav, to, {}, &stop);
+        CHECK(!r.ok && r.cancelled);
+    }
+    CHECK(!run(other + L"\\a.mp4", Fmt::Mp4, Fmt::Wmv).ok && !run(other + L"\\a.ogg", Fmt::Ogg, Fmt::Wav).ok);
+    WIN32_FIND_DATAW found;
+    const HANDLE h = FindFirstFileW((other + L"\\out\\*.*").c_str(), &found);
+    int left = 0;
+    if (h != INVALID_HANDLE_VALUE) {
+        do
+            left += found.cFileName[0] != L'.';
+        while (FindNextFileW(h, &found));
+        FindClose(h);
+    }
+    CHECK(!left);
+}

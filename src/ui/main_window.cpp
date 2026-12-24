@@ -16,6 +16,7 @@ namespace {
 
 const wchar_t kClass[] = L"LightSuite.LightConvert";
 const UINT_PTR kMotionTimer = 1;
+constexpr UINT_PTR kRestTimer = 2;
 
 struct Window {
     HWND hwnd = nullptr, edit = nullptr;
@@ -64,6 +65,8 @@ void Window::paint()
         canvas.copy_to(dc, r);
     }
     EndPaint(hwnd, &ps);
+    // A big window needs 15 MB to paint. Each paint draws everything, so a quiet one needs nothing.
+    SetTimer(hwnd, kRestTimer, 1000, nullptr);
     place_edit();
     accessibility_changed();
 
@@ -407,6 +410,11 @@ LRESULT Window::message(UINT m, WPARAM w, LPARAM l)
             return 0;
         break;
     case WM_TIMER:
+        if (w == kRestTimer) {
+            KillTimer(hwnd, kRestTimer);
+            canvas.rest();
+            return 0;
+        }
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     case WM_COMMAND:
