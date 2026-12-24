@@ -15,7 +15,7 @@ static const int kQuoteStyles = 9;
 
 static const char* extension(const std::string& mime)
 {
-    return mime == "image/png" ? "png" : mime == "image/jpeg" ? "jpeg" : mime == "image/gif" ? "gif" : mime == "image/bmp" ? "bmp" : mime == "image/tiff" ? "tiff" : nullptr;
+    return mime == "image/png" ? "png" : mime == "image/jpeg" ? "jpeg" : mime == "image/gif" ? "gif" : mime == "image/bmp" ? "bmp" : nullptr;
 }
 
 bool docx_image(const std::string& mime) { return extension(mime) != nullptr; }
@@ -96,10 +96,12 @@ struct DocxWriter final : InlineSink {
     bool in_link = false, header = false;
     int count[kMaxListLevel + 1] = {}; // as Word will count them
     int ordered_num = 0;
+    size_t steps = 0;
+    bool failed = false; // or cancelled
 
     std::vector<std::wstring>* notes;
 
-    DocxWriter(const Doc& d, ZipWriter& z, std::vector<std::wstring>* n) : doc(d), zip(z), notes(n) {}
+    DocxWriter(const Doc& d, ZipWriter& z, const Stop& s, std::vector<std::wstring>* n) : doc(d), zip(z), notes(n) { stop = &s; }
 
     void note(const wchar_t* text)
     {
@@ -109,11 +111,12 @@ struct DocxWriter final : InlineSink {
 
     bool flush(size_t limit)
     {
-        if (out.size() < limit)
+        failed = failed || (!(++steps & 63) && *stop && (*stop)());
+        if (!failed && out.size() < limit)
             return true;
-        const bool ok = zip.write(out.data(), out.size());
+        failed = failed || !zip.write(out.data(), out.size());
         out.clear();
-        return ok;
+        return !failed;
     }
 
     void open(uint8_t style, const Span& s) override
@@ -197,6 +200,7 @@ struct DocxWriter final : InlineSink {
 
     void text(const Span& s) override
     {
+        flush(1 << 20); // the next one after the paragraph sees the error
         run_start(s);
         float w = 0, h = 0;
         if (s.image >= 0 && (size_t)s.image < doc.images.size() && docx_image(doc.images[(size_t)s.image].mime) && image_points(doc.images[(size_t)s.image], &w, &h)) {
@@ -326,7 +330,7 @@ struct DocxWriter final : InlineSink {
                         if (above || below)
                             out += above ? "<w:vMerge/>" : "<w:vMerge w:val=\"restart\"/>";
                         out += "</w:tcPr><w:p>";
-                        if (cell && !above) {
+                        if (g.at(r, c).first) {
                             if (cell->align) {
                                 out += "<w:pPr>";
                                 align(cell->align);
@@ -375,9 +379,9 @@ struct DocxWriter final : InlineSink {
 
 } // namespace
 
-bool write_docx(const Doc& doc, bool letter, ZipWriter& zip, const std::function<bool()>& stop, std::vector<std::wstring>* notes)
+bool write_docx(const Doc& doc, bool letter, ZipWriter& zip, const Stop& stop, std::vector<std::wstring>* notes)
 {
-    DocxWriter w(doc, zip, notes);
+    DocxWriter w(doc, zip, stop, notes);
     w.page_width = (letter ? 12240 : 11906) / 20.0 - 2 * 56.7;
     std::string s;
     const auto part = [&](const char* name, std::initializer_list<Piece> parts) {
@@ -390,7 +394,7 @@ bool write_docx(const Doc& doc, bool letter, ZipWriter& zip, const std::function
 #define WORD "application/vnd.openxmlformats-officedocument.wordprocessingml."
 #define IMAGE(kind) "<Default Extension=\"" kind "\" ContentType=\"image/" kind "\"/>"
     if (!part("[Content_Types].xml", {"<Types xmlns=\"" OFFICE "package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/>"
-                                      IMAGE("png") IMAGE("jpeg") IMAGE("gif") IMAGE("bmp") IMAGE("tiff")
+                                      IMAGE("png") IMAGE("jpeg") IMAGE("gif") IMAGE("bmp")
                                       "<Override PartName=\"/word/document.xml\" ContentType=\"" WORD "document.main+xml\"/><Override PartName=\"/word/styles.xml\" ContentType=\"" WORD "styles+xml\"/><Override PartName=\"/word/settings.xml\" ContentType=\"" WORD
                                       "settings+xml\"/><Override PartName=\"/word/numbering.xml\" ContentType=\"" WORD "numbering+xml\"/><Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/></Types>"}) ||
         !part("_rels/.rels", {"<Relationships xmlns=\"" OFFICE "package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"" RELS "/officeDocument\" Target=\"word/document.xml\"/><Relationship Id=\"rId2\" Type=\"" OFFICE
@@ -408,7 +412,7 @@ bool write_docx(const Doc& doc, bool letter, ZipWriter& zip, const std::function
     w.out += "<w:document " MAIN " xmlns:r=\"" RELS "\" xmlns:wp=\"" OFFICE "drawingml/2006/wordprocessingDrawing\" xmlns:a=\"" OFFICE "drawingml/2006/main\" xmlns:pic=\"" OFFICE "drawingml/2006/picture\"><w:body>";
     for (size_t i = 0; i < doc.blocks.size(); i++) {
         const Block& b = doc.blocks[i];
-        if ((!(i & 255) && stop && stop()) || !w.flush(1 << 18))
+        if (!w.flush(1 << 18))
             return false;
         switch (b.kind) {
         case BlockKind::Rule: w.out += "<w:p><w:pPr><w:pBdr><w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"1\" w:color=\"BFBFBF\"/></w:pBdr></w:pPr></w:p>"; break;

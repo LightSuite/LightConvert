@@ -51,7 +51,7 @@ std::string unescape(const char* p, const char* end)
             p += 2;
             continue;
         }
-        const size_t n = *p == '&' ? html_entity(p, end, out) : 0;
+        const size_t n = *p == '&' ? html_entity(p, end, out, true) : 0;
         if (!n)
             out += *p;
         p += n ? n : 1;
@@ -107,12 +107,12 @@ public:
     void parse(const std::string& s, std::vector<Span>& out);
 
 private:
-    enum Kind : uint8_t { Text, Run, Toggle, LinkOpen, LinkClose, Image, Nothing };
+    enum Kind : uint8_t { Text, Address, Run, Toggle, LinkOpen, LinkClose, Image, Nothing }; // Address: text with a link of its own
     struct Token {
         Kind kind;
         uint8_t style;  // Text: of the text. Toggle: the bit
-        size_t from, to; // Text: in text_. Run: how many characters are left. Links: index in urls_
-        int link = -1;  // Text: a link of its own
+        size_t from, to; // Text: in text_. Run: how many characters are left
+        int link = 0;   // for url()
         int opens[3] = {}, closes[3] = {}; // Run: bold, italic, strikethrough
         char mark = 0;
     };
@@ -128,7 +128,7 @@ private:
         bool image, inner; // inner: there are more brackets inside
     };
 
-    Token& token(Kind kind, uint8_t style, size_t from, size_t to, int link = -1);
+    Token& token(Kind kind, uint8_t style, size_t from, size_t to, int link = 0);
     void literal(const char* p, size_t n, uint8_t style = 0);
     void literal(const char* s) { literal(s, strlen(s)); }
     void link_text(const std::string& shown, const std::string& url);
@@ -139,6 +139,8 @@ private:
     const char* close_bracket(const char* p);
     void emphasis(size_t from);
     std::string text_of(size_t token) const;
+    // A link defined in another place can be used many times, so it is not copied: ~n is n there.
+    const std::string& url(int i) const { return i < 0 ? links_.url[(size_t)~i] : urls_[(size_t)i]; }
 
     DocInput& in_;
     const Links& links_;
@@ -148,6 +150,7 @@ private:
     std::vector<Mark> marks_;
     std::vector<Bracket> brackets_;
     std::vector<std::string> urls_;
+    std::vector<std::pair<int, uint8_t>> tags_; // open HTML tags, and the style that each one gave
     size_t dead_ = 0; // brackets before this one have a link inside, so they cannot be links
     size_t ticks_[32] = {}; // last run of backticks seen of each length
     bool all_ticks_ = false, no_comment_ = false;
@@ -168,7 +171,7 @@ Inline::Token& Inline::token(Kind kind, uint8_t style, size_t from, size_t to, i
 
 void Inline::literal(const char* p, size_t n, uint8_t style)
 {
-    if (tokens_.empty() || tokens_.back().kind != Text || tokens_.back().style != style || tokens_.back().link >= 0)
+    if (tokens_.empty() || tokens_.back().kind != Text || tokens_.back().style != style)
         token(Text, style, text_.size(), text_.size());
     text_.append(p, n);
     tokens_.back().to = text_.size();
@@ -176,7 +179,7 @@ void Inline::literal(const char* p, size_t n, uint8_t style)
 
 void Inline::link_text(const std::string& shown, const std::string& url)
 {
-    token(Text, 0, text_.size(), text_.size() + shown.size(), (int)urls_.size());
+    token(Address, 0, text_.size(), text_.size() + shown.size(), (int)urls_.size());
     text_ += shown;
     urls_.push_back(url);
 }
@@ -294,11 +297,27 @@ const char* Inline::angle(const char* p)
     case Tag_a:
         if (tag_.close || tag_.find("href")) {
             urls_.push_back(tag_.get("href"));
-            token(tag_.close ? LinkClose : LinkOpen, 0, urls_.size() - 1, 0);
+            token(tag_.close ? LinkClose : LinkOpen, 0, 0, 0, (int)urls_.size() - 1);
         }
         return e;
     }
-    const uint8_t style = tag_.style();
+    uint8_t style = tag_.style();
+    // "List<Map>" is not HTML, but "H<SUB>2</SUB>O" is.
+    if (!style && !tag_.close && tag_.attributes.empty() && p > begin_ && alnum(p[-1]) && p[1] < 'a' && p[2] >= 'a') {
+        literal("<");
+        return p + 1;
+    }
+    if (!tag_.close) {
+        tags_.push_back({tag_.id, style});
+    } else {
+        // The end tag does not say the style, that can be in an attribute.
+        for (size_t i = tags_.size(); i-- && tags_.size() - i < 64;)
+            if (tags_[i].first == tag_.id) {
+                style = tags_[i].second;
+                tags_.erase(tags_.begin() + (ptrdiff_t)i);
+                break;
+            }
+    }
     for (int bit = 1; bit < 128; bit <<= 1)
         if (style & bit)
             token(Toggle, (uint8_t)bit, tag_.close, 0);
@@ -308,7 +327,7 @@ const char* Inline::angle(const char* p)
 // http://..., www... and a@b.com without any mark. p is at the ":", the "w" or the "@".
 const char* Inline::bare_link(const char* p)
 {
-    const bool text = !tokens_.empty() && tokens_.back().kind == Text && !tokens_.back().style && tokens_.back().link < 0;
+    const bool text = !tokens_.empty() && tokens_.back().kind == Text && !tokens_.back().style;
     const size_t start = text ? tokens_.back().from : text_.size();
     size_t from = text_.size();
     const char* e = p;
@@ -363,7 +382,7 @@ std::string Inline::text_of(size_t token) const
 {
     std::string out;
     for (size_t i = token; i < tokens_.size() && out.size() < 1000; i++)
-        if (tokens_[i].kind == Text || tokens_[i].kind == Image)
+        if (tokens_[i].kind == Text || tokens_[i].kind == Address || tokens_[i].kind == Image)
             out.append(text_, tokens_[i].from, tokens_[i].to - tokens_[i].from);
         else if (tokens_[i].kind == Run)
             out.append(tokens_[i].to, tokens_[i].mark);
@@ -381,6 +400,7 @@ const char* Inline::close_bracket(const char* p)
     const bool dead = !b.image && brackets_.size() < dead_;
     dead_ = std::min(dead_, brackets_.size());
     std::string url;
+    int index = (int)urls_.size();
     const char* e = nullptr;
     if (!dead) {
         if (p + 1 < end_ && p[1] == '(') {
@@ -414,7 +434,7 @@ const char* Inline::close_bracket(const char* p)
             if (label && to - from < 1000) {
                 const auto found = links_.names.find(link_label(from, (size_t)(to - from)));
                 if (found != links_.names.end()) {
-                    url = links_.url[(size_t)found->second];
+                    index = ~found->second;
                     e = after;
                 }
             }
@@ -429,11 +449,11 @@ const char* Inline::close_bracket(const char* p)
     if (b.image) {
         const std::string alt = text_of(b.token + 1);
         tokens_.resize(b.token);
-        token(Image, 0, text_.size(), text_.size() + alt.size(), (int)urls_.size() - 1);
+        token(Image, 0, text_.size(), text_.size() + alt.size(), index);
         text_ += alt;
     } else {
         tokens_[b.token].kind = LinkOpen;
-        tokens_[b.token].from = urls_.size() - 1;
+        tokens_[b.token].link = index;
         token(LinkClose, 0, 0, 0);
         dead_ = brackets_.size();
     }
@@ -518,6 +538,7 @@ void Inline::parse(const std::string& s, std::vector<Span>& out)
     marks_.clear();
     brackets_.clear();
     urls_.clear();
+    tags_.clear();
     dead_ = 0;
     all_ticks_ = no_comment_ = false;
     memset(ticks_, 0, sizeof ticks_);
@@ -529,7 +550,10 @@ void Inline::parse(const std::string& s, std::vector<Span>& out)
         return true;
     }();
     (void)ready;
+    size_t turns = 0;
     for (const char* p = begin_; p < end_;) {
+        if (!(++turns & 0xFFFF) && in_.stopped(tokens_.size()))
+            return;
         const char* q = p;
         while (q < end_ && !special[(uint8_t)*q])
             q++;
@@ -593,7 +617,7 @@ void Inline::parse(const std::string& s, std::vector<Span>& out)
         case ']': e = close_bracket(p); break;
         case '&': {
             std::string c;
-            if (const size_t n = html_entity(p, end_, c)) {
+            if (const size_t n = html_entity(p, end_, c, true)) {
                 literal(c.data(), c.size());
                 e = p + n;
             }
@@ -619,13 +643,17 @@ void Inline::parse(const std::string& s, std::vector<Span>& out)
             bits |= depth[i] > 0 ? (uint8_t)(1 << i) : 0;
         return bits;
     };
+    size_t steps = 0;
     for (const Token& t : tokens_) {
+        if (!(++steps & 255) && in_.stopped(out.size()))
+            return;
         switch (t.kind) {
-        case Text: add_text(out, text_.data() + t.from, t.to - t.from, style() | t.style, link->empty() && t.link >= 0 ? urls_[(size_t)t.link] : *link); break;
+        case Text: add_text(out, text_.data() + t.from, t.to - t.from, style() | t.style, in_.link(*link)); break;
+        case Address: add_text(out, text_.data() + t.from, t.to - t.from, style(), link->empty() ? url(t.link) : in_.link(*link)); break;
         case Run:
             for (int i = 0; i < 3; i++)
                 depth[kStyleOf[i]] -= t.closes[i];
-            add_text(out, std::string(t.to, t.mark), style(), *link);
+            add_text(out, std::string(t.to, t.mark), style(), t.to ? in_.link(*link) : none);
             for (int i = 0; i < 3; i++)
                 depth[kStyleOf[i]] += t.opens[i];
             break;
@@ -634,10 +662,10 @@ void Inline::parse(const std::string& s, std::vector<Span>& out)
                 if (t.style == 1 << i)
                     depth[i] = std::max(0, depth[i] + (t.from ? -1 : 1));
             break;
-        case LinkOpen: link = &urls_[t.from]; break;
+        case LinkOpen: link = &url(t.link); break;
         case LinkClose: link = &none; break;
-        case Image: add_image(in_, out, urls_[(size_t)t.link], text_.substr(t.from, t.to - t.from), style(), *link, (float)t.opens[0], (float)t.opens[1]); break;
-        case Nothing: add_text(out, t.style ? "![" : "[", style(), *link); break;
+        case Image: add_image(in_, out, url(t.link), text_.substr(t.from, t.to - t.from), style(), *link, (float)t.opens[0], (float)t.opens[1]); break;
+        case Nothing: add_text(out, t.style ? "![" : "[", style(), in_.link(*link)); break;
         }
     }
 }
@@ -680,6 +708,7 @@ private:
 
     const char *p_, *end_;
     const char *q_ = nullptr, *eol_ = nullptr; // what is left of the line
+    const char* after_empty_ = nullptr; // what follows the empty lines
     int col_ = 0, pad_ = 0; // pad_: columns of a tab that is partly used
     DocInput& in_;
     Doc& doc_;
@@ -693,6 +722,7 @@ private:
     std::string info_;
     uint8_t align_ = 0; // left by a <div align=center>
     Links links_;
+    size_t parts_ = 0;        // cells of tables
     std::vector<size_t> raw_; // blocks whose text is still Markdown
 };
 
@@ -863,7 +893,11 @@ void Reader::close_leaf()
         if (text_.compare(0, 2, "</") == 0)
             align_ = 0;
         // A comment says nothing, not even that an item has started.
-        if (text_.compare(0, 4, "<!--") || html_kind_ != 2) {
+        while (!text_.compare(0, 4, "<!--")) {
+            const size_t e = text_.find("-->", 4);
+            text_.erase(0, e == std::string::npos ? e : text_.find_first_not_of(" \t\n", e + 3));
+        }
+        if (!text_.empty()) {
             int lists = 0, quote = 0;
             for (const Container& c : open_)
                 (c.quote ? quote : lists)++;
@@ -1102,10 +1136,13 @@ bool Reader::new_block(size_t matched)
     const char c = peek();
     const auto only = [&](char mark, bool spaces) {
         int n = 0;
-        for (const char* s = q_; s < eol_; s++)
+        const char* last = eol_;
+        while (last > q_ && space(last[-1]))
+            last--;
+        for (const char* s = q_; s < last; s++)
             if (*s == mark)
                 n++;
-            else if (!space(*s) || (!spaces && skip_space(s, eol_) < eol_))
+            else if (!spaces || !space(*s))
                 return 0;
         return n;
     };
@@ -1260,7 +1297,9 @@ void Reader::line()
         bool ends = html_kind_ >= 6 && blank();
         // The rows of a table can have empty lines between them.
         if (ends && text_.compare(0, 6, "<table") == 0) {
-            const char* next = skip_space(eol_, end_);
+            if (after_empty_ < eol_)
+                after_empty_ = skip_space(eol_, end_);
+            const char* next = after_empty_;
             const bool close = end_ - next > 3 && next[1] == '/';
             ends = end_ - next < 4 || next[0] != '<' || next[1 + close] != 't' || (!close && next[2] == 'a');
         }
@@ -1319,6 +1358,9 @@ void Reader::line()
     if (leaf_ == TableRows && matched == open_.size()) {
         std::vector<std::string> parts;
         cells(q_, eol_, parts);
+        for (size_t i = aligns_.size(); i < parts.size(); i++)
+            if (!parts[i].empty())
+                in_.note(L"Cells of a table that are beyond its header were left out");
         std::vector<TableCell> row(std::min(parts.size(), aligns_.size()));
         for (size_t i = 0; i < row.size(); i++) {
             row[i].align = aligns_[i];
@@ -1327,9 +1369,13 @@ void Reader::line()
                 row[i].spans[0].text.swap(parts[i]);
             }
         }
+        parts_ += row.size() + 1;
         table_.rows.push_back(std::move(row));
         return;
     }
+    // Each footnote is a paragraph.
+    if (leaf_ == Paragraph && eol_ - q_ > 3 && q_[0] == '[' && q_[1] == '^' && !text_.compare(0, 2, "[^") && std::string(q_, (size_t)std::min<ptrdiff_t>(eol_ - q_, 60)).find("]:") != std::string::npos)
+        close_leaf();
     // Text. A paragraph can go on without the marks of its quotes and lists.
     if (leaf_ != Paragraph) {
         close_leaf();
@@ -1371,7 +1417,7 @@ void Reader::run()
     }
     int lines = 0;
     while (p_ < end_) {
-        if (!(++lines & 1023) && in_.stopped())
+        if (!(++lines & 1023) && in_.stopped(parts_))
             return;
         q_ = p_;
         eol_ = (const char*)memchr(p_, '\n', (size_t)(end_ - p_));
@@ -1387,7 +1433,7 @@ void Reader::run()
     Inline text(in_, links_);
     size_t done = 0;
     for (const size_t i : raw_) {
-        if (!(++done & 1023) && in_.stopped())
+        if (!(++done & 1023) && in_.stopped(parts_))
             return;
         Block& b = doc_.blocks[i];
         const auto parse = [&](std::vector<Span>& spans) {
@@ -1396,11 +1442,15 @@ void Reader::run()
             const std::string s = std::move(spans[0].text);
             spans.clear();
             text.parse(s, spans);
+            parts_ += spans.size();
         };
         parse(b.spans);
-        for (auto& row : b.rows)
+        for (auto& row : b.rows) {
+            if (!(++done & 1023) && in_.stopped(parts_))
+                return;
             for (TableCell& c : row)
                 parse(c.spans);
+        }
     }
 }
 
@@ -1408,6 +1458,7 @@ void Reader::run()
 
 void read_markdown(const std::string& text, DocInput& in)
 {
+    in.room += text.size();
     if (text.find('\r') == std::string::npos) {
         Reader(text, in).run();
     } else {
@@ -1435,7 +1486,8 @@ struct MarkdownInline final : InlineSink {
     int depth = 0;
     size_t line = 0;
     bool automatic = false;
-    MarkdownInline(const std::vector<Span>& s, bool one, bool t) : spans(s), one_line(one), tags(t) {}
+    const std::vector<uint8_t>& images; // the ones that go in the file
+    MarkdownInline(const std::vector<Span>& s, bool one, bool t, const Stop& stop_, const std::vector<uint8_t>& i) : spans(s), one_line(one), tags(t), images(i) { stop = &stop_; }
 
     static const char* mark(uint8_t style) { return style == kBold ? "**" : style == kItalic ? "*" : "~~"; }
     static bool marked(uint8_t style) { return style & (kBold | kItalic | kStrike); }
@@ -1482,10 +1534,16 @@ struct MarkdownInline final : InlineSink {
             target = "<" + target + ">";
         if (automatic) {
             out += s.text;
+        } else if (s.image >= 0 && ((size_t)s.image >= images.size() || !images[(size_t)s.image])) {
+            escape("[" + s.text + "]", true);
         } else if (s.image >= 0) {
             out += "![";
             escape(s.text, true);
             cat(out, {"][image", s.image + 1, "]"});
+        } else if ((s.style & kCode) && one_line && s.text.find("\\|") != std::string::npos) {
+            out += "<code>"; // "\|" is always a "|" in a table
+            escape(s.text, true);
+            out += "</code>";
         } else if (s.style & kCode) {
             size_t most = 0, now = 0;
             for (const char c : s.text)
@@ -1516,7 +1574,7 @@ struct MarkdownInline final : InlineSink {
             case '_': escaped = start || !((space(next) && space(out.back())) || (alnum(next) && alnum(out.back()))); break;
             case '&': {
                 std::string ignored;
-                escaped = html_entity(t.data() + i, t.data() + n, ignored) != 0;
+                escaped = html_entity(t.data() + i, t.data() + n, ignored, true) != 0;
                 break;
             }
             case '>':
@@ -1524,8 +1582,14 @@ struct MarkdownInline final : InlineSink {
             case '#': escaped = (start && (next == '#' || space(next))) || (one && i + 1 == n); break;
             case '-':
             case '+':
-            case ':':
-            case '|': escaped = start && !alnum(next); break;
+            case ':': escaped = start && !alnum(next); break;
+            case '|': escaped = start && !one && !alnum(next); break; // the writer of tables does it for all
+            case '^': escaped = !out.empty() && out.back() == '['; break;
+            case ' ':
+            case '\t':
+                if (start) // it could be code
+                    continue;
+                break;
             case '.':
             case ')':
                 // "1986." at the start of a line is an item of a list.
@@ -1540,7 +1604,7 @@ struct MarkdownInline final : InlineSink {
                     out += "<br>";
                 } else {
                     // An empty line is another paragraph, but only outside of any style.
-                    const bool two = next == '\n' && !depth;
+                    const bool two = i + 1 < n && next == '\n' && !depth;
                     out += two ? "\n\n" : "\\\n";
                     i += two;
                 }
@@ -1601,7 +1665,7 @@ std::vector<Span> tidy(const std::vector<Span>& spans)
     return out;
 }
 
-std::string inline_markdown(const std::vector<Span>& from, bool one_line)
+std::string inline_markdown(const std::vector<Span>& from, bool one_line, const Stop& stop, const std::vector<uint8_t>& images)
 {
     uint8_t used = 0;
     bool image = false;
@@ -1610,16 +1674,19 @@ std::string inline_markdown(const std::vector<Span>& from, bool one_line)
         image = image || s.image >= 0;
     }
     const std::vector<Span> spans = used ? tidy(from) : from;
-    MarkdownInline text(spans, one_line, false);
+    MarkdownInline text(spans, one_line, false, stop, images);
     walk_spans(spans, text);
     if (!MarkdownInline::marked(used) || image)
         return text.out;
     // The rules of emphasis are hard to guess, so this reads the result to be sure.
     Doc ignored;
     DocInput in(ignored);
-    std::string check = text.out;
-    for (size_t at = 0; (at = check.find("\n\n", at)) != std::string::npos;)
-        check.replace(at, 2, "<br><br>");
+    in.stop = stop;
+    std::string check;
+    for (size_t at = 0, e = 0; e != std::string::npos; at = e + 2) {
+        e = text.out.find("\n\n", at);
+        cat(check, {text.out.substr(at, e - at), e == std::string::npos ? "" : "<br><br>"});
+    }
     std::vector<Span> back;
     Inline(in, Links()).parse(check, back);
     bool same = back.size() == spans.size();
@@ -1627,18 +1694,24 @@ std::string inline_markdown(const std::vector<Span>& from, bool one_line)
         same = back[i].text == spans[i].text && back[i].style == spans[i].style && back[i].link == spans[i].link;
     if (same)
         return text.out;
-    MarkdownInline tags(spans, one_line, true);
+    MarkdownInline tags(spans, one_line, true, stop, images);
     walk_spans(spans, tags);
     return tags.out;
 }
 
 } // namespace
 
-std::string write_markdown(const Doc& doc)
+std::string write_markdown(const Doc& doc, const Stop& stop, std::vector<std::wstring>* notes)
 {
     std::string out;
     Nesting nest;
-    std::vector<uint8_t> used(doc.images.size());
+    std::vector<uint8_t> used(doc.images.size()), fits;
+    size_t bytes = 0;
+    for (const DocImage& i : doc.images)
+        fits.push_back((bytes += i.data.size()) <= kMostImageText);
+    if (notes && bytes > kMostImageText)
+        notes->push_back(L"There are too many images for one text file. The description of the last ones is in their place");
+    size_t steps = 0;
     int opened = 0;
     char closed_marker = 0;
     int closed_level = -1;
@@ -1669,6 +1742,8 @@ std::string write_markdown(const Doc& doc)
             if (nl == std::string::npos)
                 break;
             end_line();
+            if (!(++steps & 4095))
+                halt(stop, out.size());
             out += before;
             at = nl + 1;
         }
@@ -1676,6 +1751,8 @@ std::string write_markdown(const Doc& doc)
     };
     BlockKind last = BlockKind::Rule;
     for (const Block& b : doc.blocks) {
+        if (!(++steps & 255) && halt(stop, out.size()))
+            return "";
         for (const Span& s : b.spans)
             if (s.image >= 0 && (size_t)s.image < used.size())
                 used[(size_t)s.image] = true;
@@ -1703,14 +1780,14 @@ std::string write_markdown(const Doc& doc)
             nest.levels.push_back({false, b.ordered, b.level, b.number, (int)start.size(), marker});
             if (b.check >= 0)
                 out += b.check ? "[x] " : "[ ] ";
-            put(inline_markdown(b.spans, false), prefix(nest.levels.size()));
+            put(inline_markdown(b.spans, false, stop, fits), prefix(nest.levels.size()));
             continue;
         }
         const std::string before = prefix(nest.levels.size());
         switch (b.kind) {
         case BlockKind::Heading:
             cat(out, {before, std::string((size_t)std::max(1, std::min<int>(b.level, 6)), '#'), " "});
-            put(inline_markdown(b.spans, true), before);
+            put(inline_markdown(b.spans, true, stop, fits), before);
             break;
         case BlockKind::Rule: out += before + "---\n"; break;
         case BlockKind::PageBreak: out += before + "<div style=\"break-after: page\"></div>\n"; break;
@@ -1728,12 +1805,14 @@ std::string write_markdown(const Doc& doc)
         case BlockKind::Table: {
             const Grid g = make_grid(b);
             for (size_t r = b.header ? 0 : (size_t)-1; r + 1 <= g.rows.size() && g.columns; r++) {
+                if (!(++steps & 255) && halt(stop, out.size()))
+                    return "";
                 cat(out, {before, "|"});
                 for (size_t c = 0; c < g.columns; c++) {
                     const GridCell cell = r == (size_t)-1 ? GridCell() : g.at(r, c);
                     std::string s;
                     if (cell.first) {
-                        s = inline_markdown(cell.cell->spans, true);
+                        s = inline_markdown(cell.cell->spans, true, stop, fits);
                         for (const Span& i : cell.cell->spans)
                             if (i.image >= 0 && (size_t)i.image < used.size())
                                 used[(size_t)i.image] = true;
@@ -1756,11 +1835,11 @@ std::string write_markdown(const Doc& doc)
             }
             break;
         }
-        default: out += before; put(inline_markdown(b.spans, false), before);
+        default: out += before; put(inline_markdown(b.spans, false, stop, fits), before);
         }
     }
     for (size_t i = 0; i < used.size(); i++)
-        if (used[i]) {
+        if (used[i] && fits[i]) {
             cat(out, {"\n[image", i + 1, "]: <data:", doc.images[i].mime, ";base64,"});
             append_base64(out, doc.images[i].data.data(), doc.images[i].data.size());
             out += ">\n";
