@@ -1,0 +1,393 @@
+#include "files.h"
+
+#include <cstring>
+
+void* system_function(const wchar_t* dll, const char* name)
+{
+    HMODULE m = GetModuleHandleW(dll);
+    if (!m)
+        m = LoadLibraryExW(dll, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    return m ? reinterpret_cast<void*>(GetProcAddress(m, name)) : nullptr;
+}
+
+std::wstring error_text(HRESULT hr)
+{
+    switch ((unsigned long)hr) {
+    case 0x80070002:
+    case 0x80070003: return L"The file or folder no longer exists";
+    case 0x80070005: return L"Windows denied access. Choose another folder or check the permissions";
+    case 0x80070020:
+    case 0x80070021: return L"Another program is using the file. Close it and try again";
+    case 0x80070027:
+    case 0x80070070: return L"The disk is full. Free some space and try again";
+    case 0x8007000E: return L"There is not enough memory for this file";
+    case 0x80070570:
+    case 0x88982F60:  // WINCODEC_ERR_BADIMAGE
+    case 0x88982F61:  // WINCODEC_ERR_BADHEADER
+    case 0x88982F72:  // WINCODEC_ERR_STREAMREAD
+    case 0x88982F07:  // WINCODEC_ERR_UNKNOWNIMAGEFORMAT
+    case 0x88982F62:  // WINCODEC_ERR_FRAMEMISSING
+    case 0x88982F63:  // WINCODEC_ERR_BADMETADATAHEADER
+        return L"The file is damaged or incomplete";
+    case 0x88982F50: return L"This Windows cannot open this kind of file"; // WINCODEC_ERR_COMPONENTNOTFOUND
+    case 0x80070013: return L"The disk is write-protected";
+    case 0x800700CE: return L"The path is too long. Choose a folder with a shorter path";
+    }
+    wchar_t* text = nullptr;
+    const DWORD n = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, (DWORD)hr,
+                                   MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US), reinterpret_cast<wchar_t*>(&text), 0, nullptr);
+    std::wstring out(text ? text : L"", n);
+    LocalFree(text);
+    while (!out.empty() && (out.back() == L'\n' || out.back() == L'\r' || out.back() == L'.' || out.back() == L' '))
+        out.pop_back();
+    wchar_t code[24];
+    wsprintfW(code, L" (0x%08X)", (unsigned)hr);
+    return (out.empty() ? L"Windows could not complete the operation" : out) + code;
+}
+
+std::wstring long_path(const std::wstring& path)
+{
+    if (path.size() < 240 || path.compare(0, 4, L"\\\\?\\") == 0)
+        return path;
+    std::wstring full(32768, 0);
+    const DWORD n = GetFullPathNameW(path.c_str(), (DWORD)full.size(), &full[0], nullptr);
+    if (!n || n >= full.size())
+        return path;
+    full.resize(n);
+    return full.compare(0, 2, L"\\\\") == 0 ? L"\\\\?\\UNC" + full.substr(1) : L"\\\\?\\" + full;
+}
+
+bool file_exists(const std::wstring& path)
+{
+    return GetFileAttributesW(long_path(path).c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+int64_t file_size(const std::wstring& path)
+{
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    if (!GetFileAttributesExW(long_path(path).c_str(), GetFileExInfoStandard, &d))
+        return -1;
+    return (int64_t)d.nFileSizeHigh << 32 | d.nFileSizeLow;
+}
+
+bool make_folder(const std::wstring& path)
+{
+    const DWORD a = GetFileAttributesW(long_path(path).c_str());
+    if (a != INVALID_FILE_ATTRIBUTES)
+        return a & FILE_ATTRIBUTE_DIRECTORY;
+    const std::wstring parent = file_folder(path);
+    if (!parent.empty() && parent.size() < path.size() && parent.back() != L':')
+        make_folder(parent);
+    return CreateDirectoryW(long_path(path).c_str(), nullptr) || GetLastError() == ERROR_ALREADY_EXISTS;
+}
+
+void remove_folder(const std::wstring& path)
+{
+    WIN32_FIND_DATAW fd;
+    const HANDLE h = FindFirstFileW(long_path(path + L"\\*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            const std::wstring name = fd.cFileName;
+            if (name == L"." || name == L"..")
+                continue;
+            const std::wstring full = path + L"\\" + name;
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+                DeleteFileW(long_path(full).c_str());
+            else if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+                RemoveDirectoryW(long_path(full).c_str()); // the link, not what it points to
+            else
+                remove_folder(full);
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    RemoveDirectoryW(long_path(path).c_str());
+}
+
+// ---- Input ----
+
+InputFile::~InputFile()
+{
+    if (h_ != INVALID_HANDLE_VALUE)
+        CloseHandle(h_);
+}
+
+bool InputFile::open(const std::wstring& path, std::wstring* error)
+{
+    h_ = CreateFileW(long_path(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    LARGE_INTEGER n;
+    if (h_ == INVALID_HANDLE_VALUE || !GetFileSizeEx(h_, &n)) {
+        if (error)
+            *error = last_error_text();
+        return false;
+    }
+    size_ = (uint64_t)n.QuadPart;
+    return true;
+}
+
+bool InputFile::read_at(uint64_t at, void* to, size_t size) const
+{
+    uint8_t* p = (uint8_t*)to;
+    while (size) {
+        OVERLAPPED o{};
+        o.Offset = (DWORD)at;
+        o.OffsetHigh = (DWORD)(at >> 32);
+        DWORD n = 0;
+        if (!ReadFile(h_, p, (DWORD)(size < (1u << 30) ? size : 1u << 30), &n, &o) || !n)
+            return false;
+        p += n;
+        at += n;
+        size -= n;
+    }
+    return true;
+}
+
+size_t InputFile::read(void* to, size_t size)
+{
+    if (size > size_ - at_)
+        size = (size_t)(size_ - at_);
+    if (!size || !read_at(at_, to, size))
+        return 0;
+    at_ += size;
+    return size;
+}
+
+bool read_file(const std::wstring& path, Buffer* out, std::wstring* error, uint64_t limit)
+{
+    InputFile f;
+    if (!f.open(path, error))
+        return false;
+    if (f.size() > limit) {
+        *error = L"The file is too big for this conversion";
+        return false;
+    }
+    out->allocate((size_t)f.size());
+    if (f.size() && !f.read_at(0, out->data.get(), out->size)) {
+        *error = last_error_text();
+        return false;
+    }
+    return true;
+}
+
+bool read_start(const std::wstring& path, Buffer* out, size_t most)
+{
+    InputFile f;
+    if (!f.open(path, nullptr))
+        return false;
+    out->allocate((size_t)(f.size() < most ? f.size() : most));
+    return !out->size || f.read_at(0, out->data.get(), out->size);
+}
+
+Fmt detect_file(const std::wstring& path)
+{
+    Buffer head;
+    if (!read_start(path, &head, 65536))
+        return Fmt::None;
+    return detect_format(head.data.get(), head.size, (uint64_t)file_size(path), path);
+}
+
+// ---- Output ----
+
+// Names that no other copy of the program uses.
+static std::wstring temp_name()
+{
+    static volatile LONG counter = 0;
+    wchar_t b[48];
+    wsprintfW(b, L"~lc%x-%x.tmp", GetCurrentProcessId(), (unsigned)InterlockedIncrement(&counter));
+    return b;
+}
+
+static std::wstring numbered(const std::wstring& folder, const std::wstring& stem, const std::wstring& ext, int n)
+{
+    return folder + L"\\" + stem + (n ? L" (" + std::to_wstring(n) + L")" : L"") + (ext.empty() ? L"" : L"." + ext);
+}
+
+// Moves to the first free name. Works even if two programs do it at the same time.
+static bool move_to_free_name(const std::wstring& from, const std::wstring& folder, const std::wstring& stem, const std::wstring& ext, std::wstring* to)
+{
+    for (int n = 0; n < 10000; n++) {
+        *to = numbered(folder, stem, ext, n);
+        if (MoveFileExW(long_path(from).c_str(), long_path(*to).c_str(), 0))
+            return true;
+        const DWORD e = GetLastError();
+        // Moving over an existing folder gives "access denied".
+        if (e != ERROR_ALREADY_EXISTS && e != ERROR_FILE_EXISTS && !(e == ERROR_ACCESS_DENIED && file_exists(*to))) {
+            SetLastError(e);
+            return false;
+        }
+    }
+    return false;
+}
+
+static const size_t kWriteBuffer = 1 << 18;
+
+bool OutputFile::open(const std::wstring& folder, const std::wstring& stem, const std::wstring& ext, std::wstring* error, bool keep_open)
+{
+    discard();
+    folder_ = folder;
+    stem_ = stem;
+    ext_ = ext;
+    used_ = 0;
+    at_ = 0;
+    failed_ = false;
+    if (!make_folder(folder)) {
+        *error = last_error_text();
+        return false;
+    }
+    temp_ = folder + L"\\" + temp_name();
+    if (!keep_open) {
+        // Some libraries choose the container by the extension.
+        temp_ += L"." + ext;
+        return true;
+    }
+    h_ = CreateFileW(long_path(temp_).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h_ == INVALID_HANDLE_VALUE) {
+        *error = last_error_text();
+        temp_.clear();
+        return false;
+    }
+    buf_.reset(new uint8_t[kWriteBuffer]);
+    return true;
+}
+
+bool OutputFile::open(const Job& job, std::wstring* error, bool keep_open)
+{
+    return open(job.output_dir, file_stem(job.input), format_info(job.to).ext, error, keep_open);
+}
+
+static bool write_all(HANDLE h, uint64_t at, const uint8_t* p, size_t size)
+{
+    while (size) {
+        OVERLAPPED o{};
+        o.Offset = (DWORD)at;
+        o.OffsetHigh = (DWORD)(at >> 32);
+        DWORD n = 0;
+        if (!WriteFile(h, p, (DWORD)(size < (1u << 30) ? size : 1u << 30), &n, &o))
+            return false;
+        p += n;
+        at += n;
+        size -= n;
+    }
+    return true;
+}
+
+bool OutputFile::flush()
+{
+    if (used_ && !failed_) {
+        failed_ = !write_all(h_, at_, buf_.get(), used_);
+        at_ += used_;
+        used_ = 0;
+    }
+    return !failed_;
+}
+
+bool OutputFile::write(const void* data, size_t size)
+{
+    if (size > kWriteBuffer - used_ && !flush())
+        return false;
+    if (size >= kWriteBuffer) {
+        failed_ = failed_ || !write_all(h_, at_, (const uint8_t*)data, size);
+        at_ += size;
+        return !failed_;
+    }
+    memcpy(buf_.get() + used_, data, size);
+    used_ += size;
+    return !failed_;
+}
+
+bool OutputFile::write_at(uint64_t at, const void* data, size_t size)
+{
+    if (at >= at_ && at + size <= at_ + used_) {
+        memcpy(buf_.get() + (at - at_), data, size);
+        return !failed_;
+    }
+    return flush() && write_all(h_, at, (const uint8_t*)data, size);
+}
+
+bool OutputFile::commit(Result* result)
+{
+    if (h_ != INVALID_HANDLE_VALUE) {
+        const bool ok = flush();
+        const DWORD e = GetLastError();
+        CloseHandle(h_);
+        h_ = INVALID_HANDLE_VALUE;
+        if (!ok) {
+            result->error = error_text(HRESULT_FROM_WIN32(e));
+            discard();
+            return false;
+        }
+    }
+    std::wstring to;
+    if (!move_to_free_name(temp_, folder_, stem_, ext_, &to)) {
+        result->error = last_error_text();
+        discard();
+        return false;
+    }
+    temp_.clear();
+    result->files.push_back(to);
+    result->ok = true;
+    return true;
+}
+
+void OutputFile::discard()
+{
+    if (h_ != INVALID_HANDLE_VALUE)
+        CloseHandle(h_);
+    h_ = INVALID_HANDLE_VALUE;
+    if (!temp_.empty())
+        DeleteFileW(long_path(temp_).c_str());
+    temp_.clear();
+}
+
+bool save_file(const Job& job, const void* data, size_t size, Result* result)
+{
+    OutputFile f;
+    if (!f.open(job, &result->error))
+        return false;
+    f.write(data, size);
+    return f.commit(result);
+}
+
+OutputSet::~OutputSet()
+{
+    if (!folder_.empty())
+        remove_folder(folder_);
+}
+
+bool OutputSet::next(const std::wstring& suffix, std::wstring* path, std::wstring* error)
+{
+    if (folder_.empty()) {
+        const std::wstring folder = job_.output_dir + L"\\" + temp_name();
+        if (!make_folder(folder)) {
+            *error = last_error_text();
+            return false;
+        }
+        folder_ = folder;
+    }
+    names_.push_back(file_stem(job_.input) + (suffix.empty() ? L"" : L" - " + suffix));
+    *path = folder_ + L"\\" + names_.back() + L"." + format_info(job_.to).ext;
+    return true;
+}
+
+bool OutputSet::commit(Result* result)
+{
+    const std::wstring stem = file_stem(job_.input), ext = format_info(job_.to).ext;
+    std::wstring to;
+    if (names_.size() == 1) {
+        if (!move_to_free_name(folder_ + L"\\" + names_[0] + L"." + ext, job_.output_dir, stem, ext, &to)) {
+            result->error = last_error_text();
+            return false;
+        }
+        result->files.push_back(to);
+        result->ok = true;
+        return true; // the destructor removes the empty folder
+    }
+    if (names_.empty() || !move_to_free_name(folder_, job_.output_dir, stem, L"", &to)) {
+        result->error = names_.empty() ? L"The file has nothing to convert" : last_error_text();
+        return false;
+    }
+    folder_.clear();
+    for (const std::wstring& n : names_)
+        result->files.push_back(to + L"\\" + n + L"." + ext);
+    result->ok = true;
+    return true;
+}

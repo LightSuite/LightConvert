@@ -1,0 +1,81 @@
+#pragma once
+
+#include <wincodec.h>
+
+#include "files.h"
+#include "job.h"
+
+// Pixels in memory: 32 bits, blue first. premultiplied for drawing.
+struct Bitmap {
+    int width = 0;
+    int height = 0;
+    Buffer pixels;
+
+    int stride() const { return width * 4; }
+};
+
+// One for the whole program. Usable from any thread with ComThread.
+IWICImagingFactory* wic();
+
+// A picture ready to use: turned as its EXIF data says and with sRGB colors.
+struct Picture {
+    Com<IWICBitmapSource> pixels;
+    int width = 0;
+    int height = 0;
+    bool alpha = false;
+    bool gray = false;
+    bool indexed = false;  // up to 256 colors, still with its palette
+    bool deep = false;     // more than 8 bits per channel
+    double dpi_x = 0, dpi_y = 0; // 0 when the file does not say
+};
+
+// The whole file: usually one picture, several in TIFF and GIF.
+class ImageFile {
+public:
+    bool open(const std::wstring& path, Fmt format, std::wstring* error);
+    int count() const { return (int)count_; }
+
+    // max_side 0 keeps the size. It never makes a picture bigger. keep_deep allows more than
+    // 8 bits per channel and palettes in the result.
+    bool load(int index, int max_side, bool keep_deep, Picture* out, std::wstring* error);
+
+    // Camera, date and place from the picture to a JPEG or TIFF. False if there was nothing.
+    bool copy_metadata(int index, IWICBitmapFrameEncode* to, Fmt format) const;
+    bool has_metadata(int index) const;
+
+private:
+    Com<IWICBitmapDecoder> decoder_;
+    Fmt format_ = Fmt::None;
+    UINT count_ = 0;
+};
+
+// Same picture in another pixel format.
+Com<IWICBitmapSource> to_format(IWICBitmapSource* from, REFWICPixelFormatGUID format);
+
+// Puts a color behind the transparent pixels. The result has 24 bits.
+Com<IWICBitmapSource> flatten(IWICBitmapSource* from, bool black);
+
+// Pixels to memory, premultiplied.
+bool read_bitmap(IWICBitmapSource* from, Bitmap* out);
+Com<IWICBitmapSource> from_bitmap(const Bitmap& b); // copies
+
+// Writes one picture. The options say quality and background.
+bool encode_picture(const Picture& p, Fmt format, const Options& o, IStream* to, std::wstring* error, const ImageFile* metadata_from = nullptr, int index = 0);
+bool encode_picture(const Picture& p, const Job& job, const std::wstring& path, std::wstring* error, const ImageFile* metadata_from = nullptr, int index = 0);
+
+// Icon with every usual size up to the size of the picture.
+bool encode_icon(const Picture& p, std::string* out, std::wstring* error);
+
+// ---- PDF ----
+
+class PdfWriter;
+struct JpegInfo;
+
+// Both give the number of an image object, to use as "/Im0 5 0 R". 0 when it fails.
+// A JPEG goes in as it is, without losing quality.
+int add_jpeg(PdfWriter& pdf, const uint8_t* data, size_t size, const JpegInfo& info);
+// photo stores it as JPEG with the quality of the options; the rest is stored without loss.
+int add_picture(PdfWriter& pdf, const Picture& p, const Options& o, bool photo, std::wstring* error);
+
+// Size on paper in points: the one the file says, but never bigger than A4.
+void picture_points(int width, int height, double dpi_x, double dpi_y, double* w, double* h);
