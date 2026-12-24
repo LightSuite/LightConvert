@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <functional>
+#include <map>
 
 #include "image.h"
 #include "jpeg_info.h"
@@ -84,7 +85,8 @@ public:
 // Receives what DirectWrite would draw and keeps it by lines.
 class PdfRenderer : public IDWriteTextRenderer {
 public:
-    PdfRenderer(PdfFonts& fonts, std::vector<PdfLine>& lines, const char* color) : fonts_(fonts), lines_(lines), color_(color) {}
+    // ends: where each line ends in the text.
+    PdfRenderer(PdfFonts& fonts, std::vector<PdfLine>& lines, const std::vector<UINT32>& ends, const char* color) : fonts_(fonts), lines_(lines), ends_(ends), color_(color) {}
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void** out) override
     {
@@ -108,43 +110,26 @@ public:
         *v = 1;
         return S_OK;
     }
+    // Exceptions cannot go through the code of DirectWrite, in any of these.
     HRESULT STDMETHODCALLTYPE DrawGlyphRun(void*, FLOAT x, FLOAT y, DWRITE_MEASURING_MODE, const DWRITE_GLYPH_RUN* r, const DWRITE_GLYPH_RUN_DESCRIPTION* d, IUnknown* effect) override
     {
-        if (!r->glyphCount || !d)
-            return S_OK;
-        const Span* s = span(effect);
-        const uint8_t style = s ? s->style : 0;
-        PdfPiece p;
-        p.run = fonts_.run(*r, *d, s && !s->link.empty() ? kLinkColor : color_);
-        p.x = x + p.run.x;
-        p.w = p.run.width;
-        p.up = r->fontEmSize * 0.95f;
-        p.down = r->fontEmSize * 0.28f;
-        p.link = s && !s->link.empty() ? &s->link : nullptr;
-        PdfLine& line = at(y, &p.y);
-        p.y += rise(style, r->fontEmSize);
-        if (style & kCode) {
-            PdfPiece back;
-            back.x = p.x - 1;
-            back.y = p.y;
-            back.w = p.w + 2;
-            back.up = p.up;
-            back.down = p.down;
-            back.fill = 0.94f;
-            line.pieces.insert(line.pieces.begin(), back);
+        try {
+            if (d && r->glyphCount)
+                letters(x, y, *r, *d, effect);
+            else if (d && d->stringLength && d->string[d->stringLength - 1] == 0xAD && std::binary_search(ends_.begin(), ends_.end(), d->textPosition + d->stringLength))
+                hyphen(x, y, *r, effect);
+        } catch (const std::exception&) {
+            return E_OUTOFMEMORY;
         }
-        line.pieces.push_back(std::move(p));
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE DrawUnderline(void*, FLOAT x, FLOAT y, const DWRITE_UNDERLINE* u, IUnknown* effect) override
     {
-        stroke(x, y, u->width, u->offset, u->thickness, effect);
-        return S_OK;
+        return stroke(x, y, u->width, u->offset, u->thickness, effect);
     }
     HRESULT STDMETHODCALLTYPE DrawStrikethrough(void*, FLOAT x, FLOAT y, const DWRITE_STRIKETHROUGH* u, IUnknown* effect) override
     {
-        stroke(x, y, u->width, u->offset, u->thickness, effect);
-        return S_OK;
+        return stroke(x, y, u->width, u->offset, u->thickness, effect);
     }
     HRESULT STDMETHODCALLTYPE DrawInlineObject(void*, FLOAT x, FLOAT y, IDWriteInlineObject* object, BOOL, BOOL, IUnknown* effect) override
     {
@@ -157,11 +142,60 @@ public:
         p.up = box->h;
         p.image = box->image;
         p.link = s && !s->link.empty() ? &s->link : nullptr;
-        line.pieces.push_back(std::move(p));
-        return S_OK;
+        return add(line, p);
     }
 
 private:
+    static HRESULT add(PdfLine& line, PdfPiece& p)
+    {
+        try {
+            line.pieces.push_back(std::move(p));
+        } catch (const std::exception&) {
+            return E_OUTOFMEMORY;
+        }
+        return S_OK;
+    }
+    void letters(float x, float y, const DWRITE_GLYPH_RUN& r, const DWRITE_GLYPH_RUN_DESCRIPTION& d, IUnknown* effect)
+    {
+        const Span* s = span(effect);
+        const uint8_t style = s ? s->style : 0;
+        PdfPiece p;
+        p.run = fonts_.run(r, d, s && !s->link.empty() ? kLinkColor : color_);
+        p.x = x + p.run.x;
+        p.w = p.run.width;
+        p.up = r.fontEmSize * 0.95f;
+        p.down = r.fontEmSize * 0.28f;
+        p.link = s && !s->link.empty() ? &s->link : nullptr;
+        PdfLine& line = at(y, &p.y);
+        p.y += rise(style, r.fontEmSize);
+        if (style & kCode) {
+            PdfPiece back;
+            back.x = p.x - 1;
+            back.y = p.y;
+            back.w = p.w + 2;
+            back.up = p.up;
+            back.down = p.down;
+            back.fill = 0.94f;
+            line.pieces.insert(line.pieces.begin(), back);
+        }
+        line.pieces.push_back(std::move(p));
+    }
+    // DirectWrite breaks a word at its soft hyphen, but leaves the drawing of it to others.
+    void hyphen(float x, float y, const DWRITE_GLYPH_RUN& r, IUnknown* effect)
+    {
+        const UINT32 c = '-';
+        UINT16 glyph = 0;
+        const UINT16 first = 0;
+        DWRITE_GLYPH_METRICS m{};
+        DWRITE_FONT_METRICS f{};
+        r.fontFace->GetMetrics(&f);
+        if (FAILED(r.fontFace->GetGlyphIndices(&c, 1, &glyph)) || !glyph || FAILED(r.fontFace->GetDesignGlyphMetrics(&glyph, 1, &m, FALSE)) || !f.designUnitsPerEm)
+            return;
+        const FLOAT advance = (FLOAT)m.advanceWidth * r.fontEmSize / f.designUnitsPerEm;
+        const DWRITE_GLYPH_RUN run{r.fontFace, r.fontEmSize, 1, &glyph, &advance, nullptr, FALSE, r.bidiLevel};
+        const DWRITE_GLYPH_RUN_DESCRIPTION text{L"", L"\xAD", 1, &first, 0};
+        letters(x, y, run, text, effect);
+    }
     static const Span* span(IUnknown* effect) { return effect ? static_cast<PdfEffect*>(effect)->span : nullptr; }
     static float rise(uint8_t style, float size) { return style & kSuper ? size * -0.5f : style & kSub ? size * 0.2f : 0; }
 
@@ -182,7 +216,7 @@ private:
         *inside = y - top;
         return lines_[i];
     }
-    void stroke(float x, float y, float w, float offset, float thickness, IUnknown* effect)
+    HRESULT stroke(float x, float y, float w, float offset, float thickness, IUnknown* effect)
     {
         const Span* s = span(effect);
         PdfPiece p;
@@ -194,11 +228,12 @@ private:
         p.fill = 0;
         if (s && !s->link.empty())
             p.fill = 2; // the color of a link
-        line.pieces.push_back(std::move(p));
+        return add(line, p);
     }
 
     PdfFonts& fonts_;
     std::vector<PdfLine>& lines_;
+    const std::vector<UINT32>& ends_;
     const char* color_;
     size_t last_ = 0;
     float last_top_ = 0;
@@ -244,6 +279,17 @@ private:
     };
 
     bool stop() const { return job_.cancelled() || failed_ || !pdf_.ok(); }
+    bool fail(const wchar_t* why = L"DirectWrite could not lay out the text. Close other programs and try again")
+    {
+        failed_ = why;
+        return false;
+    }
+    // From 0 to 1 inside this block. The document was read before, and images are drawn after.
+    void progress(double inside)
+    {
+        const double done = ((double)block_ + inside) / (double)std::max<size_t>(doc_.blocks.size(), 1);
+        job_.report(0.5 + done * (job_.to == Fmt::Png || job_.to == Fmt::Jpg ? 0.25 : 0.5));
+    }
     void note(const wchar_t* text)
     {
         if (std::find(notes_->begin(), notes_->end(), text) == notes_->end())
@@ -258,18 +304,18 @@ private:
     bool picture_size(int index, float width, float height, float* w, float* h);
 
     // The page being written.
-    void end_page();
+    void end_page(float need = 0);
     void fill(float x, float top, float w, float h, float gray, bool behind);
     void draw(const PdfLine& line, float x, float top);
     void draw_image(int index, float x, float top, float w, float h);
-    void link(const std::string& to, float x, float top, float w, float h);
+    int address(const std::string& to);
     void space(float h);
     void quotes(float top, float bottom, int count);
 
-    void text_block(const Block& b, const Block* next);
+    void text_block(const Block& b);
     void marker(const Block& b, float x, const PdfLine& first);
     void table(const Block& b);
-    void table_part(const Block& b, int c0, int c1, const std::vector<float>& x, float size);
+    void table_part(const Block& b, const std::vector<std::vector<int>>& places, int columns, int c0, int c1, const std::vector<float>& x, float size);
     float word_width(const std::string& s, bool bold, float* longest);
 
     const Job& job_;
@@ -286,8 +332,16 @@ private:
     float page_w_ = 0, page_h_ = 0, left_ = 0, right_ = 0, top_ = 0, bottom_ = 0, base_ = 11;
     float y_ = 0;
     bool empty_ = true; // nothing in this page yet
-    bool failed_ = false;
-    PdfText back_, front_, links_;
+    const wchar_t* failed_ = nullptr;
+    size_t block_ = 0;
+    double pixels_ = 0; // of the images that were decoded
+    PdfText back_, front_;
+    struct Link { int action; float x, top, w, h; };
+    std::vector<Link> links_;
+    std::map<std::string, int> actions_; // the address of each link, once; 0 when it cannot be clicked
+    // Headings with nothing under them yet, and where they start.
+    struct Tail { bool on = false; float top = 0; size_t back = 0, front = 0, links = 0; };
+    Tail tail_;
     std::vector<uint8_t> page_fonts_, page_images_;
 };
 
@@ -342,15 +396,17 @@ bool DocPdf::lay(const std::vector<Span>& spans, const PdfStyle& style, float wi
 
     IDWriteTextFormat* f = format(style);
     if (!f)
-        return !(failed_ = true);
+        return fail();
     const size_t most = 6000; // the cost of a layout grows with its text
     std::vector<PdfLine> lines;
     for (size_t at = 0;;) {
         size_t n = std::min(most, text.size() - at);
         bool last = at + n == text.size(), whole = last;
         if (!last) {
-            const size_t cut = text.rfind(L'\n', at + n - 1);
-            if (cut != std::wstring::npos && cut > at + most / 2) {
+            size_t cut = at + n - 1;
+            while (cut > at + most / 2 && text[cut] != L'\n')
+                cut--;
+            if (text[cut] == L'\n') {
                 n = cut - at; // the end of a line is the best place
                 whole = true;
             } else if (IS_HIGH_SURROGATE(text[at + n - 1])) {
@@ -359,7 +415,7 @@ bool DocPdf::lay(const std::vector<Span>& spans, const PdfStyle& style, float wi
         }
         Com<IDWriteTextLayout> layout;
         if (FAILED(fonts_.factory()->CreateTextLayout(text.data() + at, (UINT32)n, f, std::max(width, 1.0f), 1e7f, layout.put())))
-            return !(failed_ = true);
+            return fail();
         if (rtl)
             layout->SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT);
         for (size_t i = 0, from = 0; i < spans.size(); from = ends[i++]) {
@@ -388,15 +444,17 @@ bool DocPdf::lay(const std::vector<Span>& spans, const PdfStyle& style, float wi
         layout->GetLineMetrics(nullptr, 0, &count);
         std::vector<DWRITE_LINE_METRICS> m(count);
         if (!count || FAILED(layout->GetLineMetrics(m.data(), count, &count)))
-            return !(failed_ = true);
+            return fail();
         lines.assign(count, PdfLine());
-        for (UINT32 i = 0; i < count; i++) {
+        std::vector<UINT32> line_ends;
+        for (UINT32 i = 0, end = 0; i < count; i++) {
             lines[i].height = m[i].height;
             lines[i].base = m[i].baseline;
+            line_ends.push_back(end += m[i].length);
         }
-        PdfRenderer renderer(fonts_, lines, style.color);
+        PdfRenderer renderer(fonts_, lines, line_ends, style.color);
         if (FAILED(layout->Draw(nullptr, &renderer, 0, 0)))
-            return !(failed_ = true);
+            return fail();
         if (whole) {
             n += !last; // the line feed
         } else if (count > 1) {
@@ -416,6 +474,26 @@ bool DocPdf::lay(const std::vector<Span>& spans, const PdfStyle& style, float wi
 
 // ---- Images ----
 
+// WIC does not complain about a PNG that is missing its end: it leaves that part blank.
+static bool cut_png(const std::vector<uint8_t>& d)
+{
+    if (d.size() < 8 || memcmp(d.data(), "\x89PNG", 4))
+        return false;
+    for (uint64_t at = 8; at + 8 <= d.size();) {
+        const uint8_t* h = d.data() + at;
+        if (!memcmp(h + 4, "IEND", 4))
+            return false;
+        at += 12 + (uint64_t)((uint32_t)h[0] << 24 | h[1] << 16 | h[2] << 8 | h[3]);
+    }
+    return true;
+}
+
+// Decoding is slow, and a small file can say that it has any size.
+const wchar_t kCutImage[] = L"An image is incomplete, so part of it may be missing";
+const double kMostImage = 200e6, kMostImages = 1000e6;
+// More detail than this cannot be seen, and takes time and space.
+const double kImageDpi = 600;
+
 DocPdf::Image& DocPdf::image(int index)
 {
     Image& i = images_[(size_t)index];
@@ -424,10 +502,13 @@ DocPdf::Image& DocPdf::image(int index)
     i.ready = true;
     const DocImage& d = doc_.images[(size_t)index];
     double w = 0, h = 0;
-    if (read_jpeg_info(d.data.data(), d.data.size(), &i.jpeg) && i.jpeg.bits == 8 && (i.jpeg.components == 1 || i.jpeg.components == 3 || i.jpeg.components == 4)) {
+    if (read_jpeg_info(d.data.data(), d.data.size(), &i.jpeg) && i.jpeg.bits == 8 && (i.jpeg.components == 1 || i.jpeg.components == 3 || i.jpeg.components == 4) &&
+        (double)i.jpeg.width * i.jpeg.height <= kMostImage) {
         i.turn = i.jpeg.orientation >= 1 && i.jpeg.orientation <= 8 ? i.jpeg.orientation : 1;
         const bool side = i.turn > 4;
         picture_points(side ? i.jpeg.height : i.jpeg.width, side ? i.jpeg.width : i.jpeg.height, i.jpeg.dpi_x, i.jpeg.dpi_y, &w, &h);
+        if (!jpeg_end(d.data.data(), d.data.size()))
+            note(kCutImage);
     } else {
         i.jpeg = JpegInfo();
         Com<IWICStream> stream;
@@ -437,7 +518,10 @@ DocPdf::Image& DocPdf::image(int index)
         if (!d.data.empty() && d.data.size() < 0x7fffffff && SUCCEEDED(wic()->CreateStream(stream.put())) &&
             SUCCEEDED(stream->InitializeFromMemory(const_cast<BYTE*>(d.data.data()), (DWORD)d.data.size())) &&
             SUCCEEDED(wic()->CreateDecoderFromStream(stream.get(), nullptr, WICDecodeMetadataCacheOnDemand, decoder.put())) && SUCCEEDED(decoder->GetFrame(0, frame.put())) &&
-            SUCCEEDED(frame->GetSize(&pw, &ph)) && pw && ph && (uint64_t)pw * ph <= 200000000) {
+            SUCCEEDED(frame->GetSize(&pw, &ph)) && pw && ph && (double)pw * ph <= std::min(kMostImage, kMostImages - pixels_)) {
+            pixels_ += (double)pw * ph;
+            if (cut_png(d.data))
+                note(kCutImage);
             i.picture.pixels = frame.as<IWICBitmapSource>();
             i.picture.width = (int)pw;
             i.picture.height = (int)ph;
@@ -447,11 +531,14 @@ DocPdf::Image& DocPdf::image(int index)
         }
     }
     i.bad = w <= 0;
-    i.w = d.width > 0 ? d.width : (float)w;
-    i.h = d.height > 0 ? d.height : d.width > 0 && w > 0 ? (float)(h * d.width / w) : (float)h;
-    if (d.height > 0 && d.width <= 0 && h > 0)
-        i.w = (float)(w * d.height / h);
-    if (i.bad)
+    const float dw = d.width > 0 && d.width < 1e6f ? d.width : 0, dh = d.height > 0 && d.height < 1e6f ? d.height : 0; // not infinite
+    i.w = dw > 0 ? dw : (float)w;
+    i.h = dh > 0 ? dh : dw > 0 && w > 0 ? (float)(h * dw / w) : (float)h;
+    if (dh > 0 && dw <= 0 && h > 0)
+        i.w = (float)(w * dh / h);
+    if (i.bad && pixels_ > kMostImages * 0.9)
+        note(L"The document has too many big images. The description of the last ones is in their place");
+    else if (i.bad)
         note(L"An image could not be read. Its description is in its place");
     return i;
 }
@@ -475,9 +562,27 @@ void DocPdf::draw_image(int index, float x, float top, float w, float h)
     if (!i.id && !i.bad) {
         const DocImage& d = doc_.images[(size_t)index];
         std::wstring error;
-        i.id = i.jpeg.width ? add_jpeg(pdf_, d.data.data(), d.data.size(), i.jpeg) : add_picture(pdf_, i.picture, job_.options, false, &error);
-        i.picture = Picture();
-        if (!i.id) {
+        if (i.jpeg.width) {
+            i.id = add_jpeg(pdf_, d.data.data(), d.data.size(), i.jpeg);
+        } else {
+            Picture& p = i.picture;
+            const PixelMemory memory(job_, p.width, p.height);
+            const double k = std::max(std::min((double)i.w, (double)right_ - left_) / p.width, std::min((double)i.h, (double)bottom_ - top_) / p.height) * kImageDpi / 72;
+            Com<IWICBitmapScaler> small;
+            if (k < 0.8 && SUCCEEDED(wic()->CreateBitmapScaler(small.put()))) {
+                const int sw = std::max(1, (int)(p.width * k)), sh = std::max(1, (int)(p.height * k));
+                const Com<IWICBitmapSource> plain = to_format(p.pixels.get(), GUID_WICPixelFormat32bppPBGRA);
+                if (plain && SUCCEEDED(small->Initialize(plain.get(), (UINT)sw, (UINT)sh, WICBitmapInterpolationModeFant))) {
+                    p.pixels = small.as<IWICBitmapSource>();
+                    p.width = sw;
+                    p.height = sh;
+                    note(L"Images with more than 600 dots per inch have fewer now");
+                }
+            }
+            i.id = add_picture(pdf_, p, job_, false, &error);
+            p = Picture();
+        }
+        if (!i.id && !job_.cancelled()) {
             i.bad = true;
             note(L"An image is damaged and is not in the PDF");
         }
@@ -498,8 +603,31 @@ void DocPdf::draw_image(int index, float x, float top, float w, float h)
 
 // ---- Pages ----
 
-void DocPdf::end_page()
+// need: the height of what comes now. If there are headings before it, they go with it.
+void DocPdf::end_page(float need)
 {
+    PdfText back, front;
+    std::vector<Link> links;
+    const float h = y_ - tail_.top;
+    const bool move = tail_.on && need > 0 && tail_.top > top_ + 1 && h + need <= bottom_ - top_;
+    if (move) {
+        PdfText up;
+        up << "q 1 0 0 1 0 " << tail_.top - top_ << " cm\n";
+        back << up.s << back_.s.substr(tail_.back) << "Q\n";
+        front << up.s << front_.s.substr(tail_.front) << "Q\n";
+        back_.s.resize(tail_.back);
+        front_.s.resize(tail_.front);
+        links.assign(links_.begin() + (ptrdiff_t)tail_.links, links_.end());
+        links_.resize(tail_.links);
+        for (Link& l : links)
+            l.top -= tail_.top - top_;
+    }
+    PdfText annotations;
+    for (const Link& l : links_) {
+        PdfText t;
+        t << "<</Type/Annot/Subtype/Link/Border[0 0 0]/Rect[" << l.x << " " << page_h_ - l.top - l.h << " " << l.x + l.w << " " << page_h_ - l.top << "]/A " << l.action << " 0 R>>";
+        annotations << pdf_.object(t.s) << " 0 R ";
+    }
     PdfText use;
     use << "/Font<<";
     for (size_t i = 0; i < page_fonts_.size(); i++)
@@ -510,10 +638,15 @@ void DocPdf::end_page()
         if (page_images_[i])
             use << "/Im" << (double)i << " " << images_[i].id << " 0 R";
     use << ">>";
-    pdf_.page(page_w_, page_h_, back_.s + front_.s, use.s, links_.s);
-    back_.s.clear();
-    front_.s.clear();
-    links_.s.clear();
+    pdf_.page(page_w_, page_h_, back_.s + front_.s, use.s, annotations.s);
+    back_ = std::move(back);
+    front_ = std::move(front);
+    links_ = std::move(links);
+    tail_ = Tail();
+    if (move) { // with the same fonts and images, that it can use
+        y_ = top_ + h;
+        return;
+    }
     page_fonts_.clear();
     std::fill(page_images_.begin(), page_images_.end(), 0);
     y_ = top_;
@@ -530,12 +663,21 @@ void DocPdf::fill(float x, float top, float w, float h, float gray, bool behind)
     to << " " << x << " " << page_h_ - top - h << " " << w << " " << h << " re f\n";
 }
 
-void DocPdf::link(const std::string& to, float x, float top, float w, float h)
+// The object with the address of a link, or 0.
+int DocPdf::address(const std::string& to)
 {
     static const char* const kinds[] = {"http://", "https://", "mailto:", "ftp://", "tel:"};
+    if (to.size() > 4000) {
+        note(L"Links with more than 4000 characters are not clickable");
+        return 0;
+    }
+    const auto known = actions_.find(to);
+    if (known != actions_.end())
+        return known->second;
+    int& id = actions_[to];
     if (std::none_of(std::begin(kinds), std::end(kinds), [&](const char* k) { return !_strnicmp(to.c_str(), k, strlen(k)); })) {
         note(L"Links to other parts of the document or to files are not clickable");
-        return;
+        return 0;
     }
     std::string uri;
     char b[4];
@@ -546,9 +688,7 @@ void DocPdf::link(const std::string& to, float x, float top, float w, float h)
             snprintf(b, sizeof b, "%%%02X", (unsigned char)c);
             uri += b;
         }
-    PdfText t;
-    t << "<</Type/Annot/Subtype/Link/Border[0 0 0]/Rect[" << x << " " << page_h_ - top - h << " " << x + w << " " << page_h_ - top << "]/A<</S/URI/URI" << pdf_string(uri) << ">>>>";
-    links_ << pdf_.object(t.s) << " 0 R ";
+    return id = pdf_.object("<</S/URI/URI" + pdf_string(uri) + ">>");
 }
 
 void DocPdf::draw(const PdfLine& line, float x, float top)
@@ -558,15 +698,17 @@ void DocPdf::draw(const PdfLine& line, float x, float top)
         const PdfPiece& p = line.pieces[i];
         const float px = x + p.x, py = top + p.y;
         if (p.link) {
-            // Runs of the same link that touch are one link.
-            float w = p.w, up = p.up;
+            // Runs of the same link that touch are one link. From right to left the first is the last.
+            float from = p.x, to = p.x + p.w, up = p.up;
             const bool first = !i || line.pieces[i - 1].link != p.link;
             for (size_t k = i + 1; first && k < line.pieces.size() && line.pieces[k].link == p.link; k++) {
-                w = std::max(w, line.pieces[k].x + line.pieces[k].w - p.x);
+                from = std::min(from, line.pieces[k].x);
+                to = std::max(to, line.pieces[k].x + line.pieces[k].w);
                 up = std::max(up, line.pieces[k].up);
             }
-            if (first)
-                link(*p.link, px, py - up, w, up + p.down);
+            const int action = first ? address(*p.link) : 0;
+            if (action)
+                links_.push_back({action, x + from, py - up, to - from, up + p.down});
         }
         if (p.image >= 0) {
             draw_image(p.image, px, py - p.up, p.w, p.up);
@@ -587,6 +729,7 @@ void DocPdf::draw(const PdfLine& line, float x, float top)
 
 void DocPdf::quotes(float top, float bottom, int count)
 {
+    count = std::min(count, (int)((right_ - left_) * 0.6f / kQuoteStep)); // where the text starts, at most
     for (int i = 0; i < count; i++)
         fill(left_ + i * kQuoteStep, top, 2, bottom - top, 0.78f, true);
 }
@@ -628,7 +771,7 @@ void DocPdf::marker(const Block& b, float x, const PdfLine& first)
     });
 }
 
-void DocPdf::text_block(const Block& b, const Block* next)
+void DocPdf::text_block(const Block& b)
 {
     static const float sizes[] = {2.0f, 1.6f, 1.3f, 1.12f, 1.0f, 0.92f};
     PdfStyle style;
@@ -637,12 +780,9 @@ void DocPdf::text_block(const Block& b, const Block* next)
     if (b.quote)
         style.color = "0.33 g";
     float x = left_ + b.quote * kQuoteStep, pad = 0;
-    float keep = 0; // room that must follow
     if (b.kind == BlockKind::Heading) {
         style.size = base_ * sizes[std::min(std::max<int>(b.level, 1), 6) - 1];
         style.bold = true;
-        if (next && next->kind != BlockKind::PageBreak)
-            keep = gap_after(b, base_) + base_ * 2.8f;
     } else if (b.kind == BlockKind::ListItem) {
         x += (std::min<int>(b.level, 12) + 1) * base_ * 1.8f;
     } else if (b.kind == BlockKind::Code) {
@@ -680,23 +820,27 @@ void DocPdf::text_block(const Block& b, const Block* next)
         for (size_t i = 0; i < n; i++) {
             const PdfLine& l = lines[i];
             float need = l.height + (first || code ? pad : 0);
-            // No heading alone at the end of a page, and no paragraph with one line on the other side.
+            // Headings stay whole, and no paragraph has one line alone on the other side.
             if (b.kind == BlockKind::Heading && first) {
                 for (size_t k = 1; k < n; k++)
                     need += lines[k].height;
-                need = std::min(need + keep, page * 0.7f);
+                need = std::min(need, page * 0.7f);
             } else if (!code && i + 1 < n && ((first && n > 1) || (last && i + 2 == n && n != 3))) {
                 need += lines[i + 1].height;
             }
             if (y_ + need > bottom_ + 0.01f && !empty_) {
                 if (code && !first)
                     fill(x, y_, right_ - x, pad / 2, 0.96f, true);
-                end_page();
+                end_page(need);
                 if (code && !first) {
                     fill(x, y_, right_ - x, pad / 2, 0.96f, true);
                     y_ += pad / 2;
                 }
             }
+            if (b.kind != BlockKind::Heading)
+                tail_.on = false;
+            else if (first && !tail_.on)
+                tail_ = {true, y_, back_.s.size(), front_.s.size(), links_.size()};
             const float from = y_;
             if (first)
                 y_ += pad;
@@ -758,24 +902,7 @@ float DocPdf::word_width(const std::string& s, bool bold, float* longest)
 
 const float kCellX = 4, kCellY = 2.5f;
 
-// Gives each cell of a row its column. busy has the rows that each column is still taken for.
-template <class Each> void row_cells(const std::vector<TableCell>& row, std::vector<int>& busy, const Each& each)
-{
-    size_t c = 0;
-    for (const TableCell& cell : row) {
-        while (c < busy.size() && busy[c])
-            c++;
-        const size_t span = std::min<size_t>(std::max<int>(cell.colspan, 1), 1000);
-        if (busy.size() < c + span)
-            busy.resize(c + span);
-        for (size_t k = 0; k < span; k++)
-            busy[c + k] = std::max<int>(cell.rowspan, 1);
-        each(cell, (int)c, (int)span);
-        c += span;
-    }
-    for (int& b : busy)
-        b -= b > 0;
-}
+int columns_of(const TableCell& c) { return std::min(std::max<int>(c.colspan, 1), 1000); }
 
 void DocPdf::table(const Block& b)
 {
@@ -783,11 +910,21 @@ void DocPdf::table(const Block& b)
     struct Wide { int column, columns; Need need; };
     std::vector<Need> need;
     std::vector<Wide> wide;
-    std::vector<int> busy;
+    std::vector<std::vector<int>> places(b.rows.size()); // the column of each cell
+    std::vector<size_t> busy;                            // the first row where each column is free
     for (size_t r = 0; r < b.rows.size(); r++) {
         if (r % 1000 == 0 && stop())
             return;
-        row_cells(b.rows[r], busy, [&](const TableCell& cell, int column, int columns) {
+        size_t at = 0;
+        for (const TableCell& cell : b.rows[r]) {
+            while (at < busy.size() && busy[at] > r)
+                at++;
+            const int column = (int)at, columns = columns_of(cell);
+            at += (size_t)columns;
+            if (busy.size() < at)
+                busy.resize(at);
+            std::fill(busy.begin() + column, busy.begin() + (ptrdiff_t)at, r + std::max<int>(cell.rowspan, 1));
+            places[r].push_back(column);
             Need n;
             for (const Span& s : cell.spans) {
                 float word = 0;
@@ -812,7 +949,7 @@ void DocPdf::table(const Block& b)
             } else if (wide.size() < 5000) {
                 wide.push_back({column, columns, n});
             }
-        });
+        }
     }
     if (need.empty())
         return;
@@ -845,6 +982,17 @@ void DocPdf::table(const Block& b)
             break;
     }
     const int count = (int)need.size();
+    double parts = 1;
+    float used = 0;
+    for (const Need& n : need) {
+        const float w = column_width(n);
+        parts += used > 0 && used + w > width;
+        used = used + w > width ? w : used + w;
+    }
+    if (parts * (double)b.rows.size() > 4e6) {
+        fail(L"A table is too big for a PDF: it has too many columns. Convert it to XLSX or CSV");
+        return;
+    }
     for (int c0 = 0; c0 < count && !stop();) {
         int c1 = c0;
         float least = 0, all = 0;
@@ -863,23 +1011,26 @@ void DocPdf::table(const Block& b)
             if (c0)
                 space(base_ * 1.2f);
         }
-        table_part(b, c0, c1, x, size);
+        table_part(b, places, count, c0, c1, x, size);
         c0 = c1;
     }
 }
 
-void DocPdf::table_part(const Block& b, int c0, int c1, const std::vector<float>& x, float size)
+void DocPdf::table_part(const Block& b, const std::vector<std::vector<int>>& places, int columns, int c0, int c1, const std::vector<float>& x, float size)
 {
     const float page = bottom_ - top_;
     std::vector<Cell> active, header;
-    std::vector<int> busy;
     float header_h = 0;
 
     const auto lay_row = [&](size_t r, std::vector<Cell>* to) {
-        row_cells(b.rows[r], busy, [&](const TableCell& cell, int column, int columns) {
-            const int from = std::max(column, c0), end = std::min(column + columns, c1);
+        const std::vector<int>& place = places[r];
+        // A row can have many more cells than this part.
+        size_t i = (size_t)(std::upper_bound(place.begin(), place.end(), c0) - place.begin());
+        for (i -= i > 0; i < place.size() && place[i] < c1 && !stop(); i++) {
+            const TableCell& cell = b.rows[r][i];
+            const int from = std::max(place[i], c0), end = std::min(place[i] + columns_of(cell), c1);
             if (from >= end)
-                return;
+                continue;
             Cell c;
             c.cell = &cell;
             c.column = from - c0;
@@ -891,11 +1042,11 @@ void DocPdf::table_part(const Block& b, int c0, int c1, const std::vector<float>
             style.align = std::min<uint8_t>(cell.align, 2);
             lay(cell.spans, style, x[(size_t)(end - c0)] - x[(size_t)(from - c0)] - 2 * kCellX, page * 0.6f, [&](std::vector<PdfLine>& lines, bool) {
                 std::move(lines.begin(), lines.end(), std::back_inserter(c.lines));
-                return true;
+                return !stop();
             });
             c.top = y_;
             to->push_back(std::move(c));
-        });
+        }
     };
     // Writes the part of a cell that goes from its top to here. all: what is left must fit.
     const auto close = [&](Cell& c, float bottom, bool all, bool shaded) {
@@ -929,10 +1080,12 @@ void DocPdf::table_part(const Block& b, int c0, int c1, const std::vector<float>
         if (r % 64 == 0) {
             if (stop())
                 return;
-            job_.report((double)r / (double)b.rows.size());
+            progress((c0 + (c1 - c0) * (double)r / (double)b.rows.size()) / (double)columns);
         }
         const bool is_header = b.header && !r;
         lay_row(r, &active);
+        if (stop())
+            return;
         if (is_header && b.rows.size() > 1) {
             float h = 0;
             bool simple = true;
@@ -944,7 +1097,7 @@ void DocPdf::table_part(const Block& b, int c0, int c1, const std::vector<float>
                 header = active;
             // It never stays alone at the end of a page.
             if (!empty_ && y_ + h + size * 2.5f > bottom_) {
-                end_page();
+                end_page(h + size * 2.5f);
                 begin();
             }
             for (Cell& c : active)
@@ -967,10 +1120,12 @@ void DocPdf::table_part(const Block& b, int c0, int c1, const std::vector<float>
             // A row that fits in a page goes whole to the next one. A longer one starts here,
             // unless there is almost no room.
             const bool split = fresh || (h > page - header_h && room > size * 5);
+            if (split)
+                tail_.on = false;
             for (Cell& c : active)
                 if (split || c.top < row_top)
                     close(c, split ? bottom_ : row_top, false, is_header);
-            end_page();
+            end_page(h);
             if (stop())
                 return;
             begin();
@@ -978,6 +1133,11 @@ void DocPdf::table_part(const Block& b, int c0, int c1, const std::vector<float>
             for (Cell& c : active)
                 c.top = row_top;
         }
+        // A header alone is still part of the headings, and goes with them.
+        if (!is_header || b.rows.size() == 1 || header.empty())
+            tail_.on = false;
+        else if (!tail_.on)
+            tail_ = {true, row_top, back_.s.size(), front_.s.size(), links_.size()};
         for (Cell& c : active)
             if (c.last_row <= r)
                 close(c, y_, true, is_header);
@@ -1012,8 +1172,9 @@ bool DocPdf::write(std::wstring* error)
     const size_t count = doc_.blocks.size();
     for (size_t i = 0; i < count && !stop(); i++) {
         const Block& b = doc_.blocks[i];
+        block_ = i;
         if (i % 32 == 0)
-            job_.report((double)i / (double)count);
+            progress(0);
         if (i) {
             const float from = y_;
             space(gap_between(doc_.blocks[i - 1], b, base_));
@@ -1024,7 +1185,8 @@ bool DocPdf::write(std::wstring* error)
                 end_page();
         } else if (b.kind == BlockKind::Rule) {
             if (y_ + base_ > bottom_)
-                end_page();
+                end_page(base_);
+            tail_.on = false;
             const float x = left_ + b.quote * kQuoteStep;
             fill(x, y_ + base_ * 0.3f, right_ - x, 0.75f, 0.75f, false);
             quotes(y_, y_ + base_ * 0.6f, b.quote);
@@ -1033,7 +1195,7 @@ bool DocPdf::write(std::wstring* error)
         } else if (b.kind == BlockKind::Table) {
             table(b);
         } else {
-            text_block(b, i + 1 < count ? &doc_.blocks[i + 1] : nullptr);
+            text_block(b);
         }
     }
     if (job_.cancelled()) {
@@ -1041,7 +1203,7 @@ bool DocPdf::write(std::wstring* error)
         return false;
     }
     if (failed_) {
-        *error = L"DirectWrite could not lay out the text. Close other programs and try again";
+        *error = failed_;
         return false;
     }
     if (!empty_ || !pdf_.pages())

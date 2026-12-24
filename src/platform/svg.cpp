@@ -241,7 +241,7 @@ Result engine_svg(const Job& job)
         if (!out.open(job, &r.error))
             return r;
         PdfWriter pdf([&](const uint8_t* d, size_t n) { return out.write(d, n); });
-        const int id = add_picture(pdf, p, job.options, false, &r.error);
+        const int id = add_picture(pdf, p, job, false, &r.error);
         if (!id)
             return r;
         double w, h;

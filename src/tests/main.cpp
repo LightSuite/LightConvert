@@ -3,6 +3,7 @@
 #include <vector>
 
 #include "files.h"
+#include "pdf_process.h"
 #include "test_util.h"
 
 static int checks, failures;
@@ -41,6 +42,8 @@ int run_fuzz(int argc, char** argv);
 // With a name as argument it runs only the groups that contain it.
 int main(int argc, char** argv)
 {
+    if (argc == 2 && widen(argv[1]) == kPdfChild) // the tests draw PDF files as the program does
+        return pdf_child();
     const ComThread com;
     if (argc > 1 && !strcmp(argv[1], "--fuzz")) {
         const int code = run_fuzz(argc, argv);

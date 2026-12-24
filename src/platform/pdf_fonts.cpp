@@ -252,10 +252,7 @@ void PdfFonts::glyphs(Font& f, const DWRITE_GLYPH_RUN& r, const DWRITE_GLYPH_RUN
             out << "]TJ ";
         array = letters = false;
     };
-    const auto put = [&](UINT32 g) {
-        const uint16_t glyph = r.glyphIndices[g];
-        const double shift = r.glyphOffsets ? (rtl ? -r.glyphOffsets[g].advanceOffset : r.glyphOffsets[g].advanceOffset) * k : 0;
-        const float up = r.glyphOffsets ? r.glyphOffsets[g].ascenderOffset : 0;
+    const auto show = [&](uint16_t glyph, double advance, double shift, float up) {
         pending -= shift;
         if (up != rise) {
             close();
@@ -279,7 +276,12 @@ void PdfFonts::glyphs(Font& f, const DWRITE_GLYPH_RUN& r, const DWRITE_GLYPH_RUN
         add_hex(out, glyph);
         if (glyph < f.used.size())
             f.used[glyph] = 1;
-        pending += shift + width(f, glyph) - r.glyphAdvances[g] * k;
+        missing_ = missing_ || !glyph;
+        pending += shift + width(f, glyph) - advance;
+    };
+    const auto put = [&](UINT32 g) {
+        const DWRITE_GLYPH_OFFSET o = r.glyphOffsets ? r.glyphOffsets[g] : DWRITE_GLYPH_OFFSET{};
+        show(r.glyphIndices[g], r.glyphAdvances[g] * k, (rtl ? -o.advanceOffset : o.advanceOffset) * k, o.ascenderOffset);
     };
 
     if (!d) {
@@ -291,7 +293,42 @@ void PdfFonts::glyphs(Font& f, const DWRITE_GLYPH_RUN& r, const DWRITE_GLYPH_RUN
     // A cluster is a group of characters that share a group of glyphs.
     struct Cluster { UINT32 c, c_end, g, g_end; };
     std::vector<Cluster> odd; // only for text from right to left
+    const UINT32 point = '.';
+    UINT16 dot = 0;
+    if (rtl)
+        f.face->GetGlyphIndices(&point, 1, &dot);
     const auto cluster = [&](const Cluster& c) {
+        const UINT32 n = c.c_end - c.c;
+        if (rtl && n > 1 && dot) {
+            // Letters that share glyphs or have marks. Readers turn around the text from right to
+            // left, also inside ActualText and ToUnicode, and take a mark that is far or high for
+            // another word. So the shapes are the last character, starting with the letter, and
+            // the others are dots that are not drawn, from left to right at their end.
+            double wide = 0, from_end = 0;
+            for (UINT32 i = c.g; i < c.g_end; i++)
+                wide += r.glyphAdvances[i] * k;
+            // Two in the same place would count as one, and a big step back as another line.
+            const double room = width(f, dot), step = std::min(room, (650 - room) / std::max<UINT32>(n - 2, 1));
+            for (UINT32 i = 0; i < n; i++) {
+                close();
+                if (i == 1) {
+                    out << "3 Tr ";
+                    pending += step * (n - 2) + room;
+                }
+                begin_actual(out, d->string + c.c_end - 1 - i, 1);
+                for (UINT32 g = c.g; !i && g < c.g_end; g++) {
+                    const DWRITE_GLYPH_OFFSET o = r.glyphOffsets ? r.glyphOffsets[g] : DWRITE_GLYPH_OFFSET{};
+                    from_end += r.glyphAdvances[g] * k;
+                    show(r.glyphIndices[g], g == c.g ? wide : 0, (g == c.g ? wide : 0) - from_end - o.advanceOffset * k, o.ascenderOffset);
+                }
+                if (i)
+                    show(dot, i + 1 < n ? step : room, 0, 0);
+                close();
+                out << "EMC ";
+            }
+            out << (f.face->GetSimulations() & DWRITE_FONT_SIMULATIONS_BOLD ? "2 Tr " : "0 Tr ");
+            return;
+        }
         const bool plain = c.g_end - c.g == 1 && means(f, r.glyphIndices[c.g], std::wstring(d->string + c.c, d->string + c.c_end));
         if (!plain) {
             close();
@@ -361,32 +398,32 @@ public:
     ULONG STDMETHODCALLTYPE Release() override { return 1; }
     void STDMETHODCALLTYPE SetFillMode(D2D1_FILL_MODE) override {}
     void STDMETHODCALLTYPE SetSegmentFlags(D2D1_PATH_SEGMENT) override {}
-    void STDMETHODCALLTYPE BeginFigure(D2D1_POINT_2F p, D2D1_FIGURE_BEGIN) override
-    {
-        point(p);
-        path << "m ";
-    }
+    void STDMETHODCALLTYPE BeginFigure(D2D1_POINT_2F p, D2D1_FIGURE_BEGIN) override { add(&p, 1, "m "); }
     void STDMETHODCALLTYPE AddLines(const D2D1_POINT_2F* p, UINT32 n) override
     {
-        for (UINT32 i = 0; i < n; i++) {
-            point(p[i]);
-            path << "l ";
-        }
+        for (UINT32 i = 0; i < n; i++)
+            add(p + i, 1, "l ");
     }
     void STDMETHODCALLTYPE AddBeziers(const D2D1_BEZIER_SEGMENT* b, UINT32 n) override
     {
-        for (UINT32 i = 0; i < n; i++) {
-            point(b[i].point1);
-            point(b[i].point2);
-            point(b[i].point3);
-            path << "c ";
-        }
+        for (UINT32 i = 0; i < n; i++)
+            add(&b[i].point1, 3, "c ");
     }
-    void STDMETHODCALLTYPE EndFigure(D2D1_FIGURE_END) override { path << "h "; }
-    HRESULT STDMETHODCALLTYPE Close() override { return S_OK; }
+    void STDMETHODCALLTYPE EndFigure(D2D1_FIGURE_END) override { add(nullptr, 0, "h "); }
+    HRESULT STDMETHODCALLTYPE Close() override { return hr; }
 
 private:
-    void point(D2D1_POINT_2F p) { path << p.x << " " << -p.y << " "; }
+    HRESULT hr = S_OK;
+    void add(const D2D1_POINT_2F* p, int n, const char* what) // no exception goes through DirectWrite
+    {
+        try {
+            for (int i = 0; i < n; i++)
+                path << p[i].x << " " << -p[i].y << " ";
+            path << what;
+        } catch (const std::exception&) {
+            hr = E_OUTOFMEMORY;
+        }
+    }
 };
 
 // The same characters with a font that allows it.
@@ -457,7 +494,8 @@ PdfRun PdfFonts::run(const DWRITE_GLYPH_RUN& r, const DWRITE_GLYPH_RUN_DESCRIPTI
     if (how == Outline) {
         // The shapes, and over them a space without ink that carries the text.
         PdfPathSink sink;
-        r.fontFace->GetGlyphRunOutline(r.fontEmSize, r.glyphIndices, r.glyphAdvances, r.glyphOffsets, r.glyphCount, FALSE, r.bidiLevel & 1, &sink);
+        if (r.fontFace->GetGlyphRunOutline(r.fontEmSize, r.glyphIndices, r.glyphAdvances, r.glyphOffsets, r.glyphCount, FALSE, r.bidiLevel & 1, &sink) == E_OUTOFMEMORY)
+            throw std::bad_alloc();
         if (!sink.path.s.empty())
             out.outline << color << " " << sink.path.s << "f ";
         const Com<IDWriteFontFace> base = face(L"Segoe UI", false);
@@ -637,6 +675,8 @@ bool PdfFonts::write(Font& f, int index)
 
 bool PdfFonts::finish(std::wstring* error)
 {
+    if (missing_)
+        notes_->push_back(L"No font of this computer has some of the characters. They are boxes, but their text can be copied");
     for (size_t i = 0; i < fonts_.size(); i++) {
         Font& f = fonts_[i];
         if (!f.id)

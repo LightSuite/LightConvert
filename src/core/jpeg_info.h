@@ -9,7 +9,7 @@ struct JpegInfo {
     int width = 0;
     int height = 0;
     int components = 0;  // 1 gray, 3 color, 4 CMYK
-    int bits = 0;
+    int bits = 0;        // 0 for the lossless and arithmetic kinds, that PDF readers do not show
     int orientation = 1; // EXIF: 1 to 8
     double dpi_x = 0, dpi_y = 0; // 0 when it does not say
     bool adobe = false;  // CMYK values are inverted
