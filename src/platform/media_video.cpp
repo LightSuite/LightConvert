@@ -460,7 +460,7 @@ void VideoWriter::sound_notes(Result* r) const
 {
     if (!audio_)
         return;
-    for (const std::wstring& n : audio_->source().notes)
+    for (const std::wstring& n : audio_->source().lost.notes)
         r->note(n);
     if (!audio_->error().empty())
         r->note(L"Part of the sound was lost. " + audio_->error());
@@ -531,7 +531,7 @@ static Result encode_video(const Job& job, bool allow_hardware)
     if (fps > fastest) {
         fps = std::max(fps, video.fps);
         fps /= std::ceil(fps / fastest);
-        r.note(L"The video has now " + std::to_wstring(std::lround(fps)) + L" pictures for each second: the encoder of Windows does not go faster with this size");
+        r.note(L"The video has now " + std::to_wstring((int)std::lround(fps)) + L" pictures for each second: the encoder of Windows does not go faster with this size");
     }
     FramePicker picker(video.fps <= 0 || fps < video.fps - 0.01 ? fps : 0);
     // More than what the original has would only make the file bigger.

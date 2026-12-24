@@ -52,9 +52,12 @@ public:
         }
         block->resize(n * channels);
         pcm_to_float(l_, raw_.data(), block->size(), block->data());
-        for (size_t i = 0; l_.kind == PcmLayout::Float && notes.empty() && i < block->size(); i++)
-            if (std::fabs((*block)[i]) > 1.0001f)
-                notes.push_back(L"The sound goes over the maximum in some places. The excess was cut");
+        if (l_.kind == PcmLayout::Float && lost.notes.empty())
+            for (const float v : *block)
+                if (std::fabs(v) > 1.0001f) {
+                    lost.note(L"The sound goes over the maximum in some places. The excess was cut");
+                    break;
+                }
         *at = (int64_t)at_;
         at_ += n;
         return true;
@@ -131,7 +134,7 @@ public:
         const unsigned total = stb_vorbis_stream_length_in_samples(v_);
         seconds = total == ~0u ? 0 : (double)total / rate;
         if (ogg.chained())
-            notes.push_back(L"The file has several recordings one after another. Only the first one was converted");
+            lost.note(L"The file has several recordings one after another. Only the first one was converted");
         return true;
     }
     void seek(int64_t frame) override
@@ -204,7 +207,7 @@ public:
         end_ = ogg_->last_granule() - base_ - skip_;
         seconds = end_ > 0 ? end_ / 48000.0 : 0;
         if (ogg_->chained())
-            notes.push_back(L"The file has several recordings one after another. Only the first one was converted");
+            lost.note(L"The file has several recordings one after another. Only the first one was converted");
 
         IMFActivate** list = nullptr;
         UINT32 count = 0;
@@ -354,7 +357,7 @@ public:
             others += SUCCEEDED(there) && SUCCEEDED(t->GetMajorType(&kind)) && kind == MFMediaType_Audio;
         }
         if (others > 1)
-            notes.push_back(L"The file has " + std::to_wstring(others) + L" sound tracks. Only the first one was kept");
+            lost.note(L"The file has " + std::to_wstring(others) + L" sound tracks. Only the first one was kept");
         seconds = reader_.seconds();
         shift_ = std::llround(edits_of(job).audio * rate);
         InputFile in;
@@ -432,7 +435,7 @@ public:
                 if (!at_)
                     error = codec_error(format_, sub_, FAILED(hr) ? hr : MF_E_INVALID_STREAM_DATA);
                 else
-                    notes.push_back(L"The file is damaged. The sound after the damage was lost");
+                    lost.note(L"The file is damaged. The sound after the damage was lost");
                 return false;
             }
             if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
@@ -440,7 +443,7 @@ public:
                 if (FAILED(read_type()) || r != rate || c != channels) {
                     rate = r;
                     channels = c;
-                    notes.push_back(L"The sound changes its format in the middle of the file. The rest was lost");
+                    lost.note(L"The sound changes its format in the middle of the file. The rest was lost");
                     return false;
                 }
             }
@@ -448,7 +451,7 @@ public:
                 // The length is only a guess in AAC, and in MP3 without a table.
                 const bool sure = sub_ == MFAudioFormat_MP3 ? last_ != INT64_MAX : format_info(format_).family == Family::Audio && format_ != Fmt::Aac;
                 if (sure && at_ < (seconds * 0.99 - 0.5) * rate)
-                    notes.push_back(kCutNote);
+                    lost.note(kCutNote);
                 return false;
             }
             if (!s)
@@ -499,7 +502,7 @@ private:
         silence_ = std::min(until - at_, quiet_ / channels);
         quiet_ -= silence_ * channels;
         if (silence_ < until - at_)
-            notes.push_back(L"The file has hours without sound in the middle. They were made shorter");
+            lost.note(L"The file has hours without sound in the middle. They were made shorter");
     }
 
     static const DWORD kStream = (DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM;
@@ -652,7 +655,7 @@ bool plan_audio(Fmt to, const AudioSource& in, const Options& o, AudioPlan* p, R
     const auto fits = [&] {
         if (p->rate / in.rate <= 64)
             return true;
-        r->error = L"This sound has only " + std::to_wstring(in.rate) + L" samples for each second. It can only be converted to WAV, without changing them";
+        r->error = L"This sound has a rate of only " + std::to_wstring(in.rate) + L" Hz. It can only be converted to WAV, without changing the rate";
         return false;
     };
     if (to == Fmt::Wav) {
@@ -858,7 +861,7 @@ Result convert_audio(const Job& job)
             r.note(L"The title, artist and cover of the original could not be kept");
         out.commit(&r);
     }
-    for (const std::wstring& n : track.source().notes)
+    for (const std::wstring& n : track.source().lost.notes)
         r.note(n);
     return r;
 }

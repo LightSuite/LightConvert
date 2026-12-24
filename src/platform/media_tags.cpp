@@ -1,5 +1,4 @@
 #include "media_mf.h"
-#include <algorithm>
 #include <shlwapi.h>
 
 #include <propkey.h>
@@ -82,38 +81,32 @@ bool overwrite(const std::wstring& path, uint64_t at, const void* data, size_t s
 static bool add_flac_cover(const std::wstring& path, const std::string& cover)
 {
     // In a new file: if the disk is full, the one without a cover is still good.
-    const std::wstring with = path + L".cover";
-    bool good = false;
+    Result r;
     {
         InputFile file;
-        std::string piece = flac_picture(cover), all(42, '\0');
-        if (piece.empty() || !file.open(path, nullptr) || file.read(&all[0], 42) != 42 || memcmp(all.data(), "fLaC", 4))
+        OutputFile out;
+        char head[42];
+        std::string block = flac_picture(cover);
+        if (block.empty() || !file.open(path, nullptr) || file.read(head, 42) != 42 || memcmp(head, "fLaC", 4) || !out.open(file_folder(path), L"cover", L"flac", &r.error))
             return false;
         // After the first block, that always has 34 bytes.
-        piece[0] = (char)((all[4] & 128) | 6);
-        all[4] = (char)(all[4] & 127);
-        piece = all + piece;
-        const HANDLE h = CreateFileW(long_path(with).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
-        if (h == INVALID_HANDLE_VALUE)
-            return false;
+        block[0] = (char)((head[4] & 128) | 6);
+        head[4] = (char)(head[4] & 127);
+        out.write(head, 42);
+        out.write(block.data(), block.size());
         uint64_t left = file.size() - 42;
-        DWORD done = 0;
-        for (;;) {
-            good = WriteFile(h, piece.data(), (DWORD)piece.size(), &done, nullptr) && done == piece.size();
-            if (!good || !left)
-                break;
-            piece.resize((size_t)std::min<uint64_t>(left, 1 << 20));
-            good = file.read(&piece[0], piece.size()) == piece.size();
-            if (!good)
-                break;
-            left -= piece.size();
+        for (size_t n = 1; left && n; left -= n) {
+            n = file.read(&block[0], block.size());
+            out.write(block.data(), n);
         }
-        CloseHandle(h);
+        if (left || !out.commit(&r))
+            return false;
     }
-    good = good && MoveFileExW(long_path(with).c_str(), long_path(path).c_str(), MOVEFILE_REPLACE_EXISTING);
-    if (!good)
-        DeleteFileW(long_path(with).c_str());
-    return good;
+    const std::wstring with = long_path(r.files[0]);
+    if (MoveFileExW(with.c_str(), long_path(path).c_str(), MOVEFILE_REPLACE_EXISTING))
+        return true;
+    DeleteFileW(with.c_str());
+    return false;
 }
 
 bool write_tags(const std::wstring& path, Fmt format, const Tags& t)

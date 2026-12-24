@@ -1,3 +1,5 @@
+#include <new>
+
 #include "engines.h"
 #include "media_mf.h"
 
@@ -43,23 +45,32 @@ struct MediaWork {
     std::atomic<bool> stop{false};
     std::atomic<double> progress{0};
     Result result;
-    std::exception_ptr failure;
+    bool failed = false, no_memory = false;
     const HANDLE ended = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    ~MediaWork() { CloseHandle(ended); }
+    std::atomic<int> owners{2};
+    void release()
+    {
+        if (!--owners) {
+            CloseHandle(ended);
+            delete this;
+        }
+    }
 
     static DWORD WINAPI thread(void* p)
     {
-        const std::unique_ptr<std::shared_ptr<MediaWork>> hold(static_cast<std::shared_ptr<MediaWork>*>(p));
-        MediaWork& w = **hold;
+        MediaWork* w = static_cast<MediaWork*>(p);
         {
             const ComThread com;
             try {
-                w.result = run(w.job);
-            } catch (...) {
-                w.failure = std::current_exception();
+                w->result = run(w->job);
+            } catch (const std::bad_alloc&) {
+                w->no_memory = true;
+            } catch (const std::exception&) {
+                w->failed = true;
             }
         }
-        SetEvent(w.ended);
+        SetEvent(w->ended);
+        w->release();
         return 0;
     }
 };
@@ -68,15 +79,16 @@ struct MediaWork {
 // from outside, so after a stop it gets a moment to clean and then it is left behind.
 Result engine_media(const Job& job)
 {
-    const auto w = std::make_shared<MediaWork>();
+    MediaWork* const w = new MediaWork;
     w->job = job;
     w->job.cancel = &w->stop;
-    w->job.progress = [p = w.get()](double done) { p->progress.store(done, std::memory_order_relaxed); };
-    auto hold = std::make_unique<std::shared_ptr<MediaWork>>(w);
-    const HANDLE h = CreateThread(nullptr, 0, MediaWork::thread, hold.get(), CREATE_SUSPENDED, nullptr);
-    if (!h)
-        return fail(last_error_text());
-    hold.release();
+    w->job.progress = [w](double done) { w->progress.store(done, std::memory_order_relaxed); };
+    const HANDLE h = CreateThread(nullptr, 0, MediaWork::thread, w, CREATE_SUSPENDED, nullptr);
+    if (!h) {
+        w->owners = 1;
+        w->release();
+        throw std::bad_alloc(); // nothing else stops a thread from starting
+    }
     SetThreadPriority(h, GetThreadPriority(GetCurrentThread()));
     ResumeThread(h);
     CloseHandle(h);
@@ -85,14 +97,21 @@ Result engine_media(const Job& job)
     while (WaitForSingleObject(w->ended, 50) == WAIT_TIMEOUT) {
         if (job.cancelled()) {
             w->stop = true;
-            if (!left--)
+            if (!left--) {
+                w->release();
                 return stopped();
+            }
         }
         const double done = w->progress.load(std::memory_order_relaxed);
         if (done != told)
             job.report(told = done);
     }
-    if (w->failure)
-        std::rethrow_exception(w->failure);
-    return std::move(w->result);
+    const Result r = std::move(w->result);
+    const bool failed = w->failed, no_memory = w->no_memory;
+    w->release();
+    if (no_memory) // convert() has the words for these
+        throw std::bad_alloc();
+    if (failed)
+        throw std::exception();
+    return r;
 }

@@ -7,6 +7,8 @@
 #include "files.h"
 #include "gif_writer.h"
 #include "image.h"
+#include "media_facts.h"
+#include "media_video.h"
 #include "mp4_edits.h"
 #include "ogg.h"
 #include "pcm.h"
@@ -294,6 +296,172 @@ static uint64_t wav_frames(const std::wstring& path, int first, double limit, in
     return l.frames;
 }
 
+// An element of Matroska, with a length of 8 bytes.
+static std::string ebml(uint32_t id, const std::string& body)
+{
+    std::string name = be(id, 4);
+    name.erase(0, name.find_first_not_of('\0'));
+    return name + "\x01" + be(body.size(), 7) + body;
+}
+
+// Tracks of sound without compression that begin at a time, or a video without packets.
+static std::string test_mkv(int tracks, int start, int blocks, bool video)
+{
+    std::string all, sound;
+    for (int i = 1; i <= tracks; i++)
+        all += ebml(0xAE, ebml(0xD7, be(i, 1)) + ebml(0x73C5, be(i, 1)) + ebml(0x83, be(2, 1)) + ebml(0x86, "A_PCM/INT/LIT") +
+                              ebml(0xE1, ebml(0xB5, be(0x46FA0000, 4)) + ebml(0x9F, be(1, 1)) + ebml(0x6264, be(16, 1)))); // 32000 Hz
+    if (video)
+        all += ebml(0xAE, ebml(0xD7, be(9, 1)) + ebml(0x83, be(1, 1)) + ebml(0xE0, ebml(0xB0, be(720, 2)) + ebml(0xBA, be(576, 2)) + ebml(0x54B0, be(4, 1)) + ebml(0x54BA, be(3, 1))));
+    for (int i = 0; i < blocks; i++) {
+        std::string group = ebml(0xE7, be(start + i * 100, 4));
+        for (int t = 1; t <= tracks; t++)
+            group += ebml(0xA3, be(0x80 | t, 1) + be(0, 2) + "\x80" + std::string(6400, (char)t));
+        sound += ebml(0x1F43B675, group);
+    }
+    return ebml(0x1A45DFA3, ebml(0x4282, "matroska") + ebml(0x4287, be(4, 1)) + ebml(0x4285, be(2, 1))) +
+           ebml(0x18538067, ebml(0x1549A966, ebml(0x2AD7B1, be(1000000, 3))) + ebml(0x1654AE6B, all) + sound);
+}
+
+static bool has_note(const Result& r, const wchar_t* part)
+{
+    for (const std::wstring& n : r.notes)
+        if (n.find(part) != std::wstring::npos)
+            return true;
+    return false;
+}
+
+TEST_GROUP(media_facts)
+{
+    const std::string mkv = test_mkv(1, 100000, 1, true);
+    MediaFacts f = read_media_facts(reader(mkv), mkv.size());
+    CHECK(f.start == 100 && std::fabs(f.aspect - 16.0 / 15) < 1e-9 && !f.cut);
+    CHECK(read_media_facts(reader(mkv), mkv.size() - 1).cut);
+    const std::string wav = tone_wav(4000), mp4 = box("ftyp", "isom") + box("free", std::string(60, 0)) + box("mdat", std::string(500, 0));
+    CHECK(!read_media_facts(reader(wav), wav.size()).cut && read_media_facts(reader(wav), 9000).cut);
+    CHECK(!read_media_facts(reader(mp4), mp4.size()).cut && read_media_facts(reader(mp4), mp4.size() - 1).cut);
+    // The broken sizes end, and the numbers make sense.
+    damage(mkv.substr(0, 400), [&](const std::string& bad) {
+        f = read_media_facts(reader(bad), bad.size());
+        if (!(f.start >= 0) || !(f.aspect >= 0.1 && f.aspect <= 10))
+            CHECK(!"strange facts");
+    });
+
+    // A table of MP3 that only knows about the first of two files.
+    std::string mp3 = "\xFF\xFB\x90\x40" + std::string(32, 0) + "Info" + be(3, 4) + be(10, 4) + be(4170, 4) + "LAME3.100" + std::string(12, 0);
+    mp3.resize(417);
+    for (int i = 0; i < 9; i++)
+        mp3 += "\xFF\xFB\x90\x40" + std::string(413, 0);
+    Mp3Gaps g = read_mp3_gaps(reader(mp3), mp3.size());
+    CHECK(!g.joined && g.samples == 11520);
+    mp3 += mp3;
+    g = read_mp3_gaps(reader(mp3), mp3.size());
+    CHECK(g.joined && g.samples == 23040);
+}
+
+TEST_GROUP(media_strange)
+{
+    const std::wstring dir = test_folder();
+    // A rate that would need a table of 390 MB, and one that would fill the disk.
+    const double before = (double)GetTickCount64();
+    Resampler odd(1535999, 44100, 1);
+    std::vector<float> out;
+    odd.push(std::vector<float>(1535999, 0.5f).data(), 1535999, &out);
+    odd.finish(&out);
+    CHECK_MSG(std::abs((int)out.size() - 44100) < 2 && std::fabs(out[22050] - 0.5f) < 1e-3f, std::to_string(out.size()));
+    CHECK((double)GetTickCount64() - before < 3000);
+    std::string slow = tone_wav(100);
+    slow.replace(24, 4, le(1, 4));
+    CHECK(save(dir + L"\\slow.wav", slow));
+    CHECK(run(dir + L"\\slow.wav", Fmt::Wav, Fmt::Wav).ok);
+    Options up;
+    up.sample_rate = 48000;
+    CHECK(run(dir + L"\\slow.wav", Fmt::Wav, Fmt::Wav, up).error.find(L"only 1 Hz") != std::wstring::npos);
+
+    // Speakers over the middle go to both sides.
+    const float top[3] = {0, 0, 1};
+    out.clear();
+    mix_channels(top, 1, 3, 0x2003, 2, &out);
+    CHECK(out[0] == out[1] && out[0] > 0);
+
+    // Sound over the maximum is cut, and it says so.
+    std::string loud = "RIFF" + le(36 + 16, 4) + "WAVEfmt " + le(16, 4) + le(3, 2) + le(1, 2) + le(8000, 4) + le(32000, 4) + le(4, 2) + le(32, 2) + "data" + le(16, 4) + le(0x3F000000, 4) + le(0x3FC00000, 4) + le(0, 8);
+    CHECK(save(dir + L"\\loud.wav", loud));
+    Result r = run(dir + L"\\loud.wav", Fmt::Wav, Fmt::Wav);
+    CHECK(r.ok && has_note(r, L"maximum"));
+    loud.replace(48, 4, le(0x3F000000, 4));
+    CHECK(save(dir + L"\\soft.wav", loud));
+    r = run(dir + L"\\soft.wav", Fmt::Wav, Fmt::Wav);
+    CHECK(r.ok && r.notes.empty());
+
+    // The memory of a picture is never read outside, whatever its type says.
+    const MfSession session;
+    if (!session.ok)
+        return;
+    VideoFrame f;
+    Com<IMFMediaBuffer> buffer;
+    BYTE* data = nullptr;
+    f.sample = new_frame(64, 48, &buffer, &data);
+    memset(data, 77, 64 * 48 * 3 / 2);
+    buffer->Unlock();
+    const auto reads = [&](int width, int height, int stride, int rows, int left, int top_line, bool deep) {
+        f.layout.width = width;
+        f.layout.height = height;
+        f.layout.stride = stride;
+        f.layout.rows = rows;
+        f.layout.left = left;
+        f.layout.top = top_line;
+        f.layout.deep = deep;
+        const FramePixels p(f);
+        return p.y != nullptr;
+    };
+    CHECK(reads(64, 48, 64, 48, 0, 0, false) && reads(63, 47, 64, 48, 0, 0, false) && reads(60, 44, 64, 48, 4, 4, false) && reads(32, 24, 64, 24, 0, 0, true));
+    CHECK(!reads(4096, 2160, 4096, 2160, 0, 0, false) && !reads(64, 48, 64, 49, 0, 0, false) && !reads(64, 48, 64, 48, 2, 0, false) && !reads(64, 48, 64, 48, 0, 0, true) && !reads(64, 48, -64, 48, 0, 0, false));
+
+    // A picture that lasts 6 seconds with sound took a minute.
+    CHECK(save(dir + L"\\long.wav", tone_wav(kRate * 7)));
+    Job job;
+    job.input = dir + L"\\long.wav";
+    job.from = Fmt::Wav;
+    job.to = Fmt::Mp4;
+    std::wstring error;
+    std::unique_ptr<AudioSource> source = open_audio(job, &error, nullptr);
+    AudioPlan plan;
+    CHECK(source && plan_audio(Fmt::Mp4, *source, job.options, &plan, &r));
+    if (source && plan.type) {
+        VideoWriter w(job, std::make_unique<AudioTrack>(job, std::move(source), plan.rate, plan.channels));
+        HRESULT hr = w.open(dir + L"\\slides.mp4", 64, 48, 25, 1e5, plan, false);
+        const ULONGLONG start = GetTickCount64();
+        for (const int second : {0, 6})
+            if (SUCCEEDED(hr))
+                hr = w.add(f.sample, second * kSecond, kSecond);
+        hr = SUCCEEDED(hr) ? w.finish(7 * kSecond) : hr;
+        CHECK_MSG(SUCCEEDED(hr) && GetTickCount64() - start < 5000, std::to_string(GetTickCount64() - start));
+    }
+
+    // Times that begin at 100 seconds, a second track, and a file without its end.
+    const std::string mkv = test_mkv(2, 100000, 10, false);
+    CHECK(save(dir + L"\\late.mkv", mkv) && save(dir + L"\\cut.mkv", mkv.substr(0, mkv.size() - 40000)));
+    r = run(dir + L"\\late.mkv", Fmt::Mkv, Fmt::Wav);
+    CHECK_MSG(r.ok && has_note(r, L"2 sound tracks") && !has_note(r, L"incomplete"), narrow(r.error));
+    if (r.ok)
+        CHECK_MSG(file_size(r.files[0]) == 44 + 64000, std::to_string(file_size(r.files[0])));
+    r = run(dir + L"\\cut.mkv", Fmt::Mkv, Fmt::Wav);
+    CHECK_MSG(r.ok && has_note(r, L"incomplete"), narrow(r.error));
+
+    // After a stop there are no more answers.
+    std::atomic<bool> stop{false};
+    job.input = dir + L"\\late.mkv";
+    job.from = Fmt::Mkv;
+    job.cancel = &stop;
+    MediaReader reader;
+    DWORD flags = 0;
+    LONGLONG time = 0;
+    Com<IMFSample> s;
+    const DWORD sound = (DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM;
+    CHECK(SUCCEEDED(reader.open(job, false)) && SUCCEEDED(reader->SetStreamSelection(sound, TRUE)) && SUCCEEDED(reader.read(sound, &flags, &time, &s)) && time == 0 && s);
+}
+
 TEST_GROUP(media_convert)
 {
     const std::wstring dir = test_folder(), wav = dir + L"\\tone.wav";
@@ -356,6 +524,19 @@ TEST_GROUP(media_convert)
             CHECK(abs(p[30 * 4 + 2] - 40) < 12 && abs(p[30 * 4] - 220) < 12);
         } else {
             CHECK(!"the picture cannot be read");
+        }
+        // A low speed does not change the length.
+        Options slow;
+        slow.fps = 3;
+        for (const Fmt to : {Fmt::Mp4, Fmt::Wmv}) {
+            r = run(dir + L"\\square.gif", Fmt::Gif, to, slow);
+            Job job;
+            job.input = r.ok ? r.files[0] : L"";
+            job.from = to;
+            const MfSession session;
+            MediaReader reader;
+            const double seconds = r.ok && SUCCEEDED(reader.open(job, true)) ? reader.seconds() : 0;
+            CHECK_MSG(std::fabs(seconds - 1) < 0.06, std::to_string(seconds));
         }
         r = run(video.files[0], Fmt::Mp4, Fmt::Gif);
         CHECK_MSG(r.ok, narrow(r.error));

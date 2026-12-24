@@ -115,7 +115,7 @@ public:
     int bits = 16;          // worth keeping: 16 or 24
     double seconds = 0;     // 0 when it is not known
     std::wstring error;     // set when it fails
-    std::vector<std::wstring> notes;
+    Result lost;            // only its notes
     Tags tags;              // only of the formats that LightConvert reads by itself
     bool has_tags = false;  // it was one of those
 
