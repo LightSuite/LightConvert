@@ -678,12 +678,12 @@ int App::options_view(Ui& ui, const RECT& r, uint32_t id, Fmt from, Fmt to, Opti
         for (int i = 0; i < 5; i++)
             if (marks[i] == o.delimiter)
                 now = i;
-        choice("delimiter", L"Columns are separated by", {L"Find it", L"Comma ,", L"Semicolon ;", L"Tab", L"Vertical bar |"}, now, [](Options& o, int i) { o.delimiter = marks[i]; });
+        choice("delimiter", L"Columns are separated by", {L"Automatic", L"Comma ,", L"Semicolon ;", L"Tab", L"Vertical bar |"}, now, [](Options& o, int i) { o.delimiter = marks[i]; });
     }
     if (from == Fmt::Csv || from == Fmt::Tsv || from == Fmt::Txt || from == Fmt::Md)
-        choice("encoding", L"Letters are written in", {L"Find it", L"UTF-8", L"UTF-16", L"UTF-16 big endian", L"Windows-1252"}, (int)o.encoding, [](Options& o, int i) { o.encoding = (Encoding)i; });
+        choice("encoding", L"Text encoding", {L"Automatic", L"UTF-8", L"UTF-16", L"UTF-16 big endian", L"Windows-1252"}, (int)o.encoding, [](Options& o, int i) { o.encoding = (Encoding)i; });
     if ((from == Fmt::Csv || from == Fmt::Tsv) && (to == Fmt::Xlsx || to == Fmt::Json || to == Fmt::Ndjson)) {
-        toggle("types", L"Find numbers and dates", &Options::detect_types);
+        toggle("types", L"Detect numbers and dates", &Options::detect_types);
         if (o.detect_types)
             choice("dates", L"03/04/2025 is", {L"3 April", L"March 4"}, (int)o.date_order, [](Options& o, int i) { o.date_order = (DateOrder)i; });
     }
