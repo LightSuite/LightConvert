@@ -1255,20 +1255,6 @@ static bool read_7z(const Job& job, const InputFile& in, Flow& flow, TarTool& to
 
 // ---- Engine ----
 
-// Windows marks what comes from the Internet, and warns before opening it. A new archive with
-// the same contents must keep that mark.
-static void copy_internet_mark(const std::wstring& from, const std::wstring& to)
-{
-    static const wchar_t name[] = L":Zone.Identifier";
-    Buffer mark;
-    if (!read_start(from + name, &mark, 4096) || !mark.size)
-        return;
-    Handle h;
-    DWORD n = 0;
-    h.h = CreateFileW(long_path(to + name).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    WriteFile(h.h, mark.data.get(), (DWORD)mark.size, &n, nullptr);
-}
-
 Result engine_archive(const Job& job)
 {
     Result r;
@@ -1343,7 +1329,6 @@ Result engine_archive(const Job& job)
         return r;
     }
     flow.notes(&r);
-    if (out.commit(&r))
-        copy_internet_mark(job.input, r.files[0]);
+    out.commit(&r);
     return r;
 }
