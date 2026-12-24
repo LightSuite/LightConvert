@@ -43,7 +43,7 @@ private:
     int64_t start_ = 0;
     VideoFrame ready_[2];
     int waiting_ = 0;
-    bool any_ = false;
+    bool any_ = false, deep_ = false;
 };
 
 // Reads the memory of a frame while it exists.
@@ -57,6 +57,8 @@ public:
 private:
     Com<IMFMediaBuffer> buffer_;
     Com<IMF2DBuffer> plane_;
+    bool locked_ = false;
+    std::vector<uint8_t> eight_; // when the source has more bits
 };
 
 // Cuts, scales and turns the pictures of a source.

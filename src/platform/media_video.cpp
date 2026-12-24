@@ -37,8 +37,14 @@ HRESULT VideoSource::read_type()
     get_pair(t.get(), MF_MT_FRAME_SIZE, &w, &h);
     if (!w || !h || w > 16384 || h > 16384)
         return MF_E_INVALIDMEDIATYPE;
+    // The VP9 decoder changes to this one by itself with 10 bits.
+    GUID sub{};
+    t->GetGUID(MF_MT_SUBTYPE, &sub);
+    deep_ = sub == MFVideoFormat_P010 || sub == MFVideoFormat_P016;
+    if (!deep_ && sub != MFVideoFormat_NV12)
+        return MF_E_INVALIDMEDIATYPE;
     frame_height_ = (int)h;
-    stride_ = (int)get_u32(t.get(), MF_MT_DEFAULT_STRIDE, w);
+    stride_ = (int)get_u32(t.get(), MF_MT_DEFAULT_STRIDE, deep_ ? w * 2 : w);
     left_ = top_ = 0;
     width = (int)w;
     height = (int)h;
@@ -211,21 +217,37 @@ FramePixels::FramePixels(const VideoFrame& f, const VideoSource& v)
         if (FAILED(buffer_->Lock(&p, nullptr, &size)))
             return;
         pitch = v.stride_;
-        if (pitch < v.width || (uint64_t)pitch * v.frame_height_ * 3 / 2 > size) {
+        if (pitch < v.width * (v.deep_ ? 2 : 1) || (uint64_t)pitch * v.frame_height_ * 3 / 2 > size) {
             buffer_->Unlock();
             return;
         }
     }
+    locked_ = true;
     stride = (int)pitch;
-    y = p + (ptrdiff_t)v.top_ * pitch + v.left_;
-    uv = p + (ptrdiff_t)(v.frame_height_ + v.top_ / 2) * pitch + v.left_;
+    const int left = v.left_ * (v.deep_ ? 2 : 1);
+    y = p + (ptrdiff_t)v.top_ * pitch + left;
+    uv = p + (ptrdiff_t)(v.frame_height_ + v.top_ / 2) * pitch + left;
+    if (v.deep_) {
+        // The high byte of each number is the picture of 8 bits.
+        const int w = (v.width + 1) & ~1, h = v.height, half = (h + 1) / 2;
+        eight_.resize((size_t)w * (h + half));
+        for (int row = 0; row < h + half; row++) {
+            const uint8_t* from = (row < h ? y + (ptrdiff_t)row * pitch : uv + (ptrdiff_t)(row - h) * pitch) + 1;
+            uint8_t* to = &eight_[(size_t)row * w];
+            for (int x = 0; x < (row < h ? v.width : w); x++)
+                to[x] = from[x * 2];
+        }
+        stride = w;
+        y = eight_.data();
+        uv = y + (size_t)w * h;
+    }
 }
 
 FramePixels::~FramePixels()
 {
-    if (plane_)
+    if (locked_ && plane_)
         plane_->Unlock2D();
-    else if (y)
+    else if (locked_)
         buffer_->Unlock();
 }
 

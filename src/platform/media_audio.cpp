@@ -174,7 +174,6 @@ public:
             error = L"This Opus file has more than two channels, which LightConvert cannot read";
             return false;
         }
-        head_ = p.data;
         if (ogg_->next(&p) && p.data.size() > 8 && !memcmp(p.data.data(), "OpusTags", 8))
             parse_vorbis_comment(p.data.data() + 8, p.data.size() - 8, &tags);
         rate = 48000;
@@ -304,7 +303,6 @@ private:
 
     Buffer file_;
     std::unique_ptr<OggReader> ogg_;
-    std::vector<uint8_t> head_;
     Com<IMFTransform> mft_;
     float gain_ = 1;
     int64_t skip_ = 0, base_ = 0, end_ = 0, at_ = 0; // samples since the start of the stream
