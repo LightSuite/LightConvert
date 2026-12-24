@@ -9,6 +9,10 @@
 
 #include <utility>
 
+#ifdef LC_DPI // to see another scale without changing the one of the screen: LC_FLAGS=-DLC_DPI=144
+#define GetDpiForWindow(window) LC_DPI
+#endif
+
 // Owns a COM object.
 template <class T> class Com {
 public:

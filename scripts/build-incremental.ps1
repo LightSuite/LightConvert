@@ -1,5 +1,6 @@
 # Compiles what changed and links the app and the tests (called by build.bat).
 # LC_OUT chooses another output folder, so several copies can build at the same time.
+# LC_FLAGS adds compiler options, for tests; give it a folder of its own.
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Set-Location $root
@@ -19,6 +20,7 @@ if ($open) {
 $flags = @('-Os', '-s', '-ffunction-sections', '-fdata-sections', '-DUNICODE', '-D_UNICODE',
            '-D_WIN32_WINNT=0x0A00', '-DWINVER=0x0A00', '-DNTDDI_VERSION=0x0A00000B',
            '-Isrc', '-Isrc/core', '-Isrc/platform', '-Ithird_party')
+if ($env:LC_FLAGS) { $flags += $env:LC_FLAGS -split ' ' }
 $cxx = @('-std=c++17', '-Wall', '-Wextra', '-Wno-cast-function-type')
 $libs = @('-lole32', '-loleaut32', '-luuid', '-lwindowscodecs', '-ldwrite', '-ldwmapi', '-luxtheme', '-lgdi32',
           '-luser32', '-lshell32', '-lshlwapi', '-lcomdlg32', '-lcomctl32', '-ladvapi32', '-limm32')

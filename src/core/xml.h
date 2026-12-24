@@ -12,6 +12,7 @@ public:
 
     XmlReader(const char* data, size_t size) : p_(data), end_(data + size) {}
     explicit XmlReader(const std::string& s) : XmlReader(s.data(), s.size()) {} // s must outlive it
+    explicit XmlReader(std::string&&) = delete; // a temporary would not
 
     // An empty element gives Open and then Close.
     Token next();

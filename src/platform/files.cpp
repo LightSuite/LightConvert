@@ -218,6 +218,61 @@ static bool move_to_free_name(const std::wstring& from, const std::wstring& fold
     return false;
 }
 
+// To another disk Windows has to copy: under a temporary name until it is complete.
+static bool move_anywhere(const std::wstring& from, const std::wstring& folder, const std::wstring& stem, const std::wstring& ext, std::wstring* to)
+{
+    if (move_to_free_name(from, folder, stem, ext, to))
+        return true;
+    if (GetLastError() != ERROR_NOT_SAME_DEVICE)
+        return false;
+    const std::wstring temp = folder + L"\\" + temp_name();
+    if (CopyFileExW(long_path(from).c_str(), long_path(temp).c_str(), nullptr, nullptr, nullptr, COPY_FILE_FAIL_IF_EXISTS) && move_to_free_name(temp, folder, stem, ext, to)) {
+        DeleteFileW(long_path(from).c_str());
+        return true;
+    }
+    const DWORD e = GetLastError();
+    DeleteFileW(long_path(temp).c_str());
+    SetLastError(e);
+    return false;
+}
+
+bool place_result(std::vector<std::wstring>* files, const std::wstring& folder, const std::wstring& stem, std::wstring* error)
+{
+    std::wstring to;
+    const auto failed = [&] {
+        *error = last_error_text();
+        return false;
+    };
+    if (!make_folder(folder))
+        return failed();
+    if (files->size() == 1) {
+        const std::wstring name = file_name((*files)[0]);
+        const size_t dot = name.rfind(L'.');
+        if (!move_anywhere((*files)[0], folder, stem, dot == std::wstring::npos ? L"" : name.substr(dot + 1), &to))
+            return failed();
+        (*files)[0] = to;
+        return true;
+    }
+    const std::wstring from = file_folder((*files)[0]);
+    if (!move_to_free_name(from, folder, stem, L"", &to)) {
+        if (GetLastError() != ERROR_NOT_SAME_DEVICE)
+            return failed();
+        const std::wstring temp = folder + L"\\" + temp_name();
+        bool good = make_folder(temp);
+        for (const std::wstring& f : *files)
+            good = good && CopyFileExW(long_path(f).c_str(), long_path(temp + L"\\" + file_name(f)).c_str(), nullptr, nullptr, nullptr, COPY_FILE_FAIL_IF_EXISTS);
+        if (!good || !move_to_free_name(temp, folder, stem, L"", &to)) {
+            failed();
+            remove_folder(temp);
+            return false;
+        }
+        remove_folder(from);
+    }
+    for (std::wstring& f : *files)
+        f = to + L"\\" + file_name(f);
+    return true;
+}
+
 static const size_t kWriteBuffer = 1 << 18;
 
 bool OutputFile::open(const std::wstring& folder, const std::wstring& stem, const std::wstring& ext, std::wstring* error, bool keep_open)

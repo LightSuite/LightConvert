@@ -35,6 +35,9 @@ public:
     bool open(const std::wstring& path, Fmt format, std::wstring* error);
     int count() const { return (int)count_; }
 
+    // Size after turning it, without decoding.
+    bool size(int index, int* width, int* height) const;
+
     // max_side 0 keeps the size. It never makes a picture bigger. keep_deep allows more than
     // 8 bits per channel and palettes in the result.
     bool load(int index, int max_side, bool keep_deep, Picture* out, std::wstring* error);

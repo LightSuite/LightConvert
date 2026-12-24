@@ -517,6 +517,20 @@ bool ImageFile::load(int index, int max_side, bool keep_deep, Picture* out, std:
     return true;
 }
 
+bool ImageFile::size(int index, int* width, int* height) const
+{
+    HRESULT hr;
+    const Com<IWICBitmapFrameDecode> frame = frame_at(decoder_.get(), format_, (UINT)index, &hr);
+    UINT w = 0, h = 0;
+    if (!frame || FAILED(frame->GetSize(&w, &h)) || !w || !h)
+        return false;
+    if (orientation(frame.get(), format_) > 4)
+        std::swap(w, h);
+    *width = (int)w;
+    *height = (int)h;
+    return true;
+}
+
 // ---- Metadata ----
 
 bool ImageFile::has_metadata(int index) const
