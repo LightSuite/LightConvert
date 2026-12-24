@@ -11,6 +11,7 @@
 // wait before it.
 struct Mp4Edits {
     double video = 0, audio = 0;
+    bool parts = false; // some track has more pieces, that nobody applies
 };
 
 Mp4Edits read_mp4_edits(const ReadAt& read, uint64_t size);

@@ -36,6 +36,7 @@ public:
         bits = l_.bits > 16 ? 24 : 16;
         seconds = (double)l_.frames / rate;
         read_chunk_tags(read, file_.size(), aiff, &tags);
+        has_tags = true;
         return s;
     }
     void seek(int64_t frame) override { at_ = std::min((uint64_t)frame, l_.frames); }
@@ -51,6 +52,9 @@ public:
         }
         block->resize(n * channels);
         pcm_to_float(l_, raw_.data(), block->size(), block->data());
+        for (size_t i = 0; l_.kind == PcmLayout::Float && notes.empty() && i < block->size(); i++)
+            if (std::fabs((*block)[i]) > 1.0001f)
+                notes.push_back(L"The sound goes over the maximum in some places. The excess was cut");
         *at = (int64_t)at_;
         at_ += n;
         return true;
@@ -100,6 +104,7 @@ public:
                                                               : kDamaged;
             return false;
         }
+        has_tags = true;
         if (ogg.next(&p) && p.data.size() > 7)
             parse_vorbis_comment(p.data.data() + 7, p.data.size() - 7, &tags);
         // Everything it needs comes from one block: a damaged file cannot ask for more. The pages
@@ -117,6 +122,8 @@ public:
         const stb_vorbis_info info = stb_vorbis_get_info(v_);
         rate = (int)info.sample_rate;
         channels = info.channels;
+        if (channels == 7)
+            mask = 0x70F; // one behind and two at the sides, not the usual ones of Windows
         if (rate < 1 || rate > 768000 || channels < 1) {
             error = kDamaged;
             return false;
@@ -124,7 +131,7 @@ public:
         const unsigned total = stb_vorbis_stream_length_in_samples(v_);
         seconds = total == ~0u ? 0 : (double)total / rate;
         if (ogg.chained())
-            note = L"The file has several recordings one after another. Only the first one was converted";
+            notes.push_back(L"The file has several recordings one after another. Only the first one was converted");
         return true;
     }
     void seek(int64_t frame) override
@@ -159,6 +166,8 @@ private:
 // ---- Opus: own Ogg reader, and the decoder of Windows ----
 
 class OpusSource : public AudioSource {
+    const MfSession session_;
+
 public:
     bool open(Buffer file)
     {
@@ -174,6 +183,7 @@ public:
             error = L"This Opus file has more than two channels, which LightConvert cannot read";
             return false;
         }
+        has_tags = true;
         if (ogg_->next(&p) && p.data.size() > 8 && !memcmp(p.data.data(), "OpusTags", 8))
             parse_vorbis_comment(p.data.data() + 8, p.data.size() - 8, &tags);
         rate = 48000;
@@ -194,7 +204,7 @@ public:
         end_ = ogg_->last_granule() - base_ - skip_;
         seconds = end_ > 0 ? end_ / 48000.0 : 0;
         if (ogg_->chained())
-            note = L"The file has several recordings one after another. Only the first one was converted";
+            notes.push_back(L"The file has several recordings one after another. Only the first one was converted");
 
         IMFActivate** list = nullptr;
         UINT32 count = 0;
@@ -311,12 +321,14 @@ private:
 // ---- Everything else ----
 
 class MfSource : public AudioSource {
+    const MfSession session_;
+
 public:
     HRESULT open(const Job& job, bool* missing)
     {
-        path_ = job.input;
+        job_ = &job;
         format_ = job.from;
-        HRESULT hr = open_reader(path_, format_, false, &reader_);
+        HRESULT hr = reader_.open(job, false);
         if (FAILED(hr)) {
             error = media_error(hr);
             return hr;
@@ -329,27 +341,39 @@ public:
         native_->GetGUID(MF_MT_SUBTYPE, &sub_);
         hr = select();
         if (FAILED(hr)) {
-            error = codec_error(sub_, hr);
+            error = codec_error(format_, sub_, hr);
             return hr;
         }
-        seconds = reader_seconds(reader_.get());
+        int others = 0;
+        for (DWORD i = 0; i < 100; i++) {
+            Com<IMFMediaType> t;
+            GUID kind{};
+            const HRESULT there = reader_->GetNativeMediaType(i, 0, t.put());
+            if (there == MF_E_INVALIDSTREAMNUMBER)
+                break;
+            others += SUCCEEDED(there) && SUCCEEDED(t->GetMajorType(&kind)) && kind == MFMediaType_Audio;
+        }
+        if (others > 1)
+            notes.push_back(L"The file has " + std::to_wstring(others) + L" sound tracks. Only the first one was kept");
+        seconds = reader_.seconds();
         shift_ = std::llround(edits_of(job).audio * rate);
         InputFile in;
-        if (format_ == Fmt::Mp3 && in.open(path_, nullptr)) {
+        if (format_ == Fmt::Mp3 && in.open(job.input, nullptr)) {
             const Mp3Gaps g = read_mp3_gaps([&](uint64_t p, void* to, size_t n) { return in.read_at(p, to, n); }, in.size());
             if (g.frame) {
                 // Windows plays the table as a silent frame, and hides 528 of the 529 samples
                 // that every decoder adds.
                 shift_ = g.frame + g.before + 1;
-                last_ = g.samples;
+                if (!g.joined)
+                    last_ = g.samples;
                 seconds = (double)g.samples / rate;
             }
         }
         // Some codecs of Windows say yes and then fail.
         DWORD flags = 0;
         for (int i = 0; i < 100 && !ahead_ && !(flags & MF_SOURCE_READERF_ENDOFSTREAM); i++)
-            if (FAILED(hr = reader_->ReadSample(kStream, 0, nullptr, &flags, &ahead_time_, ahead_.put()))) {
-                error = codec_error(sub_, hr);
+            if (FAILED(hr = reader_.read(kStream, &flags, &ahead_time_, &ahead_))) {
+                error = codec_error(format_, sub_, hr);
                 return hr;
             }
         if (FAILED(hr = read_type())) { // Dolby only knows its channels now
@@ -368,7 +392,7 @@ public:
         if (sub_ == MFAudioFormat_MP3 || format_ == Fmt::Aac)
             return;
         const double to = (double)(frame + shift_) / rate - 0.3;
-        if (to > 1 && reader_seek(reader_.get(), to)) {
+        if (to > 1 && reader_.seek(to)) {
             ahead_.reset();
             wanted_ = frame;
             sought_ = true;
@@ -402,13 +426,13 @@ public:
             Com<IMFSample> s = std::move(ahead_);
             if (s)
                 time = ahead_time_;
-            const HRESULT hr = s ? S_OK : reader_->ReadSample(kStream, 0, nullptr, &flags, &time, s.put());
+            const HRESULT hr = s ? S_OK : reader_.read(kStream, &flags, &time, &s);
             if (FAILED(hr) || (flags & MF_SOURCE_READERF_ERROR)) {
                 // A cut file gives everything up to the damage.
                 if (!at_)
-                    error = codec_error(sub_, FAILED(hr) ? hr : MF_E_INVALID_STREAM_DATA);
+                    error = codec_error(format_, sub_, FAILED(hr) ? hr : MF_E_INVALID_STREAM_DATA);
                 else
-                    note = L"The file is damaged. The sound after the damage was lost";
+                    notes.push_back(L"The file is damaged. The sound after the damage was lost");
                 return false;
             }
             if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
@@ -416,12 +440,17 @@ public:
                 if (FAILED(read_type()) || r != rate || c != channels) {
                     rate = r;
                     channels = c;
-                    note = L"The sound changes its format in the middle of the file. The rest was lost";
+                    notes.push_back(L"The sound changes its format in the middle of the file. The rest was lost");
                     return false;
                 }
             }
-            if (flags & MF_SOURCE_READERF_ENDOFSTREAM)
+            if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
+                // The length is only a guess in AAC, and in MP3 without a table.
+                const bool sure = sub_ == MFAudioFormat_MP3 ? last_ != INT64_MAX : format_info(format_).family == Family::Audio && format_ != Fmt::Aac;
+                if (sure && at_ < (seconds * 0.99 - 0.5) * rate)
+                    notes.push_back(kCutNote);
                 return false;
+            }
             if (!s)
                 continue;
             Com<IMFMediaBuffer> b;
@@ -444,11 +473,11 @@ public:
             first_ = false;
             if (first && !sought_) {
                 at_ = std::min<int64_t>(0, where);
-                silence_ = where - at_; // the sound starts later than the picture
+                wait(where); // the sound starts later than the picture
             } else if (sought_) {
                 sought_ = false;
                 if (where > wanted_) { // it went too far
-                    if (FAILED(open_reader(path_, format_, false, &reader_)) || FAILED(select()))
+                    if (FAILED(reader_.open(*job_, false)) || FAILED(select()))
                         return false;
                     pending_.clear();
                     at_ = 0;
@@ -458,12 +487,21 @@ public:
                 at_ = where;
             } else if (where - at_ > rate / 20 && (seconds <= 0 || where < (seconds + 10) * rate)) {
                 // A hole in the recording: without the silence the rest would play too soon.
-                silence_ = where - at_;
+                wait(where);
             }
         }
     }
 
 private:
+    // Silence until a moment. A small file that says that it has days of it does not get them.
+    void wait(int64_t until)
+    {
+        silence_ = std::min(until - at_, quiet_ / channels);
+        quiet_ -= silence_ * channels;
+        if (silence_ < until - at_)
+            notes.push_back(L"The file has hours without sound in the middle. They were made shorter");
+    }
+
     static const DWORD kStream = (DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM;
 
     HRESULT select()
@@ -494,15 +532,16 @@ private:
         return channels < 1 || channels > 32 || rate < 1 || !layout_.frame_bytes() ? MF_E_INVALIDMEDIATYPE : S_OK;
     }
 
-    std::wstring path_;
+    const Job* job_ = nullptr;
     Fmt format_ = Fmt::None;
-    Com<IMFSourceReader> reader_;
+    MediaReader reader_;
     Com<IMFMediaType> native_;
     GUID sub_{};
     PcmLayout layout_;
     std::vector<float> pending_;
     Com<IMFSample> ahead_; // read when opening
     LONGLONG ahead_time_ = 0;
+    int64_t quiet_ = 512 << 20; // samples of silence that it can still add: 1 GB
     int64_t at_ = 0, silence_ = 0, wanted_ = 0, shift_ = 0, last_ = INT64_MAX;
     bool sought_ = false, first_ = true;
 };
@@ -553,10 +592,11 @@ std::unique_ptr<AudioSource> open_audio(const Job& job, std::wstring* error, boo
 
 // ---- Track ----
 
-AudioTrack::AudioTrack(std::unique_ptr<AudioSource> source, int rate, int channels, double start, double end)
-    : source_(std::move(source)), rate_(rate), channels_(channels)
+AudioTrack::AudioTrack(const Job& job, std::unique_ptr<AudioSource> source, int rate, int channels)
+    : job_(job), source_(std::move(source)), rate_(rate), channels_(channels)
 {
-    first_ = std::llround(start * source_->rate);
+    const double end = job.options.end;
+    first_ = std::llround(job.options.start * source_->rate);
     last_ = end > 0 ? std::llround(end * source_->rate) : INT64_MAX / 2;
     if (first_ > 0)
         source_->seek(first_);
@@ -570,6 +610,8 @@ bool AudioTrack::read(std::vector<float>* block)
 {
     block->clear();
     while (!done_) {
+        if (job_.cancelled())
+            return false;
         int64_t at = 0;
         const bool more = source_->next(&raw_, &at) && at < last_;
         const int from = source_->channels;
@@ -606,11 +648,18 @@ bool plan_audio(Fmt to, const AudioSource& in, const Options& o, AudioPlan* p, R
     const int kbps = o.audio_kbps ? o.audio_kbps : 192;
     const int bits = (to == Fmt::Wav || to == Fmt::Flac) ? in.bits : 16;
     const std::wstring name = format_info(to).name;
+    // A few bytes at 1 Hz would become gigabytes.
+    const auto fits = [&] {
+        if (p->rate / in.rate <= 64)
+            return true;
+        r->error = L"This sound has only " + std::to_wstring(in.rate) + L" samples for each second. It can only be converted to WAV, without changing them";
+        return false;
+    };
     if (to == Fmt::Wav) {
         p->rate = rate;
         p->channels = channels;
         p->bits = bits;
-        return true;
+        return fits();
     }
     const bool mp4 = to == Fmt::M4a || to == Fmt::Mp4;
     const GUID& subtype = mp4 ? MFAudioFormat_AAC : to == Fmt::Mp3 ? MFAudioFormat_MP3 : to == Fmt::Flac ? MFAudioFormat_FLAC : MFAudioFormat_WMAudioV8;
@@ -655,7 +704,7 @@ bool plan_audio(Fmt to, const AudioSource& in, const Options& o, AudioPlan* p, R
         r->note(L"The encoder of Windows does not support " + std::to_wstring(o.sample_rate) + L" Hz. It was made with " + std::to_wstring(p->rate) + L" Hz");
     if (o.audio_kbps && to != Fmt::Flac && std::abs(p->kbps - kbps) > 1)
         r->note(L"The encoder of Windows does not support " + std::to_wstring(kbps) + L" kbps with this sound. It was made with " + std::to_wstring(p->kbps) + L" kbps");
-    return true;
+    return fits();
 }
 
 // ---- WAV ----
@@ -716,8 +765,6 @@ static void write_wav(const Job& job, AudioTrack& track, const AudioPlan& p, dou
     std::vector<float> block;
     std::vector<uint8_t> raw;
     while (track.read(&block)) {
-        if (job.cancelled())
-            return;
         raw.resize(block.size() * p.bits / 8);
         float_to_pcm(block.data(), block.size(), p.bits, raw.data());
         if (!long_file && bytes + raw.size() > kWavLimit) {
@@ -730,7 +777,7 @@ static void write_wav(const Job& job, AudioTrack& track, const AudioPlan& p, dou
         if (seconds > 0)
             job.report(std::min(1.0, (double)bytes / align / p.rate / seconds));
     }
-    if (!(r->error = track.error()).empty())
+    if (job.cancelled() || !(r->error = track.error()).empty())
         return;
     if (!bytes) {
         r->error = L"There is no sound in that part of the file";
@@ -770,9 +817,9 @@ Result convert_audio(const Job& job)
         seconds = o.end;
     seconds = std::max(0.0, seconds - o.start);
     Tags tags = source->tags;
-    if (tags.empty())
-        tags = read_tags(job);
-    AudioTrack track(std::move(source), p.rate, p.channels, o.start, o.end);
+    if (!source->has_tags)
+        tags = read_tags(job, &r);
+    AudioTrack track(job, std::move(source), p.rate, p.channels);
 
     if (job.to == Fmt::Wav) {
         write_wav(job, track, p, seconds, tags, &r);
@@ -789,8 +836,6 @@ Result convert_audio(const Job& job)
             hr = w.get()->BeginWriting();
         std::vector<float> block;
         while (SUCCEEDED(hr) && track.read(&block)) {
-            if (job.cancelled())
-                return stopped();
             hr = w.write_audio(block);
             if (seconds > 0)
                 job.report(std::min(1.0, w.audio_time() * 1e-7 / seconds));
@@ -806,14 +851,14 @@ Result convert_audio(const Job& job)
         if (SUCCEEDED(hr))
             hr = w.finish();
         if (FAILED(hr)) {
-            r.error = media_error(hr);
+            r.error = writer_error(hr);
             return r;
         }
         if (!tags.empty() && !write_tags(out.temp_path(), job.to, tags))
             r.note(L"The title, artist and cover of the original could not be kept");
         out.commit(&r);
     }
-    if (!track.source().note.empty())
-        r.note(track.source().note);
+    for (const std::wstring& n : track.source().notes)
+        r.note(n);
     return r;
 }

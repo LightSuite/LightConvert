@@ -7,9 +7,18 @@
 
 static const int64_t kSecond = 10000000; // units of Media Foundation
 
+// Where the picture is in the memory of a frame. It can change in the middle of a video.
+struct FrameLayout {
+    int width = 0, height = 0; // of the visible part, before turning it
+    int stride = 0, rows = 0, left = 0, top = 0;
+    bool deep = false; // 16 bits for each number
+    YuvColor color;
+};
+
 struct VideoFrame {
     Com<IMFSample> sample;
     int64_t time = 0, duration = 0; // from the start that was asked
+    FrameLayout layout;
 };
 
 // Pictures of a video, in NV12 and in order.
@@ -20,57 +29,57 @@ public:
     bool next(VideoFrame* f); // false at the end
 
     GUID codec{};
-    int width = 0, height = 0;             // of the visible part, before turning it
+    int width = 0, height = 0;             // of the first picture, before turning it
     int show_width = 0, show_height = 0;   // as the user sees it
     int degrees = 0;                       // clockwise turn that it needs
     double fps = 0, seconds = 0, bitrate = 0; // 0 when they are not known
 
-    YuvColor color;
     bool hdr = false;
     std::wstring note;
 
 private:
-    friend class FramePixels;
     HRESULT start(double seconds);
     HRESULT read_type();
     bool read(VideoFrame* f);
-    std::wstring path_;
-    Fmt format_ = Fmt::None;
-    Com<IMFSourceReader> reader_;
+    const Job* job_ = nullptr;
+    MediaReader reader_;
     Com<IMFMediaType> native_;
     HRESULT failed_ = S_OK;
-    int frame_height_ = 0, stride_ = 0, left_ = 0, top_ = 0;
+    FrameLayout layout_; // of the next one
+    double aspect_ = 1; // width of a pixel
     int64_t start_ = 0;
     VideoFrame ready_[2];
     int waiting_ = 0;
-    bool any_ = false, deep_ = false;
+    bool any_ = false;
 };
 
 // Reads the memory of a frame while it exists.
 class FramePixels {
 public:
-    FramePixels(const VideoFrame& f, const VideoSource& v);
+    explicit FramePixels(const VideoFrame& f);
     ~FramePixels();
     const uint8_t *y = nullptr, *uv = nullptr; // nullptr when it fails
-    int stride = 0;
+    int stride = 0, width = 0, height = 0;
+    YuvColor color;
 
 private:
     Com<IMFMediaBuffer> buffer_;
-    Com<IMF2DBuffer> plane_;
+    Com<IMF2DBuffer2> plane_;
     bool locked_ = false;
     std::vector<uint8_t> eight_; // when the source has more bits
 };
 
-// Cuts, scales and turns the pictures of a source.
+// Cuts, scales and turns pictures.
 class FrameShaper {
 public:
     // Size of the output for the options, always even.
     void plan(const VideoSource& v, int height, int max_width);
-    bool to_nv12(const FramePixels& p, const VideoSource& v, uint8_t* out, int stride);
-    bool to_bgra(const FramePixels& p, const VideoSource& v, uint8_t* out, int stride);
+    bool to_nv12(const FramePixels& p, uint8_t* out, int stride);
+    bool to_bgra(const FramePixels& p, uint8_t* out, int stride);
     int width = 0, height = 0;
 
 private:
+    int degrees_ = 0;
     PlaneScaler luma_, chroma_;
     std::vector<uint8_t> scaled_, turned_;
 };
@@ -106,18 +115,17 @@ public:
     // The pictures must come in order. Each one lasts until the next.
     HRESULT add(Com<IMFSample> sample, int64_t time, int64_t duration);
     HRESULT finish(int64_t end); // of the last picture; 0 uses its duration
-    // What went wrong with the sound, if the video is fine.
-    std::wstring audio_note() const { return !audio_ ? std::wstring() : audio_->error().empty() ? audio_->source().note : L"Part of the sound was lost. " + audio_->error(); }
+    void sound_notes(Result* r) const;
 
 private:
-    HRESULT flush(int64_t until);
+    HRESULT flush(int64_t until, bool keep = false); // keep leaves the same picture for what follows
     HRESULT sound_until(int64_t time);
     const Job& job_;
     std::unique_ptr<AudioTrack> audio_;
     MediaWriter writer_;
     DWORD stream_ = 0;
     Com<IMFSample> held_;
-    int64_t held_time_ = 0, held_duration_ = 0;
+    int64_t held_time_ = 0, held_duration_ = 0, usual_ = 0;
     bool sound_done_ = false;
     std::vector<float> block_;
 };

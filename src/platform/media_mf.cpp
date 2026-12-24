@@ -40,6 +40,7 @@ std::wstring media_error(HRESULT hr)
     case MF_E_MP3_NOTFOUND:
     case MF_E_MP3_OUTOFDATA:
     case MF_E_MP3_NOTMP3: return L"The file is damaged or incomplete";
+    case kNoAnswer: return L"Windows did not answer when reading the file. It may be damaged, or its disk is not working";
     case MF_E_DRM_UNSUPPORTED: return L"The file is protected against copying";
     case MF_E_INVALIDMEDIATYPE:
     case MF_E_TOPO_CODEC_NOT_FOUND: return L"This Windows does not have the codec that the file needs";
@@ -52,19 +53,28 @@ std::wstring media_error(HRESULT hr)
     }
 }
 
-std::wstring codec_error(const GUID& subtype, HRESULT hr)
+std::wstring writer_error(HRESULT hr)
+{
+    if (hr == MF_E_INVALIDMEDIATYPE || hr == MF_E_TOPO_CODEC_NOT_FOUND)
+        return L"The encoder of Windows does not accept this size or these options. Try with others";
+    return media_error(hr);
+}
+
+std::wstring codec_error(Fmt from, const GUID& subtype, HRESULT hr)
 {
     // E_FAIL is what the decoder says of a variant that it does not know, like H.264 of 10 bits.
     if (hr != MF_E_TOPO_CODEC_NOT_FOUND && hr != MF_E_INVALIDMEDIATYPE && hr != MF_E_UNSUPPORTED_BYTESTREAM_TYPE && hr != E_FAIL)
         return media_error(hr);
     if (subtype == MFVideoFormat_HEVC || subtype == MFVideoFormat_HEVC_ES || subtype.Data1 == 0x31637668 || subtype.Data1 == 0x31766568)
-        return need_text(Need::Hevc);
+        return L"Needs HEVC Video Extensions from Microsoft Store";
     if (subtype == MFVideoFormat_AV1)
-        return need_text(Need::Av1);
+        return L"Needs AV1 Video Extension from Microsoft Store";
+    if (subtype == MFVideoFormat_H264 || subtype == MFVideoFormat_H264_ES)
+        return L"The decoder of Windows does not support this kind of H264 video. It only knows the usual ones, of 8 bits";
     // Most subtypes are a code of four letters and a fixed tail.
     std::wstring name;
     for (int i = 0; i < 4; i++) {
-        const wchar_t c = (wchar_t)(subtype.Data1 >> (8 * i) & 255);
+        const wchar_t c = (wchar_t)(subtype.Data1 >> (8 * (from == Fmt::Mov || from == Fmt::Mp4 ? 3 - i : i)) & 255);
         if (c > 32 && c < 127)
             name += c;
     }
@@ -81,41 +91,129 @@ Com<IMFMediaType> new_type(const GUID& major, const GUID& subtype)
     return t;
 }
 
-HRESULT open_reader(const std::wstring& path, Fmt format, bool video, Com<IMFSourceReader>* out)
+// ---- Reading ----
+
+// Windows keeps it as long as it wants, also after the reader is gone.
+class ReadAnswer final : public IMFSourceReaderCallback {
+public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override
+    {
+        const bool known = id == IID_IUnknown || id == __uuidof(IMFSourceReaderCallback);
+        *out = known ? this : nullptr;
+        if (known)
+            AddRef();
+        return known ? S_OK : E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() override
+    {
+        const ULONG n = --refs_;
+        if (!n)
+            delete this;
+        return n;
+    }
+    HRESULT STDMETHODCALLTYPE OnReadSample(HRESULT status, DWORD, DWORD f, LONGLONG t, IMFSample* s) override
+    {
+        hr = status;
+        flags = f;
+        time = t;
+        sample = Com<IMFSample>::share(s);
+        SetEvent(ready);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnFlush(DWORD) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnEvent(DWORD, IMFMediaEvent*) override { return S_OK; }
+
+    const HANDLE ready = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    HRESULT hr = S_OK;
+    DWORD flags = 0;
+    LONGLONG time = 0;
+    Com<IMFSample> sample;
+
+private:
+    ~ReadAnswer() { CloseHandle(ready); }
+    std::atomic<ULONG> refs_{0};
+};
+
+MediaReader::MediaReader() = default;
+MediaReader::~MediaReader() = default;
+
+HRESULT MediaReader::open(const Job& job, bool video)
 {
-    Com<IMFByteStream> file;
-    HRESULT hr = mf()->create_file(MF_ACCESSMODE_READ, MF_OPENMODE_FAIL_IF_NOT_EXIST, MF_FILEFLAGS_NONE, long_path(path).c_str(), file.put());
+    job_ = &job;
+    start_ = job.from == Fmt::Mkv ? std::llround(facts_of(job).start * 1e7) : 0;
+    lost_ = false;
+    reader_.reset();
+    // The extension of its real format is what Windows sees, whatever its name says.
+    HRESULT hr = mf()->create_file(MF_ACCESSMODE_READ, MF_OPENMODE_FAIL_IF_NOT_EXIST, MF_FILEFLAGS_NONE, long_path(job.input).c_str(), file_.put());
     if (FAILED(hr))
         return hr;
-    if (const auto a = file.as<IMFAttributes>())
-        a->SetString(MF_BYTESTREAM_ORIGIN_NAME, (std::wstring(L"file.") + format_info(format).ext).c_str());
+    if (const auto a = file_.as<IMFAttributes>())
+        a->SetString(MF_BYTESTREAM_ORIGIN_NAME, (std::wstring(L"file.") + format_info(job.from).ext).c_str());
+    answer_ = Com<ReadAnswer>::share(new ReadAnswer);
     Com<IMFAttributes> attr;
     mf()->create_attributes(attr.put(), 2);
+    attr->SetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, answer_.get());
     if (video)
         attr->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
-    hr = mf()->create_reader(file.get(), attr.get(), out->put());
+    hr = mf()->create_reader(file_.get(), attr.get(), reader_.put());
     if (SUCCEEDED(hr))
-        (*out)->SetStreamSelection((DWORD)MF_SOURCE_READER_ALL_STREAMS, FALSE);
+        reader_->SetStreamSelection((DWORD)MF_SOURCE_READER_ALL_STREAMS, FALSE);
     return hr;
 }
 
-double reader_seconds(IMFSourceReader* r)
+HRESULT MediaReader::read(DWORD stream, DWORD* flags, LONGLONG* time, Com<IMFSample>* s)
+{
+    if (lost_)
+        return kNoAnswer;
+    HRESULT hr = reader_->ReadSample(stream, 0, nullptr, nullptr, nullptr, nullptr);
+    if (FAILED(hr))
+        return hr;
+    // Without an answer for 20 seconds in which nothing of the file was read either, there will
+    // never be one. The slices count, not the clock: the computer may sleep in the middle.
+    const int slice = 50, second = 16; // each slice ends up near 62 ms
+    QWORD at = 0;
+    for (int quiet = 1; WaitForSingleObject(answer_->ready, slice) == WAIT_TIMEOUT; quiet++) {
+        QWORD now = at;
+        if (quiet % second == 0 && SUCCEEDED(file_->GetCurrentPosition(&now)) && now != at) {
+            at = now;
+            quiet = 0;
+        }
+        lost_ = job_->cancelled() || quiet >= 20 * second;
+        if (lost_)
+            return job_->cancelled() ? E_ABORT : kNoAnswer;
+    }
+    *flags = answer_->flags;
+    *time = answer_->time - start_;
+    *s = std::move(answer_->sample);
+    return answer_->hr;
+}
+
+double MediaReader::seconds() const
 {
     PROPVARIANT v;
     PropVariantInit(&v);
-    r->GetPresentationAttribute((DWORD)MF_SOURCE_READER_MEDIASOURCE, MF_PD_DURATION, &v);
-    const double s = v.vt == VT_UI8 ? v.uhVal.QuadPart / 1e7 : 0;
+    reader_->GetPresentationAttribute((DWORD)MF_SOURCE_READER_MEDIASOURCE, MF_PD_DURATION, &v);
+    const int64_t all = v.vt == VT_UI8 ? (int64_t)v.uhVal.QuadPart : 0;
     PropVariantClear(&v);
-    return s;
+    return (double)(all > start_ ? all - start_ : all) / 1e7; // some count from 0 and others not
 }
 
-bool reader_seek(IMFSourceReader* r, double seconds)
+bool MediaReader::seek(double seconds)
 {
     PROPVARIANT v;
     PropVariantInit(&v);
     v.vt = VT_I8;
-    v.hVal.QuadPart = std::llround(seconds * 1e7);
-    return SUCCEEDED(r->SetCurrentPosition(GUID{}, v));
+    v.hVal.QuadPart = std::llround(seconds * 1e7) + start_;
+    return SUCCEEDED(reader_->SetCurrentPosition(GUID{}, v));
+}
+
+MediaFacts facts_of(const Job& job)
+{
+    InputFile in;
+    if (!in.open(job.input, nullptr))
+        return {};
+    return read_media_facts([&](uint64_t at, void* to, size_t n) { return in.read_at(at, to, n); }, in.size());
 }
 
 Mp4Edits edits_of(const Job& job)
@@ -158,7 +256,14 @@ HRESULT MediaWriter::open(const std::wstring& path, REFGUID container, bool hard
     if (hardware)
         attr->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
     const HRESULT hr = mf()->create_file(MF_ACCESSMODE_READWRITE, MF_OPENMODE_DELETE_IF_EXIST, MF_FILEFLAGS_NONE, long_path(path).c_str(), file_.put());
-    return FAILED(hr) ? hr : mf()->create_writer(nullptr, file_.get(), attr.get(), writer_.put());
+    if (FAILED(hr))
+        return hr;
+    // With many at the same time Windows refuses some FLAC files.
+    static SRWLOCK one = SRWLOCK_INIT;
+    AcquireSRWLockExclusive(&one);
+    const HRESULT made = mf()->create_writer(nullptr, file_.get(), attr.get(), writer_.put());
+    ReleaseSRWLockExclusive(&one);
+    return made;
 }
 
 HRESULT MediaWriter::add_audio(const AudioPlan& p)

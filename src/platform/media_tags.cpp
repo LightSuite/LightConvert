@@ -1,4 +1,5 @@
 #include "media_mf.h"
+#include <algorithm>
 #include <shlwapi.h>
 
 #include <propkey.h>
@@ -28,12 +29,15 @@ static Com<IPropertyStore> open_store(const std::wstring& path, bool write)
     return s;
 }
 
-Tags read_tags(const Job& job)
+Tags read_tags(const Job& job, Result* r)
 {
     Tags t;
     const Com<IPropertyStore> s = open_store(job.input, false);
-    if (!s)
+    if (!s) {
+        if (job.input.size() >= MAX_PATH)
+            r->note(L"The title, artist and cover were not read: the path of the file is too long for Windows");
         return t;
+    }
     for (const auto& k : kKeys) {
         PROPVARIANT v;
         PropVariantInit(&v);
@@ -77,18 +81,39 @@ bool overwrite(const std::wstring& path, uint64_t at, const void* data, size_t s
 // Windows ignores the cover of a FLAC without saying it.
 static bool add_flac_cover(const std::wstring& path, const std::string& cover)
 {
-    Buffer file;
-    std::wstring error;
-    const std::string block = flac_picture(cover);
-    if (block.empty() || !read_file(path, &file, &error, 1u << 30) || file.size < 42 || memcmp(file.data.get(), "fLaC", 4))
-        return false;
-    // After the first block, that always has 34 bytes.
-    const uint8_t type = file.data[4];
-    std::string all((const char*)file.data.get(), 42);
-    all[4] = (char)(type & 127);
-    all += block;
-    all[42] = (char)((type & 128) | 6);
-    return overwrite(path, all.size(), file.data.get() + 42, file.size - 42) && overwrite(path, 0, all.data(), all.size());
+    // In a new file: if the disk is full, the one without a cover is still good.
+    const std::wstring with = path + L".cover";
+    bool good = false;
+    {
+        InputFile file;
+        std::string piece = flac_picture(cover), all(42, '\0');
+        if (piece.empty() || !file.open(path, nullptr) || file.read(&all[0], 42) != 42 || memcmp(all.data(), "fLaC", 4))
+            return false;
+        // After the first block, that always has 34 bytes.
+        piece[0] = (char)((all[4] & 128) | 6);
+        all[4] = (char)(all[4] & 127);
+        piece = all + piece;
+        const HANDLE h = CreateFileW(long_path(with).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE)
+            return false;
+        uint64_t left = file.size() - 42;
+        DWORD done = 0;
+        for (;;) {
+            good = WriteFile(h, piece.data(), (DWORD)piece.size(), &done, nullptr) && done == piece.size();
+            if (!good || !left)
+                break;
+            piece.resize((size_t)std::min<uint64_t>(left, 1 << 20));
+            good = file.read(&piece[0], piece.size()) == piece.size();
+            if (!good)
+                break;
+            left -= piece.size();
+        }
+        CloseHandle(h);
+    }
+    good = good && MoveFileExW(long_path(with).c_str(), long_path(path).c_str(), MOVEFILE_REPLACE_EXISTING);
+    if (!good)
+        DeleteFileW(long_path(with).c_str());
+    return good;
 }
 
 bool write_tags(const std::wstring& path, Fmt format, const Tags& t)

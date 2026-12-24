@@ -19,7 +19,7 @@ public:
     HRESULT open(const Job& job, DWORD stream)
     {
         stream_ = stream;
-        HRESULT hr = open_reader(job.input, job.from, false, &reader_);
+        HRESULT hr = reader_.open(job, false);
         if (SUCCEEDED(hr))
             hr = reader_->GetNativeMediaType(stream, 0, type.put());
         if (SUCCEEDED(hr))
@@ -28,7 +28,7 @@ public:
             hr = reader_->SetCurrentMediaType(stream, nullptr, type.get());
         if (FAILED(hr))
             return hr;
-        seconds = reader_seconds(reader_.get());
+        seconds = reader_.seconds();
         fill();
         if (ahead_.empty())
             return MF_E_INVALID_STREAM_DATA;
@@ -91,7 +91,7 @@ private:
             DWORD flags = 0;
             LONGLONG time = 0;
             Packet p;
-            const HRESULT hr = reader_->ReadSample(stream_, 0, nullptr, &flags, &time, p.sample.put());
+            const HRESULT hr = reader_.read(stream_, &flags, &time, &p.sample);
             failed_ = FAILED(hr) || (flags & (MF_SOURCE_READERF_ERROR | MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED | MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED));
             end_ = flags & MF_SOURCE_READERF_ENDOFSTREAM;
             if (!p.sample)
@@ -107,7 +107,7 @@ private:
         }
     }
 
-    Com<IMFSourceReader> reader_;
+    MediaReader reader_;
     DWORD stream_ = 0;
     std::deque<Packet> ahead_;
     std::deque<int64_t> order_; // the times of ahead_ from first to last
@@ -194,7 +194,7 @@ CopyStatus copy_media(const Job& job, Result* r)
                     return CopyStatus::Done;
                 if (plan.channels < source->channels && !o.channels)
                     r->note(L"The sound was mixed to two channels");
-                track.reset(new AudioTrack(std::move(source), plan.rate, plan.channels, 0, 0));
+                track.reset(new AudioTrack(job, std::move(source), plan.rate, plan.channels));
             }
             edits.audio = 0;
         }
@@ -280,7 +280,7 @@ CopyStatus copy_media(const Job& job, Result* r)
     if (container == MFTranscodeContainerType_MPEG4 && !patch_edits(out.temp_path(), edits))
         return CopyStatus::No;
     if (only_sound) {
-        const Tags tags = read_tags(job);
+        const Tags tags = read_tags(job, r);
         if (!tags.empty() && !write_tags(out.temp_path(), job.to, tags))
             r->note(L"The title, artist and cover of the original could not be kept");
     }

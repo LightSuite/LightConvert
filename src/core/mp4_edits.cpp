@@ -110,6 +110,7 @@ Mp4Edits read_mp4_edits(const ReadAt& read, uint64_t size)
         if ((!t.video || video) && (!t.audio || audio))
             continue;
         double skip = 0;
+        int pieces = 0;
         if (list.size() >= 8) {
             const bool wide = d[list.at];
             const size_t each = wide ? 20 : 12;
@@ -117,15 +118,16 @@ Mp4Edits read_mp4_edits(const ReadAt& read, uint64_t size)
             for (size_t p = list.at + 8; count-- && list.end - p >= each; p += each) {
                 const uint64_t lasts = wide ? be64(&d[p]) : be32(&d[p]);
                 const int64_t from = wide ? (int64_t)be64(&d[p + 8]) : (int32_t)be32(&d[p + 4]);
-                if (from >= 0) {
+                if (from >= 0 && !pieces++) {
                     // After a wait, Windows does apply this part.
                     if (!skip)
                         skip = (double)from / t.scale;
-                    break;
+                } else if (from < 0 && !pieces) {
+                    skip -= (double)lasts / scale; // nothing for a while
                 }
-                skip -= (double)lasts / scale; // nothing for a while
             }
         }
+        e.parts = e.parts || pieces > 1;
         if (std::fabs(skip) > 3600) // damaged, or something that only an editor understands
             skip = 0;
         (t.video ? e.video : e.audio) = skip;
