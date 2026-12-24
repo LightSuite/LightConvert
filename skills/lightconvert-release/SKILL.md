@@ -40,7 +40,7 @@ Try the setup by hand: install, open from the Start menu, convert one file, inst
 
 ## 4. Publish
 
-The first time, complete every `TODO` of `release.yml` and `ci.yml`: the commit of each action, and the version and SHA-256 of Inno Setup. Take them from their official pages, never from memory. In the settings of the repository, protect the tags `v*` and ask for an approval in the environment `release`.
+To update an action or Inno Setup, change the commit, or the version and its SHA-256, in `release.yml` and `ci.yml`. Take them from their official pages, never from memory. Before the first release, in the settings of the repository, protect the tags `v*` and ask for an approval in the environment `release`.
 
 With the approval of the user: commit, `git tag v<version>`, push the branch and the tag. `release.yml` checks the versions and that the commit is in main, builds and packages in a job that can only read, and attests and publishes in another one. A published release never changes: a mistake needs a new version. Then look at the release: four files, and the exe of the zip opens and shows the right version.
 
