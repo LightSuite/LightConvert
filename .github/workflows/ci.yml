@@ -26,8 +26,10 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
-      - uses: msys2/setup-msys2@v2
+      - uses: actions/checkout@v7 # TODO: pin, see release.yml
+        with:
+          persist-credentials: false
+      - uses: msys2/setup-msys2@v2 # TODO: pin, see release.yml
         with:
           msystem: UCRT64
           release: false

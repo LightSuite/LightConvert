@@ -42,6 +42,9 @@ public:
     // Checks the size and the checksum. limit is the most bytes it can give.
     ZipStatus extract(const ZipEntry& e, const ByteSink& out, uint64_t limit) const;
     ZipStatus extract(const ZipEntry& e, std::string* out, uint64_t limit) const;
+    // False when the header before the data says another name or method than the index at the
+    // end, which is the one that entries() has. Other programs can use that one.
+    bool agrees(const ZipEntry& e) const;
 
 private:
     ReadAt read_;

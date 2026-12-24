@@ -9,69 +9,105 @@ concurrency:
   group: release-${{ github.ref_name }}
   cancel-in-progress: false
 
-permissions:
-  contents: write
-  id-token: write
-  attestations: write
+permissions: {}
+
+# TODO before the first release: pin every action below, and the ones of ci.yml, to the full
+# commit of its version ("uses: owner/name@<40 characters> # v1.2.3"). A tag can be moved to
+# other code. Take each commit from the releases page of the action.
 
 jobs:
-  release:
+  # Compilers, tests and installers of others run here, so this job can only read.
+  build:
     runs-on: windows-latest
     timeout-minutes: 20
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v7
-      - name: Validate version tag
+      - uses: actions/checkout@v7 # TODO: pin
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check the tag
         shell: pwsh
         env:
           TAG: ${{ github.ref_name }}
         run: |
+          $ErrorActionPreference = 'Stop'
           & scripts\release-local.ps1 -CheckTag $env:TAG
-      - uses: msys2/setup-msys2@v2
+          git merge-base --is-ancestor HEAD origin/main
+          if ($LASTEXITCODE -ne 0) { throw "The commit of $env:TAG is not in main" }
+      # Without cache: another run could have written it.
+      - uses: msys2/setup-msys2@v2 # TODO: pin
         with:
           msystem: UCRT64
           release: false
           update: false
-          cache: true
+          cache: false
           install: mingw-w64-ucrt-x86_64-gcc
       - name: Install Inno Setup
         shell: pwsh
+        env:
+          # TODO before the first release: the version of Inno Setup 6 to use, and the SHA-256
+          # of its innosetup-<version>.exe, checked by hand. Without them there is no release.
+          INNO_VERSION: ''
+          INNO_SHA256: ''
         run: |
-          choco install innosetup -y --no-progress
-          if ($LASTEXITCODE -ne 0) { throw "Inno Setup install failed" }
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:INNO_VERSION -or $env:INNO_SHA256 -notmatch '^[0-9A-Fa-f]{64}$') { throw 'INNO_VERSION and INNO_SHA256 are not set in release.yml' }
+          $file = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
+          Invoke-WebRequest "https://files.jrsoftware.org/is/6/innosetup-$env:INNO_VERSION.exe" -OutFile $file
+          $hash = (Get-FileHash $file -Algorithm SHA256).Hash
+          if ($hash -ne $env:INNO_SHA256) { throw "Inno Setup has the hash $hash, not the expected one" }
+          $setup = Start-Process $file -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$env:RUNNER_TEMP\inno`"" -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "Inno Setup install failed with exit code $($setup.ExitCode)" }
       - name: Build, test and package
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
-          & scripts\release-local.ps1 -RequireSetup
-      - name: Attest build provenance
-        if: ${{ !github.event.repository.private }}
-        uses: actions/attest-build-provenance@v4
+          & scripts\release-local.ps1 -Iscc "$env:RUNNER_TEMP\inno\ISCC.exe"
+      - uses: actions/upload-artifact@v6 # TODO: pin
         with:
-          subject-path: |
-            dist/LightConvert-v*-win64.zip
-            dist/LightConvert-v*-win64-setup.exe
-      - name: Publish GitHub release
-        shell: pwsh
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  # The only one that can write. It does not run anything of the repository.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # The settings of the repository can ask for an approval in this environment.
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v7 # TODO: pin
+        with:
+          name: dist
+          path: dist
+      - name: Check the files
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          $version = $env:TAG.Substring(1)
-          $files = foreach ($name in "LightConvert-v$version-win64.zip", "LightConvert-v$version-win64-setup.exe") {
-              foreach ($path in "dist\$name", "dist\$name.sha256") {
-                  if (-not (Test-Path $path)) { throw "Missing release asset: $path" }
-                  $path
-              }
-          }
-          $existing = @(gh release list --repo $env:REPO --limit 200 --json tagName --jq '.[].tagName')
-          if ($LASTEXITCODE -ne 0) { throw "gh release list failed" }
-          if ($existing -contains $env:TAG) {
-              gh release upload $env:TAG @files --repo $env:REPO --clobber
-              if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
-          } else {
-              gh release create $env:TAG @files --repo $env:REPO --title "LightConvert $env:TAG" --generate-notes
-              if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
-          }
+          cd dist
+          name="LightConvert-$TAG-win64"
+          sha256sum --check --strict "$name.zip.sha256" "$name-setup.exe.sha256"
+          [ "$(ls | wc -l)" = 4 ]
+      - name: Attest build provenance
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@v4 # TODO: pin
+        with:
+          subject-path: |
+            dist/*.zip
+            dist/*-setup.exe
+      # It fails when the release exists: files that somebody could already have do not change.
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" dist/* --verify-tag --title "LightConvert $TAG" --generate-notes

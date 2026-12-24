@@ -1,9 +1,10 @@
 # Builds, tests and packages: portable zip and, if Inno Setup is installed, the setup.
-#   release-local.ps1 [-OutDir folder] [-RequireSetup]
+#   release-local.ps1 [-OutDir folder] [-RequireSetup] [-Iscc path of ISCC.exe]
 #   release-local.ps1 -CheckTag v1.2.3    only checks that every version agrees
 param(
     [string]$OutDir = '',
     [string]$CheckTag = '',
+    [string]$Iscc = '',
     [switch]$RequireSetup
 )
 
@@ -30,7 +31,10 @@ if ($CheckTag) {
 }
 
 Write-Output "LightConvert ${version}: build, test and package"
+# Nothing from a test build: neither its options nor what was compiled with them.
 $env:LC_OUT = ''
+$env:LC_FLAGS = ''
+Remove-Item (Join-Path $root 'build\obj') -Recurse -Force -ErrorAction SilentlyContinue
 & (Join-Path $root 'scripts\build.bat')
 if ($LASTEXITCODE) { throw "The build failed with exit code $LASTEXITCODE" }
 $exe = Join-Path $root 'build\LightConvert.exe'
@@ -51,14 +55,15 @@ $zip = Join-Path $OutDir "$name.zip"
 Compress-Archive -Path $exe, (Join-Path $root 'README.md'), (Join-Path $root 'LICENSE'), (Join-Path $root 'SECURITY.md') -DestinationPath $zip -CompressionLevel Optimal -Force
 Write-Hash $zip
 
-$iscc = @(
+if ($Iscc -and -not (Test-Path $Iscc)) { throw "There is no $Iscc" }
+if (-not $Iscc) { $Iscc = @(
     (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -First 1).Source
     (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')
     (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe')
     (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe')
-) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
-if ($iscc) {
-    & $iscc /Qp "/DAppVersion=$version" "/O$OutDir" (Join-Path $root 'installer\LightConvert.iss')
+) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1 }
+if ($Iscc) {
+    & $Iscc /Qp "/DAppVersion=$version" "/O$OutDir" (Join-Path $root 'installer\LightConvert.iss')
     if ($LASTEXITCODE) { throw 'Inno Setup failed' }
     Write-Hash (Join-Path $OutDir "$name-setup.exe")
 } elseif ($RequireSetup) {

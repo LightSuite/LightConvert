@@ -2,7 +2,6 @@
 #include <map>
 
 #include "archive_path.h"
-#include "deflate_join.h"
 #include "engines.h"
 #include "files.h"
 #include "sevenz.h"
@@ -46,17 +45,15 @@ TEST_GROUP(deflate_joined)
     for (const std::string& p : parts) {
         std::string packed;
         Deflater d([&](const uint8_t* b, size_t n) { packed.append((const char*)b, n); return true; });
-        CHECK(d.write(p.data(), p.size()) && d.finish() && open_deflate_end(packed));
+        CHECK(d.write(p.data(), p.size()) && d.finish_piece());
         joined += packed;
         all += p;
     }
-    joined.append(kDeflateEnd, sizeof kDeflateEnd);
+    joined.append("\3\0", 2); // an empty block, the last one
     std::string out;
     uint64_t used = 0;
     CHECK(inflate(joined.data(), joined.size(), [&](const uint8_t* b, size_t n) { out.append((const char*)b, n); return true; }, all.size(), &used) == InflateStatus::Ok);
     CHECK(out == all && used == joined.size());
-    std::string bad = "nothing";
-    CHECK(!open_deflate_end(bad));
 }
 
 using Files = std::map<std::string, std::string>; // a folder has no data and its name ends in "/"
@@ -152,6 +149,7 @@ TEST_GROUP(sevenz_container)
     std::vector<SevenFile> files(3);
     files[0].name = "\xE6\x97\xA5.txt";
     files[0].size = 200;
+    files[0].crc = 0x12345678;
     files[1].name = "folder";
     files[1].folder = true;
     files[2].name = "b";
@@ -159,17 +157,26 @@ TEST_GROUP(sevenz_container)
     SevenPacked p;
     p.packed = 70000;
     p.unpacked = 100200;
+    p.crc = 0x9ABCDEF0;
     const std::string header = make_7z_header(files, p);
     SevenHeader h;
     CHECK(read_7z_header(header, &h) && !h.compressed && !h.plain_names && h.packed == p.packed && h.unpacked == p.unpacked);
-    CHECK(h.names == std::vector<std::string>({files[0].name, "folder", "b"}));
+    const auto names = [&h] {
+        std::string all;
+        for (const SevenFile& f : h.files)
+            all += f.name + ";";
+        return all;
+    };
+    CHECK(names() == files[0].name + ";folder;b;");
+    for (size_t i = 0; i < 3; i++)
+        CHECK(h.files[i].size == files[i].size && h.files[i].folder == files[i].folder && !h.files[i].special && h.files[i].has_crc == !files[i].folder && h.files[i].crc == files[i].crc);
     const std::string numbers = number_7z_names(header, h);
-    CHECK(read_7z_header(numbers, &h) && h.plain_names && h.names == std::vector<std::string>({"0", "1", "2"}));
+    CHECK(read_7z_header(numbers, &h) && h.plain_names && names() == "0;1;2;");
 
     p.at = 5;
     const std::string packed = make_7z_packed_header(p);
-    CHECK(read_7z_header(packed, &h) && h.compressed && h.packed_at == 5);
-    CHECK(read_7z_header(single_7z_header(packed, h), &h) && h.packed_at == 0 && h.packed == p.packed && h.names == std::vector<std::string>({"x"}));
+    CHECK(read_7z_header(packed, &h) && h.compressed && h.packed_at == 5 && h.files[0].has_crc && h.files[0].crc == p.crc);
+    CHECK(read_7z_header(single_7z_header(packed, h), &h) && h.packed_at == 0 && h.packed == p.packed && names() == "x;" && h.files[0].size == p.unpacked && h.files[0].crc == p.crc);
 
     SevenStart s;
     const std::string start = make_7z_start(1234, header);
@@ -260,4 +267,146 @@ TEST_GROUP(archive_engine)
     while (FindNextFileW(h, &fd));
     FindClose(h);
     CHECK(left == 0);
+}
+
+// ---- Hostile files ----
+
+static std::string make_tar(const std::string& name, const std::string& data, uint32_t nanos = 0)
+{
+    std::string tar;
+    TarWriter w([&](const uint8_t* p, size_t n) { tar.append((const char*)p, n); return true; });
+    ArchiveEntry e;
+    e.name = name;
+    e.size = data.size();
+    e.nanos = nanos;
+    CHECK(w.begin(e) && w.write(data.data(), data.size()) && w.end() && w.finish());
+    return tar;
+}
+
+static std::string make_gzip(const std::string& data, const std::string& name = "")
+{
+    std::string s("\x1F\x8B\x08\0\0\0\0\0\0\xFF", 10);
+    if (!name.empty()) {
+        s[3] = 8;
+        s += name + '\0';
+    }
+    Deflater d([&](const uint8_t* p, size_t n) { s.append((const char*)p, n); return true; });
+    CHECK(d.write(data.data(), data.size()) && d.finish());
+    const uint32_t tail[2] = {crc32(0, data.data(), data.size()), (uint32_t)data.size()};
+    return s.append((const char*)tail, 8);
+}
+
+// LZMA2 can also have data without compressing.
+static std::string store_lzma2(const std::string& data)
+{
+    return std::string("\1") + (char)((data.size() - 1) >> 8) + (char)(data.size() - 1) + data + '\0';
+}
+
+// With something between the start and the data, that nothing of the 7z points to.
+static std::string make_seven(const std::string& data, uint32_t wrong = 0, const std::string& before = "", bool packed_header = false)
+{
+    std::vector<SevenFile> files(1);
+    files[0].name = "a.txt";
+    files[0].size = data.size();
+    files[0].crc = crc32(0, data.data(), data.size()) ^ (packed_header ? 0 : wrong);
+    const std::string body = store_lzma2(data);
+    SevenPacked p;
+    p.at = before.size();
+    p.packed = body.size();
+    p.unpacked = data.size();
+    std::string header = make_7z_header(files, p), all = before + body;
+    if (packed_header) {
+        const std::string packed = store_lzma2(header);
+        p.at = all.size();
+        p.packed = packed.size();
+        p.unpacked = header.size();
+        p.crc = crc32(0, header.data(), header.size()) ^ wrong;
+        all += packed;
+        header = make_7z_packed_header(p);
+    }
+    return make_7z_start(all.size(), header) + all + header;
+}
+
+TEST_GROUP(archive_attacks)
+{
+    const std::wstring folder = test_folder();
+    int n = 0;
+    std::wstring made;
+    const auto run = [&](const std::string& data, Fmt from, Fmt to) {
+        Job job;
+        job.output_dir = folder + L"\\" + std::to_wstring(n++);
+        job.input = job.output_dir + L".dat";
+        job.from = from;
+        job.to = to;
+        const HANDLE h = CreateFileW(job.input.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+        DWORD wrote;
+        CHECK(WriteFile(h, data.data(), (DWORD)data.size(), &wrote, nullptr) && wrote == data.size());
+        CloseHandle(h);
+        const Result r = engine_archive(job);
+        made = r.ok ? r.files[0] : L"";
+        return r;
+    };
+
+    // Names: too many folders one inside another, and what a terminal would obey.
+    std::string deep = "f";
+    for (int i = 0; i < 255; i++)
+        deep = "a/" + deep;
+    CHECK(run(make_tar(deep, "x"), Fmt::Tar, Fmt::Zip).ok && read_zip(made) == Files({{deep, "x"}}));
+    CHECK(!run(make_tar("a/" + deep, "x"), Fmt::Tar, Fmt::Zip).ok && !run(make_gzip(make_tar("a/" + deep, "x")), Fmt::Tgz, Fmt::Csv).ok);
+    CHECK(run(make_tar("\x1B[31m\xC2\x9B\xE2\x80\xAE\xC3\xB1", "x"), Fmt::Tar, Fmt::Csv).ok);
+    Buffer list;
+    CHECK(read_start(made, &list, 4096) && std::string((const char*)list.data.get(), list.size).find("\\u001B[31m\\u009B\\u202E\xC3\xB1,") != std::string::npos);
+
+    // The end of gzip and tar.
+    const std::string gzip = make_gzip("hello");
+    const auto notes = [&](const std::string& data, Fmt from) {
+        const Result r = run(data, from, Fmt::Zip);
+        return r.ok ? (int)r.notes.size() : -1;
+    };
+    CHECK(notes(gzip, Fmt::Tgz) == 0 && notes(gzip + std::string(5000, 0), Fmt::Tgz) == 0 && notes(gzip + gzip, Fmt::Tgz) == 0);
+    CHECK(notes(gzip + std::string(5000, 0) + "x", Fmt::Tgz) == 1 && notes(gzip + "\x1F", Fmt::Tgz) == 1);
+    CHECK(notes(make_gzip("hello", std::string(60000, 'n')), Fmt::Tgz) == 0 && notes(make_gzip("hello", std::string(70000, 'n')), Fmt::Tgz) == -1);
+    const std::string zeros = std::string(2000, 0) + "x";
+    CHECK(notes(make_gzip(zeros), Fmt::Tgz) == 0 && read_zip(made).begin()->second == zeros);
+    const std::string tar = make_tar("a.txt", "hello");
+    CHECK(notes(tar, Fmt::Tar) == 0 && notes(tar + tar, Fmt::Tar) == 1);
+
+    // A ZIP with two names for a file, and a folder that has data.
+    std::string zip;
+    ZipWriter w([&](const uint8_t* p, size_t size) { zip.append((const char*)p, size); return true; }, [&](uint64_t at, const void* p, size_t size) { zip.replace((size_t)at, size, (const char*)p, size); return true; });
+    CHECK(w.add("a.txt", "hello") && w.finish());
+    const size_t index = zip.find("PK\1\2");
+    CHECK(notes(zip, Fmt::Zip) == 0);
+    std::string bad = zip;
+    bad[30] = 'b';
+    CHECK(notes(bad, Fmt::Zip) == 1 && read_zip(made) == Files({{"a.txt", "hello"}}));
+    bad = zip;
+    bad[index + 38] = 0x10;
+    CHECK(notes(bad, Fmt::Zip) == 0 && read_zip(made) == Files({{"a.txt", "hello"}}));
+
+    // More groups or streams than files can be.
+    SevenHeader h;
+    CHECK(!read_7z_header(std::string("\1\4\7\13\xE0\x41\x42\x0F", 8) + std::string(1100000, 0), &h) && h.too_many);
+    CHECK(!read_7z_header(std::string("\1\4\7\13\1\0\1\0\14\0\0\10\15\xE0\x41\x42\x0F", 17) + std::string(1100000, 0), &h) && h.too_many);
+
+    // 7z: only if this Windows can.
+    const std::string good = "benign contents";
+    if (!run(make_seven(good), Fmt::SevenZ, Fmt::Zip).ok)
+        return;
+    CHECK(read_zip(made) == Files({{"a.txt", good}}));
+    CHECK(run(make_seven(good, 0, "", true), Fmt::SevenZ, Fmt::Zip).ok && read_zip(made) == Files({{"a.txt", good}}));
+    CHECK(!run(make_seven(good, 1), Fmt::SevenZ, Fmt::Zip).ok && !run(make_seven(good, 1, "", true), Fmt::SevenZ, Fmt::Zip).ok && !run(make_seven(good, 1), Fmt::SevenZ, Fmt::Csv).ok);
+    // The start of a 7z is also a good name for a tar, and tar.exe prefers the tar.
+    const std::pair<const char*, std::string> others[] = {{"evil.txt", good}, {"a.txt", good + "!"}, {"a.txt", std::string(good.size(), 'x')}, {"a.txt/", ""}, {"a.txt", good}};
+    for (const auto& o : others) {
+        const std::string other = make_tar(o.first, o.second, 1); // the date makes the first block a pax header
+        std::string both = make_seven(good, 0, other.substr(32));
+        memset(&both[148], ' ', 8);
+        uint32_t sum = 0;
+        for (int i = 0; i < 512; i++)
+            sum += (uint8_t)both[i];
+        snprintf(&both[148], 8, "%06o", sum);
+        CHECK(run(both, Fmt::SevenZ, Fmt::Zip).ok == (&o == &others[4]));
+        CHECK(made.empty() || read_zip(made) == Files({{"a.txt", good}}));
+    }
 }

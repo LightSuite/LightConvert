@@ -266,6 +266,8 @@ bool TarReader::feed(const uint8_t* p, size_t size)
         p += n;
         size -= n;
     }
+    for (; size && !extra; size--)
+        extra = *p++;
     return true;
 }
 

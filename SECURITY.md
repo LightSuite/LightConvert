@@ -31,12 +31,14 @@ A converter opens files from anywhere, so every file is treated as hostile.
 - Contents go from one archive to the other as a stream. They are **not extracted to disk**, so a name such as `..\..\file` has nowhere to go.
 - The names of the new archive are safe for whoever extracts it: no absolute paths, drives, `..`, alternate data streams, device names (`CON`, `NUL`...), control characters or marks that reverse the text. Two names that Windows sees as the same get a number.
 - Links and special files are skipped.
+- When a file says two different names for the same data, or has something after its end, the result comes with a note.
+- Folders more than 255 levels deep, or names that need too much memory, are refused.
 - Files that expand to more than 8 GB and 200 times their size, that have entries over the same data, or more than 1,000,000 entries are refused.
 - If Windows marked the original as downloaded from the internet, the new archive keeps the mark.
 
 ### What other code does
 
-- 7Z is compressed and decompressed by `%SystemRoot%\System32\tar.exe`. It runs hidden, with a full path and without a shell, gets only its own input and output, cannot use more than 3 GB of memory, and ends when LightConvert ends. It gets no file name from the archive in its command line. A small temporary file, still compressed, can be next to the result while it reads.
+- 7Z is compressed and decompressed by `%SystemRoot%\System32\tar.exe`. It runs hidden, with a full path and without a shell, gets only its own input and output, cannot use more than 3 GB of memory, and ends when LightConvert ends. It gets no file name from the archive in its command line. What it sends is not trusted: the names, kinds, sizes and checksums must be the ones that LightConvert read in the 7Z, or there is no result. A small temporary file, still compressed, can be next to the result while it reads.
 - When it writes 7Z, `tar.exe` keeps compressed data in the temporary folder of the user until it ends.
 - Images, audio, video and PDF pages are decoded by the components of Windows, in the process of LightConvert. They are as safe as your Windows: keep it updated.
 

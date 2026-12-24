@@ -115,8 +115,6 @@ ZipStatus ZipReader::open(ReadAt read, uint64_t size)
         if (p[5] == 3) // made in Unix
             e.link = (attributes >> 16 & 0xF000) == 0xA000;
         e.name = entry_name(p + 46, name, flags & 0x800);
-        e.folder = (!e.name.empty() && e.name.back() == '/') || (attributes & 0x10);
-
         const uint8_t* x = p + 46 + name;
         const uint8_t* x_end = x + extra;
         while (x_end - x >= 4) {
@@ -134,6 +132,8 @@ ZipStatus ZipReader::open(ReadAt read, uint64_t size)
             }
             x += 4 + n;
         }
+        // What says that it is a folder but has data is a file, or the data would be lost.
+        e.folder = !e.size && ((!e.name.empty() && e.name.back() == '/') || (attributes & 0x10));
         e.offset += shift;
         if (e.offset >= size || e.packed > size)
             return ZipStatus::Damaged;
@@ -161,6 +161,24 @@ const ZipEntry* ZipReader::find(const std::string& name) const
             return &e;
     }
     return nullptr;
+}
+
+bool ZipReader::agrees(const ZipEntry& e) const
+{
+    std::string h(30 + e.name.size(), 0); // almost always with the name
+    if (!read_(e.offset, &h[0], h.size()))
+        return false;
+    const uint8_t* p = (const uint8_t*)h.data();
+    const size_t n = u16(p + 26);
+    const bool utf8 = u16(p + 6) & 0x800;
+    if (u16(p + 8) != e.method)
+        return false;
+    if (n > e.name.size()) {
+        h.resize(30 + n);
+        if (!read_(e.offset + 30, &h[30], n))
+            return false;
+    }
+    return entry_name((const uint8_t*)h.data() + 30, n, utf8) == e.name;
 }
 
 ZipStatus ZipReader::extract(const ZipEntry& e, const ByteSink& out, uint64_t limit) const

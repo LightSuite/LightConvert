@@ -38,6 +38,7 @@ public:
     bool between() const { return !left_ && !pad_ && !used_ && !extended_ && !map_; } // nothing is cut
 
     bool lost_attributes = false;
+    bool extra = false; // there was something after the end mark
 
 private:
     bool header();

@@ -6,12 +6,12 @@
 #include <shlwapi.h>
 
 #include "archive_path.h"
-#include "deflate_join.h"
 #include "engines.h"
 #include "files.h"
 #include "sevenz.h"
 #include "table_io.h"
 #include "tar.h"
+#include "text.h"
 #include "zip.h"
 
 // Archives go from one format to another entry by entry, as a stream: nothing is extracted to
@@ -20,6 +20,7 @@
 // tar.exe of Windows, that never sees the names of what we write.
 
 static const size_t kPiece = 16 << 20; // what is kept in memory to compress on another thread
+static const wchar_t kExtra[] = L"There is more data after the end of the archive, and it was not read";
 
 // ---- Dates ----
 
@@ -238,7 +239,7 @@ public:
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limit = {};
         limit.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION | JOB_OBJECT_LIMIT_PROCESS_MEMORY;
         limit.ProcessMemoryLimit = (SIZE_T)3 << 30; // a hostile file can ask for a huge dictionary
-        SetInformationJobObject(group_.h, JobObjectExtendedLimitInformation, &limit, sizeof limit);
+        limited_ = SetInformationJobObject(group_.h, JobObjectExtendedLimitInformation, &limit, sizeof limit);
         quit_.h = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         watcher_.h = CreateThread(nullptr, 0, watch, this, 0, nullptr);
     }
@@ -254,6 +255,8 @@ public:
     // a name or anything else from a file.
     bool start(const wchar_t* arguments, HANDLE input, Run* run)
     {
+        if (!limited_)
+            return false;
         const std::wstring exe = folder_ + L"\\tar.exe";
         std::wstring line = L"\"" + exe + L"\" " + arguments;
         SECURITY_ATTRIBUTES inherit = {sizeof inherit, nullptr, TRUE};
@@ -392,6 +395,7 @@ private:
 
     const Job& job_;
     std::wstring folder_;
+    bool limited_ = false;
     Handle group_, quit_, watcher_;
 };
 
@@ -406,7 +410,10 @@ struct Target {
     virtual bool finish() = 0;
 };
 
-bool deflate_piece(const Job& job, const char* data, size_t size, std::string& out)
+// What goes after the last piece of a stream made of several.
+const char kDeflateEnd[2] = {3, 0};
+
+bool deflate_piece(const Job& job, const char* data, size_t size, std::string& out, bool more = false)
 {
     Deflater d([&out](const uint8_t* p, size_t n) {
         out.append((const char*)p, n);
@@ -415,7 +422,7 @@ bool deflate_piece(const Job& job, const char* data, size_t size, std::string& o
     for (size_t at = 0; at < size; at += 1 << 18)
         if (job.cancelled() || !d.write(data + at, std::min<size_t>(size - at, 1 << 18)))
             return false;
-    return d.finish();
+    return more ? d.finish_piece() : d.finish();
 }
 
 class ZipTarget : public Target {
@@ -476,7 +483,7 @@ private:
     static bool pack(const Job& job, Piece& p)
     {
         if (p.items.empty())
-            return deflate_piece(job, p.data.data(), p.data.size(), p.out) && open_deflate_end(p.out);
+            return deflate_piece(job, p.data.data(), p.data.size(), p.out, true);
         const char* data = p.data.data();
         for (ZipItem& i : p.items) {
             const size_t before = p.out.size();
@@ -526,7 +533,7 @@ public:
         // The pieces join in only one gzip member. A file with several is valid too, but some
         // programs only read the first one.
         if (gzip)
-            pool_.reset(new Pool(16, 4 * kPiece, [&job](Piece& p) { return deflate_piece(job, p.data.data(), p.data.size(), p.out) && open_deflate_end(p.out); }, [this](Piece& p) { return put(p.out.data(), p.out.size()); }));
+            pool_.reset(new Pool(16, 4 * kPiece, [&job](Piece& p) { return deflate_piece(job, p.data.data(), p.data.size(), p.out, true); }, [this](Piece& p) { return put(p.out.data(), p.out.size()); }));
     }
     bool begin(const ArchiveEntry& e) override { return tar_.begin(e); }
     bool write(const uint8_t* data, size_t size) override { return tar_.write(data, size); }
@@ -672,6 +679,7 @@ public:
     std::wstring error;
     uint64_t room = UINT64_MAX; // what the output can take from the disk
     uint64_t written = 0;
+    bool extra = false; // something came after the end of the data
 
     bool fail(const wchar_t* text)
     {
@@ -697,6 +705,10 @@ public:
             return too_many();
         if (job_.cancelled())
             return false;
+        // The names of a small file can expand to gigabytes.
+        memory_ += e.name.size();
+        if (memory_ > 512 << 20 || std::count(e.name.begin(), e.name.end(), '/') > 255)
+            return fail(L"The names inside are too long or have too many folders one inside another, so the file was not converted");
         if (list) {
             add_row(e);
             return true;
@@ -740,6 +752,22 @@ public:
     }
 
 private:
+    // Something that a terminal obeys, that breaks the line or that reverses the text.
+    static std::string visible(const std::string& name)
+    {
+        std::string out;
+        for (const char *p = name.data(), *end = p + name.size(); p < end;) {
+            const uint32_t c = next_utf8(p, end);
+            if (c < 32 || (c >= 127 && c < 160) || (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069)) {
+                char s[16];
+                snprintf(s, sizeof s, "\\u%04X", c);
+                out += s;
+            } else {
+                append_utf8(out, c);
+            }
+        }
+        return out;
+    }
     static std::wstring number(size_t n) { return std::to_wstring(n); }
 
     // Windows does not tell "A.txt" from "a.txt".
@@ -757,51 +785,67 @@ private:
         return out;
     }
 
-    // Finds a name that is free for one more part of the path.
-    std::string place(const std::string& parent, const std::string& part, bool folder, bool* old)
+    struct Name {
+        uint32_t id = 0;
+        bool folder = false;
+        bool written = false;
+        uint32_t next = 1; // number to try for the next file with this name
+    };
+
+    // Finds a name that is free inside a folder, and adds it to the path. Each name is kept only
+    // once, with the number of its folder: with whole paths, a small file could fill the memory.
+    Name& place(uint32_t parent, std::string part, bool folder, std::string& path)
     {
-        const std::string wanted = parent.empty() ? part : parent + "/" + part;
-        const std::string key = fold(wanted);
-        const auto first = names_.emplace(key, Name{folder});
-        *old = !first.second;
-        if (first.second || (folder && first.first->second.folder))
-            return wanted;
-        repeated_ = true;
-        size_t dot = folder ? std::string::npos : part.rfind('.');
-        dot = dot == std::string::npos || !dot ? wanted.size() : wanted.size() - part.size() + dot;
-        for (uint32_t n = names_[key].next;; n++) {
-            const std::string other = wanted.substr(0, dot) + " (" + std::to_string(n) + ")" + wanted.substr(dot);
-            const auto at = names_.emplace(fold(other), Name{folder});
-            if (at.second || (folder && at.first->second.folder)) {
-                // The folder stays the same for everything that goes inside.
-                names_[key].next = folder ? n : n + 1;
-                *old = !at.second;
-                return other;
+        const auto key = [&](const std::string& name) { return std::string((const char*)&parent, sizeof parent) + fold(name); };
+        const auto add = [&](const std::string& name) -> Name* {
+            const auto at = names_.emplace(key(name), Name());
+            Name& n = at.first->second;
+            if (at.second) {
+                n.id = (uint32_t)names_.size();
+                n.folder = folder;
+                memory_ += name.size() + 150;
             }
+            return at.second || (folder && n.folder) ? &n : nullptr;
+        };
+        Name* n = add(part);
+        if (!n) {
+            repeated_ = true;
+            Name& first = names_[key(part)];
+            const size_t dot = folder ? std::string::npos : part.rfind('.');
+            const size_t cut = dot && dot != std::string::npos ? dot : part.size();
+            std::string other;
+            for (; !n; first.next++) {
+                other = part.substr(0, cut) + " (" + std::to_string(first.next) + ")" + part.substr(cut);
+                n = add(other);
+            }
+            // The folder stays the same for everything that goes inside.
+            first.next -= folder;
+            part = other;
         }
+        path += (path.empty() ? "" : "/") + part;
+        return *n;
     }
     std::string free_name(const std::string& name, bool folder)
     {
         const size_t slash = name.rfind('/');
         const std::string parent = slash == std::string::npos ? std::string() : name.substr(0, slash);
-        bool old = false;
         if (parent != parent_) {
             parent_ = parent;
             placed_.clear();
+            parent_id_ = 0;
             for (size_t at = 0; at < parent.size();) {
                 const size_t end = std::min(parent.find('/', at), parent.size());
-                placed_ = place(placed_, parent.substr(at, end - at), true, &old);
+                parent_id_ = place(parent_id_, parent.substr(at, end - at), true, placed_).id;
                 at = end + 1;
             }
         }
-        const std::string out = place(placed_, name.substr(slash + 1), folder, &old);
-        if (!folder)
-            return out;
+        std::string out = placed_;
+        Name& n = place(parent_id_, name.substr(slash + 1), folder, out);
         // A folder that only had files until now has not been written.
-        Name& n = names_[fold(out)];
-        const bool written = n.written;
+        if (folder && n.written)
+            out.clear();
         n.written = true;
-        return written ? std::string() : out;
+        return out;
     }
 
     void add_row(const ArchiveEntry& e)
@@ -814,7 +858,7 @@ private:
         snprintf(date, sizeof date, "%04u-%02u-%02uT%02u:%02u:%02u", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
         const bool file = e.kind == ArchiveEntry::File;
         // Only some formats end the name of a folder with a slash.
-        text(CellType::Text, e.name.size() > 1 && e.name.back() == '/' ? e.name.substr(0, e.name.size() - 1) : e.name);
+        text(CellType::Text, visible(e.name.size() > 1 && e.name.back() == '/' ? e.name.substr(0, e.name.size() - 1) : e.name));
         text(file ? CellType::Number : CellType::Empty, file ? std::to_string(e.size) : "");
         if (packed_known)
             text(file ? CellType::Number : CellType::Empty, file ? std::to_string(e.packed) : "");
@@ -822,28 +866,23 @@ private:
         text(CellType::Text, file ? "file" : e.kind == ArchiveEntry::Folder ? "folder" : e.kind == ArchiveEntry::Link ? "link" : "other");
     }
 
-    struct Name {
-        bool folder = false;
-        bool written = false;
-        uint32_t next = 1; // number to try for the next file with this name
-    };
-
     const Job& job_;
     uint64_t input_size_;
-    size_t count_ = 0, links_ = 0, others_ = 0;
+    size_t count_ = 0, links_ = 0, others_ = 0, memory_ = 0;
     bool skip_ = false, renamed_ = false, repeated_ = false, programs_ = false;
     std::map<std::string, Name> names_;
     std::string parent_, placed_; // the last folder
+    uint32_t parent_id_ = 0;
 };
 
 } // namespace
 
 // ---- Sources ----
 
-static bool read_zip(const Job& job, const InputFile& in, Flow& flow)
+static bool read_zip(const Job& job, const InputFile& in, Flow& flow, Result* result)
 {
     ZipReader zip;
-    const ZipStatus opened = zip.open([&in](uint64_t at, void* to, size_t n) { return in.read_at(at, to, n); }, in.size());
+    const ZipStatus opened = zip.open([&](uint64_t at, void* to, size_t n) { return !job.cancelled() && in.read_at(at, to, n); }, in.size());
     if (opened != ZipStatus::Ok)
         return flow.fail(zip_error(opened));
     const std::vector<ZipEntry>& entries = zip.entries();
@@ -877,16 +916,16 @@ static bool read_zip(const Job& job, const InputFile& in, Flow& flow)
         }
     }
     for (const ZipEntry& z : entries) {
+        if (!zip.agrees(z))
+            result->note(L"The ZIP says two different names for some files. The ones of its index were used, but other programs can show the others");
         ArchiveEntry e;
         e.name = z.name;
         e.size = z.size;
         e.packed = z.packed;
         e.time = from_zip_time(z.time);
         e.kind = z.link ? ArchiveEntry::Link : z.folder ? ArchiveEntry::Folder : ArchiveEntry::File;
-        if (z.folder) {
-            e.size = 0;
+        if (z.folder)
             e.mode = 0755;
-        }
         if (!flow.begin(e))
             return false;
         if (flow.list || e.kind != ArchiveEntry::File)
@@ -921,6 +960,8 @@ static bool finish_tar(const TarReader& tar, Flow& flow, Result* result)
         return flow.damaged();
     if (!tar.ended())
         result->note(L"The archive has no end mark. If it was cut, some files are missing");
+    if (tar.extra)
+        result->note(kExtra);
     if (tar.lost_attributes && !flow.list)
         result->note(L"Extended attributes were not kept");
     return true;
@@ -948,11 +989,16 @@ static bool gunzip(const Job& job, const InputFile& in, Flow& flow, uint64_t lim
 {
     uint64_t at = 0;
     for (bool first = true;; first = false) {
-        uint8_t h[10];
+        uint8_t h[512];
+        if (job.cancelled())
+            return false;
         if (!in.read_at(at, h, 10) || h[0] != 0x1F || h[1] != 0x8B) {
             if (first)
                 return flow.damaged();
-            return true; // gzip ignores what comes after, and the tar reader knows if something is missing
+            // Only zeros can come after, to fill a tape.
+            for (size_t n; !flow.extra && !job.cancelled() && (n = (size_t)std::min<uint64_t>(sizeof h, in.size() - std::min(at, in.size()))) != 0 && in.read_at(at, h, n); at += n)
+                flow.extra = std::count(h, h + n, 0) != (ptrdiff_t)n;
+            return true;
         }
         if (h[2] != 8 || h[3] & 0xE0)
             return flow.damaged();
@@ -966,11 +1012,15 @@ static bool gunzip(const Job& job, const InputFile& in, Flow& flow, uint64_t lim
             at += 2 + (h[0] | h[1] << 8);
         }
         for (const int text : {8, 16}) // name and comment, that end with a zero
-            if (flags & text)
-                do {
-                    if (!in.read_at(at++, h, 1))
-                        return flow.damaged();
-                } while (h[0]);
+            for (int blocks = 0; flags & text; blocks++) {
+                const size_t n = (size_t)std::min<uint64_t>(sizeof h, in.size() - std::min(at, in.size()));
+                if (!n || blocks == 128 || !in.read_at(at, h, n)) // 64 KB is already too long
+                    return flow.damaged();
+                const uint8_t* end = (const uint8_t*)memchr(h, 0, n);
+                at += end ? end - h + 1 : n;
+                if (end)
+                    break;
+            }
         at += flags & 2 ? 2 : 0;
 
         uint64_t used = 0, from = at;
@@ -978,7 +1028,7 @@ static bool gunzip(const Job& job, const InputFile& in, Flow& flow, uint64_t lim
         const InflateStatus s = inflate(
             [&](uint8_t* to, size_t n) -> size_t {
                 n = (size_t)std::min<uint64_t>(n, at < in.size() ? in.size() - at : 0);
-                if (!n || !in.read_at(at, to, n))
+                if (!n || job.cancelled() || !in.read_at(at, to, n))
                     return 0;
                 at += n;
                 job.report((double)at / (double)in.size());
@@ -1016,7 +1066,8 @@ static bool read_tgz(const Job& job, const InputFile& in, Flow& flow, Result* re
         return flow.fail(quiet.error);
 
     uint64_t total = 0;
-    if ((got == sizeof start && is_tar_header(start)) || format_from_name(job.input) == Fmt::Tgz) {
+    // An empty tar is only zeros, but so is the start of many other files.
+    if ((got == sizeof start && start[0] && is_tar_header(start)) || format_from_name(job.input) == Fmt::Tgz) {
         TarReader tar;
         connect(tar, flow);
         if (!gunzip(job, in, flow, UINT64_MAX, [&](const uint8_t* d, size_t n) {
@@ -1085,9 +1136,40 @@ struct SevenTemp {
 
 } // namespace
 
-// Runs tar.exe over a 7z file and reads the tar that it writes.
-static bool read_with_tar(TarTool& tool, HANDLE file, TarReader& tar)
+// Runs tar.exe over a 7z file and reads the tar that it writes. It decides by itself what the
+// file is, so a 7z that is also a tar or an ISO gives something else, and it fills what it could
+// not read with zeros without saying it. So nothing is good until it is what the header says.
+// The names are numbers when the file has them in the place of the real ones.
+static bool read_with_tar(const Job& job, TarTool& tool, HANDLE file, const SevenHeader& h, bool numbers, TarReader& tar)
 {
+    size_t given = 0;
+    uint64_t done = 0;
+    uint32_t crc = 0;
+    const auto entry = std::move(tar.on_entry);
+    const auto data = std::move(tar.on_data);
+    const auto end = std::move(tar.on_end);
+    tar.on_entry = [&](ArchiveEntry& e) {
+        if (given == h.files.size())
+            return false;
+        const SevenFile& f = h.files[given];
+        const auto bare = [](const std::string& s) { return s.substr(0, s.size() - (!s.empty() && s.back() == '/')); };
+        // Links come without data.
+        const bool good = e.kind == ArchiveEntry::Link || e.kind == ArchiveEntry::Other ? f.special : (e.kind == ArchiveEntry::Folder) == f.folder && e.size == f.size;
+        if (!good || bare(e.name) != (numbers ? std::to_string(given) : bare(f.name)))
+            return false;
+        given++;
+        crc = 0;
+        e.name = f.name;
+        return entry(e);
+    };
+    tar.on_data = [&](const uint8_t* d, size_t n) { // never more than the size that was checked
+        crc = crc32(crc, d, n);
+        done += n;
+        job.report((double)done / (double)h.unpacked);
+        return data(d, n);
+    };
+    tar.on_end = [&] { return (!h.files[given - 1].has_crc || h.files[given - 1].crc == crc) && end(); };
+
     TarTool::Run run;
     if (!tool.start(L"-P -cf - @-", file, &run))
         return false;
@@ -1095,7 +1177,7 @@ static bool read_with_tar(TarTool& tool, HANDLE file, TarReader& tar)
     while (const size_t n = run.read(buf.get(), 1 << 18))
         if (!tar.feed(buf.get(), n))
             return false;
-    return run.finish() && tar.ended();
+    return run.finish() && tar.ended() && !tar.extra && given == h.files.size();
 }
 
 static bool read_7z(const Job& job, const InputFile& in, Flow& flow, TarTool& tool, Result* result)
@@ -1113,7 +1195,7 @@ static bool read_7z(const Job& job, const InputFile& in, Flow& flow, TarTool& to
         return flow.damaged();
 
     // What tar.exe could not do can be the file or tar.exe.
-    const auto blame = [&] { return !flow.error.empty() || job.cancelled() ? false : (tool.works() ? flow.damaged() : flow.fail(need_text(Need::Tar))); };
+    const auto blame = [&] { return !flow.error.empty() || job.cancelled() ? false : flow.fail(tool.works() ? L"The file is damaged, or it uses a compression that Windows does not know" : need_text(Need::Tar)); };
 
     SevenHeader h;
     for (int depth = 0;; depth++) {
@@ -1126,12 +1208,14 @@ static bool read_7z(const Job& job, const InputFile& in, Flow& flow, TarTool& to
             return flow.damaged();
         if (!h.compressed)
             break;
-        if (h.unpacked > 256 << 20)
+        // The names of many files do not compress so much.
+        if (h.unpacked > 256 << 20 || (h.unpacked > 16 << 20 && h.unpacked / 1000 > h.packed))
             return flow.too_many();
         SevenTemp temp;
         if (!temp.make(job, in, kSevenStart + h.packed_at, h.packed, single_7z_header(header, h), flow))
             return false;
         std::string next;
+        next.reserve((size_t)h.unpacked);
         TarReader tar;
         tar.on_entry = [](ArchiveEntry&) { return true; };
         tar.on_data = [&next](const uint8_t* d, size_t n) {
@@ -1139,11 +1223,11 @@ static bool read_7z(const Job& job, const InputFile& in, Flow& flow, TarTool& to
             return true;
         };
         tar.on_end = [] { return true; };
-        if (!read_with_tar(tool, temp.file.h, tar) || next.size() != h.unpacked)
+        if (!read_with_tar(job, tool, temp.file.h, h, false, tar))
             return blame();
         header = std::move(next);
     }
-    if (h.names.empty())
+    if (h.files.empty())
         return true;
     if (!flow.expands(h.unpacked))
         return false;
@@ -1161,27 +1245,11 @@ static bool read_7z(const Job& job, const InputFile& in, Flow& flow, TarTool& to
     }
     TarReader tar;
     connect(tar, flow);
-    uint64_t done = 0;
-    size_t given = 0;
-    tar.on_entry = [&](ArchiveEntry& e) {
-        given++;
-        if (!h.plain_names) {
-            const size_t i = (size_t)strtoull(e.name.c_str(), nullptr, 10);
-            if (i >= h.names.size())
-                return flow.damaged();
-            e.name = h.names[i];
-        }
-        return flow.begin(e);
-    };
-    tar.on_data = [&](const uint8_t* d, size_t n) {
-        done += n;
-        job.report((double)done / (double)h.unpacked);
-        return flow.data(d, n);
-    };
-    if (!read_with_tar(tool, h.plain_names ? direct.h : temp.file.h, tar))
+    if (!read_with_tar(job, tool, h.plain_names ? direct.h : temp.file.h, h, !h.plain_names, tar))
         return blame();
-    if (given < h.names.size())
-        result->note(L"Files that Windows could not read, so they were skipped: " + std::to_wstring(h.names.size() - given));
+    for (const SevenFile& f : h.files)
+        if (f.size && !f.has_crc)
+            result->note(L"The 7Z has no checksums, so it is not possible to know if it is damaged");
     return finish_tar(tar, flow, result);
 }
 
@@ -1234,7 +1302,7 @@ Result engine_archive(const Job& job)
             return r;
         // Leaves something for the other programs.
         ULARGE_INTEGER free;
-        if (GetDiskFreeSpaceExW((job.output_dir + L"\\").c_str(), &free, nullptr, nullptr))
+        if (GetDiskFreeSpaceExW(long_path(job.output_dir + L"\\").c_str(), &free, nullptr, nullptr))
             flow.room = free.QuadPart - std::min<uint64_t>(free.QuadPart / 10, 1 << 30);
         const ByteSink sink = [&](const uint8_t* d, size_t n) {
             flow.written += n;
@@ -1254,11 +1322,13 @@ Result engine_archive(const Job& job)
 
     bool ok = false;
     switch (job.from) {
-    case Fmt::Zip: ok = read_zip(job, in, flow); break;
+    case Fmt::Zip: ok = read_zip(job, in, flow, &r); break;
     case Fmt::Tar: ok = read_tar(job, in, flow, &r); break;
     case Fmt::Tgz: ok = read_tgz(job, in, flow, &r); break;
     default: ok = read_7z(job, in, flow, *tool, &r); break;
     }
+    if (flow.extra)
+        r.note(kExtra);
     ok = ok && (list || target->finish());
     if (job.cancelled())
         ok = false;

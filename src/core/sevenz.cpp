@@ -1,5 +1,6 @@
 #include "sevenz.h"
 
+#include <algorithm>
 #include <cstring>
 
 #include "deflate.h"
@@ -97,31 +98,33 @@ struct Cursor {
             fail();
         return good ? (size_t)n : 0;
     }
-    void sum(uint64_t* total)
+    uint64_t size()
     {
         const uint64_t v = number();
-        if (v >= 1ull << 62 || *total + v >= 1ull << 62)
+        if (v >= 1ull << 62)
             fail();
-        *total += good ? v : 0;
+        return good ? v : 0;
     }
-    void digests(uint64_t n)
+    // The checksums that are there, in the order of to.
+    void digests(const std::vector<SevenData*>& to)
     {
-        uint64_t defined = n;
-        if (!byte()) {
-            defined = 0;
-            uint8_t bits = 0;
-            for (uint64_t i = 0; good && i < n; i++) {
-                bits = i % 8 ? (uint8_t)(bits << 1) : byte();
-                defined += bits >> 7;
+        const bool all = byte();
+        const uint8_t* bits = p;
+        skip(all ? 0 : (to.size() + 7) / 8);
+        for (size_t i = 0; i < to.size() && good; i++)
+            if (all || bits[i / 8] & 0x80 >> i % 8) {
+                const uint8_t* v = p;
+                skip(4);
+                to[i]->crc = good ? get32(v) : 0;
+                to[i]->has_crc = good;
             }
-        }
-        skip(defined * 4);
     }
 };
 
 } // namespace
 
-static bool read_streams(Cursor& c, SevenHeader* h)
+// Gives the size and the checksum of each stream: one for each file that is not empty.
+static bool read_streams(Cursor& c, SevenHeader* h, std::vector<SevenData>* streams)
 {
     uint8_t type = c.byte();
     if (type == kPackInfo) {
@@ -129,31 +132,39 @@ static bool read_streams(Cursor& c, SevenHeader* h)
         h->packed_at = c.number();
         h->cut[1] = c.at();
         const size_t n = c.count();
+        h->too_many = n > 4 * kMostEntries; // a folder with several coders can have four
+        if (h->too_many)
+            return false;
         type = c.byte();
         if (type == kSizes) {
-            for (size_t i = 0; i < n; i++)
-                c.sum(&h->packed);
+            for (size_t i = 0; i < n; i++) {
+                h->packed += c.size();
+                if (h->packed >= 1ull << 62)
+                    return false;
+            }
             type = c.byte();
         }
         if (type == kCrc) {
-            c.digests(n);
+            SevenData nobody;
+            c.digests(std::vector<SevenData*>(n, &nobody));
             type = c.byte();
         }
         if (type != kEnd)
             return false;
         type = c.byte();
     }
-    size_t folders = 0;
-    std::string has_crc;
+    std::vector<SevenData> folders; // here a folder is what is compressed together
+    std::vector<SevenData*> missing;
     if (type == kUnpackInfo) {
         if (c.byte() != kFolder)
             return false;
-        folders = c.count();
-        if (c.byte()) // the folders are in another place
+        folders.resize(std::min(c.count(), kMostEntries + 1));
+        h->too_many = folders.size() > kMostEntries;
+        if (h->too_many || c.byte()) // or the folders are in another place
             return false;
         struct Outputs { uint8_t count, main; };
         std::vector<Outputs> outputs;
-        for (size_t i = 0; i < folders && c.good; i++) {
+        for (size_t i = 0; i < folders.size() && c.good; i++) {
             const size_t coders = c.count();
             uint64_t in = 0, out = 0;
             if (coders < 1 || coders > 32)
@@ -180,8 +191,8 @@ static bool read_streams(Cursor& c, SevenHeader* h)
                 const uint64_t o = c.number();
                 taken |= o < 32 ? 1u << o : 0;
             }
-            const uint64_t streams = in - (out - 1);
-            for (uint64_t k = 0; streams > 1 && k < streams; k++)
+            const uint64_t packed = in - (out - 1);
+            for (uint64_t k = 0; packed > 1 && k < packed; k++)
                 c.number();
             uint8_t main = 0;
             while (taken >> main & 1)
@@ -190,23 +201,20 @@ static bool read_streams(Cursor& c, SevenHeader* h)
         }
         if (c.byte() != kUnpackSizes)
             return false;
-        for (const Outputs& o : outputs)
-            for (uint8_t k = 0; k < o.count; k++) {
-                uint64_t other = 0;
-                c.sum(k == o.main ? &h->unpacked : &other);
+        for (size_t i = 0; i < outputs.size(); i++) {
+            for (uint8_t k = 0; k < outputs[i].count; k++) {
+                const uint64_t size = c.size();
+                folders[i].size = k == outputs[i].main ? size : folders[i].size;
             }
+            h->unpacked += folders[i].size;
+            if (h->unpacked >= 1ull << 62)
+                return false;
+        }
         type = c.byte();
-        has_crc.resize(folders);
         if (type == kCrc) {
-            Cursor look = c;
-            const bool all = look.byte();
-            uint8_t bits = 0;
-            for (size_t i = 0; i < folders; i++) {
-                if (!all)
-                    bits = i % 8 ? (uint8_t)(bits << 1) : look.byte();
-                has_crc[i] = (char)(all || bits >> 7);
-            }
-            c.digests(folders);
+            for (SevenData& f : folders)
+                missing.push_back(&f);
+            c.digests(missing);
             type = c.byte();
         }
         if (type != kEnd)
@@ -214,27 +222,45 @@ static bool read_streams(Cursor& c, SevenHeader* h)
         h->cut[2] = c.at();
         type = c.byte();
     }
-    if (type == kSubStreams) {
-        std::vector<size_t> streams(folders, 1);
+    const bool more = type == kSubStreams;
+    std::vector<size_t> counts(folders.size(), 1);
+    size_t total = folders.size();
+    if (more) {
         type = c.byte();
         if (type == kNumStreams) {
-            for (size_t& n : streams)
-                n = c.count();
+            total = 0;
+            for (size_t& n : counts)
+                total += n = c.count();
             type = c.byte();
         }
-        uint64_t sizes = 0, unknown = 0;
-        for (size_t i = 0; i < folders; i++) {
-            sizes += streams[i] ? streams[i] - 1 : 0;
-            unknown += streams[i] == 1 && has_crc[i] ? 0 : streams[i];
+    }
+    h->too_many = total > kMostEntries;
+    if (h->too_many || !c.good)
+        return false;
+    streams->reserve(total); // missing points inside
+    missing.clear();
+    for (size_t i = 0; i < folders.size(); i++) {
+        uint64_t left = folders[i].size;
+        for (size_t k = 1; k <= counts[i]; k++) {
+            streams->push_back(folders[i]);
+            SevenData& s = streams->back();
+            if (counts[i] > 1) {
+                s.has_crc = false;
+                // The size of the last one is what is left.
+                s.size = k == counts[i] ? left : c.size();
+                if (type != kSizes || s.size > left)
+                    return false;
+                left -= s.size;
+            }
+            if (!s.has_crc)
+                missing.push_back(&s);
         }
-        if (type == kSizes) {
-            uint64_t total = 0;
-            for (uint64_t i = 0; i < sizes && c.good; i++)
-                c.sum(&total);
+    }
+    if (more) {
+        if (type == kSizes)
             type = c.byte();
-        }
         if (type == kCrc) {
-            c.digests(unknown);
+            c.digests(missing);
             type = c.byte();
         }
         if (type != kEnd)
@@ -249,56 +275,108 @@ bool read_7z_header(const std::string& header, SevenHeader* h)
     *h = SevenHeader();
     const uint8_t* p = (const uint8_t*)header.data();
     Cursor c{p, p, p + header.size()};
+    std::vector<SevenData> streams;
     uint8_t type = c.byte();
     if (type == kPackedHeader) {
         h->compressed = true;
-        return read_streams(c, h) && h->cut[1] && h->cut[2];
+        if (!read_streams(c, h, &streams) || !h->cut[1] || !h->cut[2] || streams.size() != 1)
+            return false;
+        h->files.resize(1);
+        static_cast<SevenData&>(h->files[0]) = streams[0];
+        h->files[0].name = "x";
+        return true;
     }
     if (type != kHeader)
         return false;
     type = c.byte();
     if (type == kMainStreams) {
-        if (!read_streams(c, h))
+        if (!read_streams(c, h, &streams))
             return false;
         type = c.byte();
     }
     if (type == kEnd)
-        return c.good;
+        return c.good && streams.empty();
     if (type != kFiles)
         return false;
     const size_t files = c.count();
     h->too_many = files > kMostEntries;
     if (h->too_many)
         return false;
+    h->files.resize(files);
+    Cursor no_data = {}, empty_file = {}, attributes = {};
     while (c.good && (type = c.byte()) != kEnd) {
         const size_t before = c.at();
         const uint64_t size = c.number();
         if (size > c.left())
             return false;
         const uint8_t* stop = c.p + size;
-        if (type == kNames) {
+        const Cursor inside{c.p, c.p, stop};
+        if (type == kEmptyStream) {
+            no_data = inside;
+            if (size < (files + 7) / 8)
+                return false;
+        } else if (type == kEmptyFile) {
+            empty_file = inside;
+        } else if (type == kAttributes) {
+            attributes = inside;
+        } else if (type == kNames) {
             if (!size || *c.p || h->cut[3])
                 return false;
             h->cut[2] = before;
             h->cut[3] = c.at() + (size_t)size;
             const uint8_t* q = c.p + 1;
-            h->names.reserve(files);
-            for (size_t i = 0; i < files; i++) {
+            for (SevenFile& f : h->files) {
                 const uint8_t* s = q;
                 while (stop - q >= 2 && (q[0] | q[1])) {
-                    h->plain_names = h->plain_names && !q[1] && q[0] >= 32 && q[0] < 127;
+                    h->plain_names = h->plain_names && !q[1] && q[0] >= 32 && q[0] < 127 && q[0] != '\\';
                     q += 2;
                 }
                 if (stop - q < 2)
                     return false;
                 h->plain_names = h->plain_names && q > s;
-                h->names.push_back(decode_text(s, (size_t)(q - s), Encoding::Utf16Le));
+                f.name = decode_text(s, (size_t)(q - s), Encoding::Utf16Le);
                 q += 2;
             }
         }
         c.p = stop;
     }
-    return c.good && h->names.size() == files;
+    if (!c.good || (files && !h->cut[3]))
+        return false;
+
+    // Which files have data, and which are folders.
+    size_t next = 0, empty = 0;
+    for (size_t i = 0; i < files; i++) {
+        SevenFile& f = h->files[i];
+        if (no_data.p && no_data.p[i / 8] & 0x80 >> i % 8) {
+            f.folder = empty / 8 >= empty_file.left() || !(empty_file.p[empty / 8] & 0x80 >> empty % 8);
+            empty++;
+        } else {
+            if (next == streams.size())
+                return false;
+            static_cast<SevenData&>(f) = streams[next++];
+        }
+    }
+    if (attributes.p) {
+        const bool all = attributes.byte();
+        const uint8_t* bits = attributes.p;
+        attributes.skip(all ? 0 : (files + 7) / 8);
+        if (attributes.byte()) // they are in another place
+            return false;
+        for (size_t i = 0; i < files && attributes.good; i++)
+            if (all || bits[i / 8] & 0x80 >> i % 8) {
+                const uint8_t* v = attributes.p;
+                attributes.skip(4);
+                if (!attributes.good)
+                    return false;
+                SevenFile& f = h->files[i];
+                f.attributes = get32(v);
+                // The high half has the Unix mode: 4 is a folder and 8 a file.
+                const uint32_t kind = f.attributes & 0x8000 ? f.attributes >> 28 : 0;
+                f.folder = f.folder || kind == 4 || (!kind && f.attributes & 0x10);
+                f.special = (kind && kind != 4 && kind != 8) || f.attributes & 0x400; // 0x400 is a link of Windows
+            }
+    }
+    return next == streams.size();
 }
 
 // ---- Writer ----
@@ -342,7 +420,7 @@ std::string single_7z_header(const std::string& header, const SevenHeader& h)
 std::string number_7z_names(const std::string& header, const SevenHeader& h)
 {
     std::string names(1, 0);
-    for (size_t i = 0; i < h.names.size(); i++)
+    for (size_t i = 0; i < h.files.size(); i++)
         put_text16(names, std::to_string(i));
     std::string s = header.substr(0, h.cut[2] - 1);
     put_property(s, kNames, names);

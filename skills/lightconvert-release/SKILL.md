@@ -40,10 +40,13 @@ Try the setup by hand: install, open from the Start menu, convert one file, inst
 
 ## 4. Publish
 
-With the approval of the user: commit, `git tag v<version>`, push the branch and the tag. `release.yml` checks the versions, builds, packages, attests and publishes. Then look at the release: four files, and the exe of the zip opens and shows the right version.
+The first time, complete every `TODO` of `release.yml` and `ci.yml`: the commit of each action, and the version and SHA-256 of Inno Setup. Take them from their official pages, never from memory. In the settings of the repository, protect the tags `v*` and ask for an approval in the environment `release`.
+
+With the approval of the user: commit, `git tag v<version>`, push the branch and the tag. `release.yml` checks the versions and that the commit is in main, builds and packages in a job that can only read, and attests and publishes in another one. A published release never changes: a mistake needs a new version. Then look at the release: four files, and the exe of the zip opens and shows the right version.
 
 ## Mistakes to avoid
 
 - Changing `app_version.h` and not the manifest. It happened in other projects of the suite.
+- Giving a build the options of tests: `release-local.ps1` clears `LC_FLAGS` and compiles everything again.
 - `AppId` in `installer\LightConvert.iss` never changes, or updates become a second installation.
 - A PowerShell line that calls the exe without a pipe does not wait for it, so its exit code is not the one of the conversion.
