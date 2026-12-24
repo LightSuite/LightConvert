@@ -29,6 +29,7 @@ public:
 
     bool begin(HDC like, int width, int height, COLORREF back);
     void copy_to(HDC dc, const RECT& r) const;
+    void rest() { target_.reset(); } // gives the memory back until the next begin()
     HDC dc() const { return dc_; } // for icons
 
     void fill(const RECT& r, COLORREF c);
