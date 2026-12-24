@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <memory>
 
 #include "image.h"
@@ -14,4 +15,4 @@ struct Preview {
 
 // Runs in a thread of its own. temp is a folder for its files. Without a preview the result
 // has neither image nor text.
-std::shared_ptr<Preview> make_preview(const std::wstring& path, Fmt format, int width, int height, const std::wstring& temp);
+std::shared_ptr<Preview> make_preview(const std::wstring& path, Fmt format, int width, int height, const std::wstring& temp, const std::atomic<bool>* cancel = nullptr);

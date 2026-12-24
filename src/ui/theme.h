@@ -6,7 +6,7 @@ struct Theme {
     bool dark = false;
     COLORREF bg, card, border, text, text2;
     COLORREF accent, on_accent; // follow the color chosen in Windows
-    COLORREF control, hover, pressed;
+    COLORREF control;
     COLORREF good, bad;
 };
 

@@ -47,7 +47,9 @@ private:
 
 bool Canvas::set_dpi(int dpi)
 {
-    if (!factory_ && (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(factory_.put()))) ||
+    // Not linked: Windows would take a DLL with this name from the folder of the program.
+    const auto make = system_function_as<HRESULT(WINAPI*)(DWRITE_FACTORY_TYPE, REFIID, IUnknown**)>(L"dwrite.dll", "DWriteCreateFactory");
+    if (!factory_ && (!make || FAILED(make(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(factory_.put()))) ||
                       FAILED(factory_->GetGdiInterop(interop_.put())) || FAILED(factory_->CreateRenderingParams(params_.put()))))
         return false;
     dpi_ = dpi;

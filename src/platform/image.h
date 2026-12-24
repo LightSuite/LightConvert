@@ -26,6 +26,7 @@ struct Picture {
     bool gray = false;
     bool indexed = false;  // up to 256 colors, still with its palette
     bool deep = false;     // more than 8 bits per channel
+    bool lost_depth = false; // it had more, and keeping them was possible without the changes
     double dpi_x = 0, dpi_y = 0; // 0 when the file does not say
 };
 
@@ -42,14 +43,38 @@ public:
     // 8 bits per channel and palettes in the result.
     bool load(int index, int max_side, bool keep_deep, Picture* out, std::wstring* error);
 
-    // Camera, date and place from the picture to a JPEG or TIFF. False if there was nothing.
-    bool copy_metadata(int index, IWICBitmapFrameEncode* to, Fmt format) const;
+    // Camera, date, author and place from the picture to a JPEG or TIFF.
+    void copy_metadata(int index, IWICBitmapFrameEncode* to, Fmt format) const;
     bool has_metadata(int index) const;
+    bool has_labels(int index) const; // XMP or IPTC, that photo programs add and nobody copies
 
 private:
+    struct CloseFile {
+        void operator()(void* h) const { CloseHandle(h); }
+    };
+    std::unique_ptr<void, CloseFile> file_; // outlives the decoder
     Com<IWICBitmapDecoder> decoder_;
     Fmt format_ = Fmt::None;
+    int png_turn_ = 1;       // WIC does not read the EXIF data of a PNG
+    bool png_exif_ = false;
     UINT count_ = 0;
+};
+
+// Decoders do not complain about a file that is missing its end: they leave that part blank.
+bool is_cut(const std::wstring& path, Fmt format);
+extern const wchar_t kCutPicture[];
+
+// Waits until there is memory for a picture of this size. Together, the big ones use at most
+// a quarter of the memory of the computer; one alone always goes on.
+class PixelMemory {
+public:
+    PixelMemory(const Job& job, int width, int height);
+    ~PixelMemory();
+    PixelMemory(const PixelMemory&) = delete;
+    PixelMemory& operator=(const PixelMemory&) = delete;
+
+private:
+    uint64_t bytes_;
 };
 
 // Same picture in another pixel format.

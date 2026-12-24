@@ -65,7 +65,7 @@ static AccessibleRoot* s_root = nullptr;
 static HRESULT make_item(uint32_t id, IRawElementProviderFragment** out);
 static HRESULT give_root(IRawElementProviderFragmentRoot** out);
 
-class AccessibleItem final : public IRawElementProviderSimple, public IRawElementProviderFragment, public IInvokeProvider, public IToggleProvider, public IRangeValueProvider, public IValueProvider {
+class AccessibleItem final : public IRawElementProviderSimple, public IRawElementProviderFragment, public IInvokeProvider, public IToggleProvider, public IRangeValueProvider, public IValueProvider, public ISelectionItemProvider {
 public:
     explicit AccessibleItem(uint32_t id) : id_(id) {}
 
@@ -83,6 +83,8 @@ public:
             *out = static_cast<IRangeValueProvider*>(this);
         else if (iid == __uuidof(IValueProvider))
             *out = static_cast<IValueProvider*>(this);
+        else if (iid == __uuidof(ISelectionItemProvider))
+            *out = static_cast<ISelectionItemProvider*>(this);
         else {
             *out = nullptr;
             return E_NOINTERFACE;
@@ -113,7 +115,8 @@ public:
             return UIA_E_ELEMENTNOTAVAILABLE;
         const Role r = c->role;
         if ((pattern == UIA_InvokePatternId && (r == Role::Button || r == Role::Item || r == Role::Choice)) || (pattern == UIA_TogglePatternId && r == Role::Toggle) ||
-            (pattern == UIA_RangeValuePatternId && r == Role::Slider) || (pattern == UIA_ValuePatternId && (r == Role::Field || r == Role::Choice))) {
+            (pattern == UIA_RangeValuePatternId && r == Role::Slider) || (pattern == UIA_ValuePatternId && (r == Role::Field || r == Role::Choice)) ||
+            (pattern == UIA_SelectionItemPatternId && r == Role::Item && c->group == 1)) {
             *out = static_cast<IRawElementProviderSimple*>(this);
             AddRef();
         }
@@ -214,6 +217,22 @@ public:
         const Control* c = get();
         *out = c && c->on ? ToggleState_On : ToggleState_Off;
         return c ? S_OK : UIA_E_ELEMENTNOTAVAILABLE;
+    }
+
+    // ISelectionItemProvider, for the list of files
+    STDMETHODIMP Select() override { return activate(); }
+    STDMETHODIMP AddToSelection() override { return UIA_E_INVALIDOPERATION; }
+    STDMETHODIMP RemoveFromSelection() override { return UIA_E_INVALIDOPERATION; }
+    STDMETHODIMP get_IsSelected(BOOL* out) override
+    {
+        const Control* c = get();
+        *out = c && c->on;
+        return c ? S_OK : UIA_E_ELEMENTNOTAVAILABLE;
+    }
+    STDMETHODIMP get_SelectionContainer(IRawElementProviderSimple** out) override
+    {
+        *out = nullptr;
+        return S_OK;
     }
 
     // IRangeValueProvider

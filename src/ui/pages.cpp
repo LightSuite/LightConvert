@@ -179,7 +179,7 @@ void App::side(Ui& ui, const RECT& r)
             else if (ready && !on)
                 info += L" \u00B7 " + std::to_wstring(ready) + L" ready";
         } else {
-            info = std::to_wstring(sources_.size()) + L" files, one format";
+            info = too_many_ ? L"Only the first ones were added" : std::to_wstring(sources_.size()) + L" files, one format";
         }
         c.text(Font::Strong, c.middle(Font::Strong, s ? file_name(s->path) : L"All files", right - tx), RECT{tx, q.top + ui.s(7), right + ui.s(2), q.top + ui.s(27)}, theme.text);
         c.text(Font::Small, info, RECT{tx, q.top + ui.s(27), right, q.bottom - ui.s(6)}, theme.text2);
@@ -230,7 +230,7 @@ void App::preview_view(Ui& ui, const RECT& r, Source& s, Card& c, bool big)
         const std::wstring file = c.result.files[0], temp = new_folder();
         const Fmt to = c.to;
         task([=, this] {
-            const std::shared_ptr<Preview> p = make_preview(file, to, w, h, temp);
+            const std::shared_ptr<Preview> p = make_preview(file, to, w, h, temp, &closing_);
             remove_folder(temp);
             post([=, this] {
                 Card* c = card(source_id, card_id);
@@ -278,27 +278,6 @@ void App::card_view(Ui& ui, const RECT& r, Source& s, Card& c)
     Canvas& cv = *ui.c;
     const uint32_t source_id = s.id, id = c.id;
     const Fmt to = c.to;
-    Control k;
-    k.id = control_id("card", id);
-    k.role = Role::Item;
-    k.r = r;
-    k.name = std::wstring(L"Convert to ") + format_info(to).name;
-    k.click = [this, id] {
-        detail_ = id;
-        page_scroll_ = 0;
-        want_focus_ = control_id("back");
-    };
-    const Ui::State st = ui.put(std::move(k));
-    cv.box(r, ui.s(8), st.hover ? blend(theme.card, theme.text, 0.03) : theme.card, st.hover ? blend(theme.border, theme.text, 0.2) : theme.border);
-    const int m = ui.s(8);
-    const RECT pic{r.left + m, r.top + m, r.right - m, r.bottom - ui.s(84)};
-    cv.round(pic, ui.s(4), blend(theme.card, theme.bg, theme.dark ? 0.7 : 1.0));
-    preview_view(ui, pic, s, c, false);
-
-    const int x = r.left + ui.s(12), right = r.right - ui.s(12), y = pic.bottom + ui.s(8);
-    const std::wstring ext = upper_ext(to);
-    const int ext_w = cv.width(Font::Heading, ext);
-    cv.text(Font::Heading, ext, RECT{x, y, x + ext_w + 1, y + ui.s(20)}, theme.text);
     std::wstring status;
     COLORREF ink = theme.text2;
     if (c.state == Card::Done) {
@@ -315,6 +294,29 @@ void App::card_view(Ui& ui, const RECT& r, Source& s, Card& c)
     } else {
         status = c.ticket && c.ticket->state == Ticket::Waiting ? L"Waiting" : L"Converting";
     }
+    Control k;
+    k.id = control_id("card", id);
+    k.role = Role::Item;
+    k.r = r;
+    k.name = std::wstring(L"Convert to ") + format_info(to).name;
+    if (c.state != Card::Idle)
+        k.name += L". " + status + (c.state == Card::Failed ? L". " + c.result.error : c.saved ? L". Saved" : L"");
+    k.click = [this, id] {
+        detail_ = id;
+        page_scroll_ = 0;
+        want_focus_ = control_id("back");
+    };
+    const Ui::State st = ui.put(std::move(k));
+    cv.box(r, ui.s(8), st.hover ? blend(theme.card, theme.text, 0.03) : theme.card, st.hover ? blend(theme.border, theme.text, 0.2) : theme.border);
+    const int m = ui.s(8);
+    const RECT pic{r.left + m, r.top + m, r.right - m, r.bottom - ui.s(84)};
+    cv.round(pic, ui.s(4), blend(theme.card, theme.bg, theme.dark ? 0.7 : 1.0));
+    preview_view(ui, pic, s, c, false);
+
+    const int x = r.left + ui.s(12), right = r.right - ui.s(12), y = pic.bottom + ui.s(8);
+    const std::wstring ext = upper_ext(to);
+    const int ext_w = cv.width(Font::Heading, ext);
+    cv.text(Font::Heading, ext, RECT{x, y, x + ext_w + 1, y + ui.s(20)}, theme.text);
     cv.text(Font::Small, status, RECT{x + ext_w + ui.s(8), y + ui.s(2), right, y + ui.s(20)}, ink, Align::Right);
 
     const int h = ui.s(32), by = r.bottom - ui.s(12) - h;
@@ -343,7 +345,7 @@ void App::card_view(Ui& ui, const RECT& r, Source& s, Card& c)
                 start(*s, *c);
             }
         }, true, (c.state == Card::Failed ? L"Try again with " : L"Convert to ") + ext);
-    } else if (c.saved && !c.saving) {
+    } else if (c.saved && !c.saving && !is_old(c)) {
         const std::wstring file = c.result.files[0];
         ui.button(control_id("show", id), main, icon::Check, L"Saved. Show", Look::Normal, [this, file] { show_in_folder(file); }, true, L"Saved. Show in its folder");
     } else {
@@ -505,6 +507,8 @@ void App::detail_page(Ui& ui, const RECT& r, Source& s, Card& c)
         paragraph(c.result.error, icon::Warning, theme.bad);
     if (!c.save_error.empty())
         paragraph(c.save_error, icon::Warning, theme.bad);
+    if (c.state == Card::Working)
+        paragraph(c.ticket && c.ticket->state == Ticket::Waiting ? L"Waiting for other conversions" : L"Converting", icon::Info, theme.accent);
     if (c.saved)
         paragraph(L"Saved as " + c.result.files[0], icon::Check, theme.good);
     for (const std::wstring& n : c.result.notes)
@@ -549,12 +553,13 @@ void App::detail_page(Ui& ui, const RECT& r, Source& s, Card& c)
             const int y2 = y - h - ui.s(16);
             const RECT left{line.left, y2, line.left + half, y2 + h}, right{line.right - half, y2, line.right, y2 + h};
             const std::wstring file = c.result.files[0];
-            if (c.saved && !c.saving)
+            const bool old = is_old(c);
+            if (c.saved && !c.saving && !old)
                 ui.button(control_id("show", id), left, icon::Folder, L"Show", Look::Accent, [this, file] { show_in_folder(file); }, true, L"Show in its folder");
             else
-                ui.button(control_id("save", id), left, nullptr, c.saving ? L"Saving..." : L"Save", Look::Accent, [this, source_id, id] { save(source_id, id, L"", L""); }, !c.saving);
+                ui.button(control_id("save", id), left, nullptr, c.saving ? L"Saving..." : old ? L"Convert and save" : L"Save", Look::Accent, [this, source_id, id] { save(source_id, id, L"", L""); }, !c.saving);
             ui.button(control_id("save_as", id), right, nullptr, L"Save as...", Look::Normal, [this, source_id, id] { save_as(source_id, id); }, !c.saving);
-            ui.label(Font::Body, result_text(s, c), RECT{line.left, y2 - ui.s(32), line.right, y2 - ui.s(8)}, theme.text2);
+            ui.label(Font::Body, old ? L"The options changed" : result_text(s, c), RECT{line.left, y2 - ui.s(32), line.right, y2 - ui.s(8)}, theme.text2);
         }
     }
 
@@ -655,13 +660,15 @@ int App::options_view(Ui& ui, const RECT& r, uint32_t id, Fmt from, Fmt to, Opti
 
     const bool image_out = b.family == Family::Image, mixed = from == Fmt::None;
     if (engine == Engine::Image || engine == Engine::ImagePdf || engine == Engine::Svg || (mixed && (image_out || to == Fmt::Pdf))) {
-        if (to == Fmt::Jpg || (to == Fmt::Pdf && engine != Engine::Svg))
+        // In a PDF only photos lose quality, and a JPEG that keeps its size goes in as it is.
+        const bool photo = from == Fmt::Heic || from == Fmt::Avif || from == Fmt::Webp || from == Fmt::Dng || mixed || (from == Fmt::Jpg && o.max_side);
+        if (to == Fmt::Jpg || (to == Fmt::Pdf && photo))
             quality();
         numbers("side", L"Longest side", {0, 4096, 2560, 1920, 1280, 1024, 800, 512, 256}, L"Original", L" pixels", &Options::max_side);
         const bool may_be_transparent = from != Fmt::Jpg && from != Fmt::Bmp && from != Fmt::Dng;
         if (may_be_transparent && (to == Fmt::Jpg || to == Fmt::Bmp || to == Fmt::Pdf))
             choice("background", L"Transparent areas", {L"White", L"Black"}, o.black_background, [](Options& o, int i) { o.black_background = i == 1; });
-        if ((to == Fmt::Jpg || to == Fmt::Tiff) && engine != Engine::Svg)
+        if (((to == Fmt::Jpg || to == Fmt::Tiff) && engine != Engine::Svg) || (to == Fmt::Pdf && (from == Fmt::Jpg || mixed)))
             toggle("strip", L"Remove camera data", &Options::strip_metadata);
     }
     if (engine == Engine::PdfRender || (engine == Engine::Document && image_out)) {
@@ -756,6 +763,7 @@ void App::batch_page(Ui& ui, const RECT& r)
 
     // Rows on the left and options on the right.
     int done = 0, failed = 0, working = 0, unsaved = 0, saving = 0;
+    const bool changed = !same_options(batch_options_, batch_used_);
     double part = 0;
     std::vector<std::pair<Source*, Card*>> rows;
     for (Source& s : sources_) {
@@ -770,7 +778,7 @@ void App::batch_page(Ui& ui, const RECT& r)
         failed += k->state == Card::Failed;
         working += k->state == Card::Working;
         saving += k->saving;
-        unsaved += k->state == Card::Done && !k->saved;
+        unsaved += k->state == Card::Done && (!k->saved || changed);
         if (k->state == Card::Working && k->ticket)
             part += k->ticket->progress.load();
     }

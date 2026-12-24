@@ -17,3 +17,13 @@ struct JpegInfo {
 };
 
 bool read_jpeg_info(const uint8_t* data, size_t size, JpegInfo* out);
+
+// Orientation and resolution of EXIF data, that other formats keep too. True when it also says
+// something about the camera, the author or the place.
+bool read_exif(const uint8_t* data, size_t size, JpegInfo* out);
+
+// Where the picture ends, or 0 when its end is missing. Phones put videos after it.
+size_t jpeg_end(const uint8_t* data, size_t size);
+
+// The same picture, bit by bit, without camera, place, author, comments or anything after it.
+std::string strip_jpeg(const uint8_t* data, size_t size);

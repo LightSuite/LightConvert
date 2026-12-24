@@ -28,7 +28,9 @@ struct Ticket {
 class Queue {
 public:
     explicit Queue(int most = 0); // 0 lets each kind use its own limit
-    ~Queue();                     // stops everything and waits
+    ~Queue();                     // forgets what waits, and waits for what runs
+    // The same, but only for some time. False if something is still running.
+    bool close(DWORD milliseconds);
     Queue(const Queue&) = delete;
     Queue& operator=(const Queue&) = delete;
 

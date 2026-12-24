@@ -24,7 +24,7 @@ struct Window {
     std::unique_ptr<App> app;
     HFONT edit_font = nullptr;
     HBRUSH edit_brush = nullptr;
-    bool tracking = false, moving = false, setting_text = false;
+    bool tracking = false, moving = false, setting_text = false, in_menu = false;
 
     bool create(const std::vector<std::wstring>& files);
     LRESULT message(UINT m, WPARAM w, LPARAM l);
@@ -322,7 +322,9 @@ int Window::show_menu(const RECT& at, const std::vector<std::wstring>& items, in
     MapWindowPoints(hwnd, nullptr, reinterpret_cast<POINT*>(&avoid), 2);
     TPMPARAMS place{sizeof place, avoid};
     ui.hover = ui.down = 0;
+    in_menu = true;
     const int i = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_VERTICAL, p.x, p.y, hwnd, &place);
+    in_menu = false;
     DestroyMenu(menu);
     return i - 1;
 }
@@ -357,6 +359,10 @@ LRESULT Window::message(UINT m, WPARAM w, LPARAM l)
             colors();
         }
         return 0;
+    case WM_SYSCOLORCHANGE: // high contrast
+        app->apply_theme();
+        colors();
+        break;
     case WM_MOUSEMOVE:
         if (!tracking) {
             TRACKMOUSEEVENT t{sizeof t, TME_LEAVE, hwnd, 0};
@@ -439,7 +445,20 @@ LRESULT Window::message(UINT m, WPARAM w, LPARAM l)
         break;
     }
     case App::WM_APP_TASK: app->run_posted(reinterpret_cast<void*>(l)); return 0;
+    case WM_ENDSESSION:
+        if (!w)
+            return 0;
+        if (app->saving())
+            ShutdownBlockReasonCreate(hwnd, L"Saving your files");
+        [[fallthrough]];
     case WM_CLOSE: {
+        if (in_menu && m == WM_CLOSE) { // the menu still uses the state of the window
+            EndMenu();
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            return 0;
+        }
+        if (!IsWindowEnabled(hwnd) && m == WM_CLOSE) // so does a dialog
+            return 0;
         WINDOWPLACEMENT place{};
         place.length = sizeof place;
         GetWindowPlacement(hwnd, &place);

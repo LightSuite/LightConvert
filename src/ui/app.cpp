@@ -10,6 +10,15 @@
 #include "routes.h"
 
 static const uint64_t kAutomaticLimit = 25u << 20;
+static const size_t kMostFiles = 5000;
+
+bool same_options(const Options& a, const Options& b)
+{
+    return a.quality == b.quality && a.max_side == b.max_side && a.black_background == b.black_background && a.strip_metadata == b.strip_metadata && a.dpi == b.dpi && a.pages == b.pages &&
+           a.password == b.password && a.delimiter == b.delimiter && a.encoding == b.encoding && a.detect_types == b.detect_types && a.date_order == b.date_order && a.audio_kbps == b.audio_kbps &&
+           a.sample_rate == b.sample_rate && a.channels == b.channels && a.start == b.start && a.end == b.end && a.video_height == b.video_height && a.fps == b.fps && a.mute == b.mute &&
+           a.letter == b.letter && a.margin_mm == b.margin_mm && a.font_pt == b.font_pt;
+}
 
 App::App(HWND window) : window_(window), queue_(new Queue)
 {
@@ -46,9 +55,21 @@ App::~App()
         for (Card& c : s.cards)
             if (c.ticket)
                 c.ticket->stop = true;
-    queue_.reset();
-    while (tasks_) // a file that is being saved must not be cut
+    closing_ = true;
+    while (saves_) // a file that is being saved must not be cut
         Sleep(5);
+    // Some parts of Windows cannot be stopped, and nobody should keep working without a window.
+    const ULONGLONG start = GetTickCount64();
+    bool ended = queue_->close(3000);
+    while (tasks_ && GetTickCount64() - start < 3000)
+        Sleep(5);
+    ended = ended && !tasks_;
+    if (!ended) {
+        remove_folder(temp_); // what is still open goes the next time
+        save_settings(settings);
+        TerminateProcess(GetCurrentProcess(), 0);
+    }
+    queue_.reset();
     MSG msg;
     while (PeekMessageW(&msg, window_, WM_APP_TASK, WM_APP_TASK, PM_REMOVE))
         delete reinterpret_cast<std::function<void()>*>(msg.lParam);
@@ -85,6 +106,7 @@ void App::task(std::function<void()> work)
     ++tasks_;
     TaskCall* call = new TaskCall{std::move(work), &tasks_};
     if (!TrySubmitThreadpoolCallback(run_task, call, nullptr)) {
+        call->work();
         delete call;
         --tasks_;
     }
@@ -160,7 +182,7 @@ static void list_files(const std::wstring& path, std::vector<std::wstring>& out,
             out.push_back(path + L"\\" + name);
         else if (level < 8)
             list_files(path + L"\\" + name, out, level + 1);
-    } while (out.size() < 5000 && FindNextFileW(h, &fd));
+    } while (out.size() <= kMostFiles && FindNextFileW(h, &fd));
     FindClose(h);
     // "2" before "10", like Explorer.
     std::sort(out.begin() + (ptrdiff_t)first, out.end(), [](const std::wstring& a, const std::wstring& b) { return StrCmpLogicalW(a.c_str(), b.c_str()) < 0; });
@@ -180,6 +202,9 @@ void App::add_paths(std::vector<std::wstring> paths)
             full.resize(n < full.size() ? n : 0);
             list_files(full, files, 0);
         }
+        const bool too_many = files.size() > kMostFiles;
+        if (too_many)
+            files.resize(kMostFiles);
         std::vector<Source> found;
         for (size_t i = 0; i < files.size(); i++) {
             Source s;
@@ -204,7 +229,7 @@ void App::add_paths(std::vector<std::wstring> paths)
                         added = added ? added : id;
                         if (format_info(format).family == Family::Image && format != Fmt::Svg)
                             task([this, id, path, format, thumb] {
-                                const std::shared_ptr<Preview> p = make_preview(path, format, thumb, thumb, L"");
+                                const std::shared_ptr<Preview> p = make_preview(path, format, thumb, thumb, L"", &closing_);
                                 post([this, id, p] {
                                     if (Source* s = source(id))
                                         s->thumb = p;
@@ -221,7 +246,10 @@ void App::add_paths(std::vector<std::wstring> paths)
                 found.clear();
             }
         }
-        post([this] { adding_--; });
+        post([this, too_many] {
+            adding_--;
+            too_many_ = too_many_ || too_many;
+        });
     });
 }
 
@@ -279,7 +307,7 @@ void App::drop_temp(Card& c)
     c.result = Result();
     c.preview.reset();
     c.big.reset();
-    c.preview_asked = c.big_asked = c.saved = false;
+    c.preview_asked = c.big_asked = c.saved = c.save_next = false;
     c.save_error.clear();
 }
 
@@ -305,6 +333,7 @@ void App::clear()
         for (Card& c : s.cards)
             drop_temp(c);
     sources_.clear();
+    too_many_ = false;
     batch_to_ = Fmt::None;
     select(0);
 }
@@ -381,10 +410,15 @@ void App::start(Source& s, Card& c)
     job.output_dir = c.folder;
     job.from = s.format;
     job.to = c.to;
-    job.options = c.options;
+    job.options = c.used = c.options;
+    const std::wstring folder = c.folder;
     const uint32_t source_id = s.id, card_id = c.id, run = c.run = next_id_++;
     // What the user asked for goes before the suggestions.
-    c.ticket = queue_->add(std::move(job), c.automatic ? 0 : 1, [this, source_id, card_id, run](Ticket&, Result& r) {
+    c.ticket = queue_->add(std::move(job), c.automatic ? 0 : 1, [this, source_id, card_id, run, folder](Ticket& t, Result& r) {
+        if (t.stop) { // nobody wants it, and it could have been writing until now
+            remove_folder(folder);
+            return;
+        }
         uint64_t size = 0;
         for (const std::wstring& f : r.files)
             size += (uint64_t)std::max<int64_t>(0, file_size(f));
@@ -412,6 +446,10 @@ void App::finished(uint32_t source_id, uint32_t card_id, Result result, uint64_t
     c->size = size;
     c->state = result.ok ? Card::Done : Card::Failed;
     c->result = std::move(result);
+    if (c->state == Card::Done && c->save_next) {
+        c->save_next = false;
+        save(source_id, card_id, c->save_folder, c->save_stem);
+    }
     if (c->state != Card::Failed || !c->automatic || detail_ == c->id)
         return;
     // Another suggestion takes its place, if there is any left.
@@ -434,6 +472,7 @@ void App::finished(uint32_t source_id, uint32_t card_id, Result result, uint64_t
 void App::start_batch(Fmt to)
 {
     batch_to_ = to;
+    batch_used_ = batch_options_;
     page_scroll_ = 0;
     if (to == Fmt::None)
         return;
@@ -460,6 +499,15 @@ void App::save(uint32_t source_id, uint32_t card_id, std::wstring folder, std::w
     Card* c = card(source_id, card_id);
     if (!c || c->state != Card::Done || c->saving)
         return;
+    if (is_old(*c)) {
+        // What is saved is what the options say now.
+        c->automatic = false;
+        start(*s, *c);
+        c->save_next = true;
+        c->save_folder = folder;
+        c->save_stem = stem;
+        return;
+    }
     if (folder.empty())
         folder = settings.save_to.empty() ? file_folder(s->path) : settings.save_to;
     if (stem.empty())
@@ -468,8 +516,10 @@ void App::save(uint32_t source_id, uint32_t card_id, std::wstring folder, std::w
     c->save_error.clear();
     std::vector<std::wstring> files = c->result.files;
     const bool copy = c->saved;
+    const uint32_t run = c->run;
     const std::wstring temp = copy ? new_folder() : L"";
-    task([this, source_id, card_id, files, folder, stem, copy, temp]() mutable {
+    ++saves_;
+    task([this, source_id, card_id, run, files, folder, stem, copy, temp]() mutable {
         std::wstring error;
         bool good = true;
         if (copy) {
@@ -486,11 +536,14 @@ void App::save(uint32_t source_id, uint32_t card_id, std::wstring folder, std::w
         good = good && place_result(&files, folder, stem, &error);
         if (copy)
             remove_folder(temp);
-        post([this, source_id, card_id, files, error, good] {
+        --saves_;
+        post([this, source_id, card_id, run, files, error, good] {
             Card* c = card(source_id, card_id);
             if (!c)
                 return;
             c->saving = false;
+            if (c->run != run) // it was converted again: this one is not saved
+                return;
             c->save_error = error;
             if (good) {
                 c->saved = true;
@@ -550,10 +603,21 @@ void App::save_batch(bool ask)
     const std::wstring folder = ask ? ask_folder(window_, L"Save all the files in") : L"";
     if (ask && folder.empty())
         return;
+    const bool again = !same_options(batch_options_, batch_used_);
+    if (again)
+        start_batch(batch_to_);
     for (Source& s : sources_)
-        for (Card& c : s.cards)
-            if (c.to == batch_to_ && c.state == Card::Done && !c.saved)
+        for (Card& c : s.cards) {
+            if (c.to != batch_to_)
+                continue;
+            if (again && c.state == Card::Working) {
+                c.save_next = true;
+                c.save_folder = folder;
+                c.save_stem.clear();
+            } else if (c.state == Card::Done && !c.saved) {
                 save(s.id, c.id, folder, L"");
+            }
+        }
 }
 
 void App::show_in_folder(const std::wstring& path)

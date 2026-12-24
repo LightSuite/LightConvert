@@ -28,15 +28,23 @@ Queue::Queue(int most) : most_(most)
     cores_ = (int)si.dwNumberOfProcessors;
 }
 
-Queue::~Queue()
+Queue::~Queue() { close(INFINITE); }
+
+bool Queue::close(DWORD milliseconds)
 {
+    const ULONGLONG start = GetTickCount64();
     AcquireSRWLockExclusive(&lock_);
     closing_ = true;
     waiting_.clear();
     WakeAllConditionVariable(&changed_);
-    while (threads_)
-        SleepConditionVariableSRW(&changed_, &lock_, INFINITE, 0);
+    ULONGLONG spent = 0;
+    while (threads_ && (milliseconds == INFINITE || spent < milliseconds)) {
+        SleepConditionVariableSRW(&changed_, &lock_, milliseconds == INFINITE ? INFINITE : (DWORD)(milliseconds - spent), 0);
+        spent = GetTickCount64() - start;
+    }
+    const bool done = !threads_;
     ReleaseSRWLockExclusive(&lock_);
+    return done;
 }
 
 std::shared_ptr<Ticket> Queue::add(Job job, int priority, std::function<void(Ticket&, Result&)> done)
@@ -54,7 +62,7 @@ std::shared_ptr<Ticket> Queue::add(Job job, int priority, std::function<void(Tic
     while (at != waiting_.begin() && (*(at - 1))->priority < priority)
         --at;
     waiting_.insert(at, t);
-    if (!idle_ && threads_ < (most_ ? most_ : cores_)) {
+    if ((int)waiting_.size() > idle_ && threads_ < (most_ ? most_ : cores_)) {
         const HANDLE h = CreateThread(nullptr, 0, thread, this, 0, nullptr);
         if (h) {
             threads_++;

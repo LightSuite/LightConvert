@@ -13,7 +13,8 @@ void __verbose_terminate_handler() { abort(); }
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
 {
-    // DLLs only from the Windows folder, never from the folder of the program.
+    // DLLs only from the Windows folder, never from the folder of the program. The ones that are
+    // linked load before this, so they can only be the ones that Windows always takes from there.
     SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
 
     std::vector<std::wstring> args;

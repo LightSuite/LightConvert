@@ -207,3 +207,70 @@ TEST_GROUP(png_pieces)
         CHECK(same);
     }
 }
+
+TEST_GROUP(jpeg_parts)
+{
+    const auto part = [](int mark, const std::string& data) {
+        const size_t n = data.size() + 2;
+        return std::string("\xFF") + (char)mark + (char)(n >> 8) + (char)n + data;
+    };
+    const auto bytes = [](const std::string& s) { return reinterpret_cast<const uint8_t*>(s.data()); };
+    const std::string exif = std::string("Exif\0\0", 6) + std::string("MM\0*\0\0\0\x08\0\x02\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\x88\x25\0\x04\0\0\0\x01\0\0\0\0", 34);
+    const std::string start("\xFF\xD8", 2), end("\xFF\xD9", 2), jfif = part(0xE0, std::string("JFIF\0\x01\x01\x01\0\x48\0\x48\0\0", 14)), icc = part(0xE2, std::string("ICC_PROFILE\0\x01\x01", 14) + "profile"),
+                      adobe = part(0xEE, std::string("Adobe\0\x64\0\0\0\0\0", 12)), frame = part(0xC0, std::string("\x08\0\x10\0\x20\x01\x01\x11\0", 9)),
+                      scan = part(0xDA, std::string("\x01\x01\0\0\x3F\0", 6)) + std::string("abc\xFF\0def\xFF\xD0ghi", 13);
+    const std::string clean = start + jfif + icc + adobe + frame + scan + end;
+    const std::string full = start + jfif + part(0xE1, exif) + icc + part(0xED, "Photoshop") + adobe + part(0xFE, "a comment") + part(0xE2, std::string("MPF\0", 4) + "places of more pictures") + frame + scan + end;
+    JpegInfo info;
+    CHECK(read_jpeg_info(bytes(full), full.size(), &info) && info.width == 32 && info.height == 16 && info.orientation == 6 && info.icc == "profile");
+    CHECK(strip_jpeg(bytes(full + "a video"), full.size() + 7) == clean);
+    CHECK(jpeg_end(bytes(full + "a video"), full.size() + 7) == full.size());
+    CHECK(!jpeg_end(bytes(full), full.size() - 1) && !jpeg_end(bytes(full), 60) && !jpeg_end(nullptr, 0));
+    CHECK(read_exif(bytes(exif) + 6, exif.size() - 6, &info));
+}
+
+TEST_GROUP(svg_limits)
+{
+    const SvgOutline none = [](const std::string&, const SvgFont&, double*) { return std::string(); };
+    std::string bomb = "<svg xmlns='http://www.w3.org/2000/svg'><g id='a0'><path d='M0 0'/></g>", clips = "<svg>", circle = "<svg><g id='a'><use href='#b'/></g><g id='b'><use href='#a'/></g></svg>", chain = "<svg>";
+    for (int i = 1; i < 9; i++) {
+        bomb += "<g id='a" + std::to_string(i) + "'>";
+        clips += "<clipPath id='c" + std::to_string(i) + "'>";
+        for (int k = 0; k < 10; k++) {
+            bomb += "<use href='#a" + std::to_string(i - 1) + "'/>";
+            clips += "<path style='clip-path: url(#c" + std::to_string(i - 1) + ")'/>";
+        }
+        bomb += "</g>";
+        clips += "</clipPath>";
+    }
+    for (int i = 0; i < 2000; i++)
+        chain += "<g id='a" + std::to_string(i) + "'><use href='#a" + std::to_string(i + 1) + "'/></g>";
+    for (const std::string& s : {bomb + "</svg>", clips + "</svg>", chain + "</svg>"})
+        CHECK(prepare_svg(s, none).too_complex);
+    CHECK(!prepare_svg(circle, none).too_complex && !prepare_svg(circle, none).xml.empty());
+
+    std::string many = "<svg>"; // each name is new, so the list of parts grows with each one
+    for (int i = 0; i < 3000; i++)
+        many += "<use href='#n" + std::to_string(i) + "'/>";
+    CHECK(!prepare_svg(many + "</svg>", none).too_complex);
+
+    std::string rules = "<svg><style>";
+    for (int i = 0; i < 40000; i++)
+        rules += ".a,";
+    rules += ".a{fill:" + std::string(50000, 'x') + "}</style>";
+    CHECK(prepare_svg(rules + "<g class='a'/><g class='a'/><g class='a'/></svg>", none).too_complex);
+
+    const auto lost = [&](const std::string& what) { return !prepare_svg("<svg>" + what + "</svg>", none).notes.empty(); };
+    CHECK(lost("<path filter='url(#a)'/>") && lost("<path style='mask:url(#a)'/>") && lost("<pattern id='p'/>") && lost("<text letter-spacing='2'>a</text>"));
+    CHECK(!lost("<path filter='none' fill='red'/><text letter-spacing='0'>a</text><g id='a'/><use href='#a'/>"));
+}
+
+TEST_GROUP(names_and_text_that_look_like_formats)
+{
+    CHECK(file_stem(L"C:\\a\\Report v1.2") == L"Report v1.2" && file_stem(L"Mr. Smith") == L"Mr. Smith" && file_stem(L"a.7z") == L"a" && file_stem(L"a.b.mp3") == L"a.b" && file_stem(L"x.tar.gz") == L"x");
+    const auto kind = [](const std::string& s, const wchar_t* name) { return detect_format(reinterpret_cast<const uint8_t*>(s.data()), s.size(), s.size(), name); };
+    CHECK(kind("The wide road", L"a.txt") == Fmt::Txt && kind("Get free things", L"a.txt") == Fmt::Txt && kind("DDS is a kind of texture", L"a.txt") == Fmt::Txt && kind("ID3 tags, explained", L"a.txt") == Fmt::Txt);
+    CHECK(kind(std::string("\0\0\0\x08wide\0\0\0\0mdat", 16), L"a.mov") == Fmt::Mov);
+    const std::string head = std::string("PK\3\4", 4) + std::string(26, '\0');
+    CHECK(kind(head + "password/a.txt", L"a.zip") == Fmt::Zip && kind(head + "word/document.xml", L"a.zip") == Fmt::Docx && kind(head + "xl/workbook.xml", L"a.zip") == Fmt::Xlsx);
+}

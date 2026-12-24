@@ -1,5 +1,6 @@
 #include "format.h"
 
+#include <cstring>
 #include <cwchar>
 
 #include "text.h"
@@ -107,7 +108,16 @@ static size_t ext_length(const std::wstring& name)
     if (low.size() > 7 && ends_with(low, L".tar.gz"))
         return 6;
     const size_t dot = low.rfind(L'.');
-    return dot == std::wstring::npos ? 0 : low.size() - dot - 1;
+    if (dot == std::wstring::npos)
+        return 0;
+    // "Report v1.2" and "Mr. Smith" have none.
+    bool letter = false;
+    for (size_t i = dot + 1; i < low.size(); i++) {
+        if (low[i] == L' ')
+            return 0;
+        letter = letter || low[i] < L'0' || low[i] > L'9';
+    }
+    return letter ? low.size() - dot - 1 : 0;
 }
 
 Fmt format_from_name(const std::wstring& name)
@@ -187,12 +197,21 @@ static Fmt detect_mp4(const uint8_t* d, size_t size, Fmt by_name)
     return by_name == Fmt::M4a || by_name == Fmt::Mov || by_name == Fmt::ThreeGp ? by_name : Fmt::Mp4;
 }
 
+// Does the name of some entry start like this?
+static bool zip_has(const uint8_t* d, size_t size, const char* start)
+{
+    for (size_t i = 0; i + 4 <= size; i++)
+        if (d[i] == 'P' && (HAS(i, "PK\3\4") ? has(d, size, i + 30, start, strlen(start)) : HAS(i, "PK\1\2") && has(d, size, i + 46, start, strlen(start))))
+            return true;
+    return false;
+}
+
 // Office files are ZIP files. Their first entries tell what they are.
 static Fmt detect_zip(const uint8_t* d, size_t size, Fmt by_name)
 {
-    if (CONTAINS("word/"))
+    if (zip_has(d, size, "word/"))
         return Fmt::Docx;
-    if (CONTAINS("xl/"))
+    if (zip_has(d, size, "xl/"))
         return Fmt::Xlsx;
     if ((by_name == Fmt::Docx || by_name == Fmt::Xlsx) && CONTAINS("[Content_Types].xml"))
         return by_name;
@@ -268,15 +287,18 @@ Fmt detect_format(const uint8_t* d, size_t size, uint64_t total, const std::wstr
         if (HAS(8, "AVI "))
             return Fmt::Avi;
     }
-    if (HAS(0, "DDS "))
+    if (HAS(0, "DDS \x7C\0\0\0"))
         return Fmt::Dds;
     if (HAS(0, "\0\0\1\0") && size > 6 && d[4] | d[5])
         return Fmt::Ico;
     if (HAS(0, "BM") && size > 14 && d[6] == 0 && d[7] == 0 && d[8] == 0 && d[9] == 0)
         return Fmt::Bmp;
+    // The first box says how long it is. In a text those letters would be over 500 MB.
+    const uint32_t box = size >= 8 ? (uint32_t)d[0] << 24 | d[1] << 16 | d[2] << 8 | d[3] : 0;
+    const bool real_box = box <= 1 || (box >= 8 && box <= total);
     if (HAS(4, "ftyp"))
         return detect_mp4(d, size, by_name);
-    if (HAS(4, "moov") || HAS(4, "mdat") || HAS(4, "wide") || HAS(4, "free"))
+    if (real_box && (HAS(4, "moov") || HAS(4, "mdat") || HAS(4, "wide") || HAS(4, "free")))
         return by_name == Fmt::Mp4 ? Fmt::Mp4 : Fmt::Mov;
     if (HAS(0, "\x1A\x45\xDF\xA3"))
         return Fmt::Mkv;
@@ -298,7 +320,7 @@ Fmt detect_format(const uint8_t* d, size_t size, uint64_t total, const std::wstr
         return Fmt::Tar;
     if (contains(d, size < 1024 ? size : 1024, "%PDF-", 5))
         return Fmt::Pdf;
-    if (HAS(0, "ID3"))
+    if (HAS(0, "ID3") && size > 4 && d[3] < 10)
         return by_name == Fmt::Aac || by_name == Fmt::Flac ? by_name : Fmt::Mp3;
     if (size > 2 && d[0] == 0xFF && (d[1] & 0xF6) == 0xF0)
         return Fmt::Aac;

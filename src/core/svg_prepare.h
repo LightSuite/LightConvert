@@ -21,6 +21,7 @@ struct SvgPrepared {
     std::string xml;                 // empty when it is not SVG
     double width = 0, height = 0;    // size that the drawing asks for, in pixels
     std::vector<std::wstring> notes; // what was left out
+    bool too_complex = false;        // it would take hours or all the memory, and xml is empty
 };
 
-SvgPrepared prepare_svg(const std::string& svg, const SvgOutline& outline);
+SvgPrepared prepare_svg(const std::string& svg, const SvgOutline& outline, const std::function<bool()>& cancelled = nullptr);

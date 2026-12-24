@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <memory>
 
 #include "pdf_writer.h"
 #include "text.h"
@@ -59,9 +61,11 @@ namespace {
 struct Rule {
     std::string tag, id;
     std::vector<std::string> classes;
-    std::string properties;
+    std::shared_ptr<const std::string> properties; // the same for every selector of a list
     int weight = 0;
 };
+
+static const size_t kMostStyle = 1 << 20; // of one element
 
 struct Styles {
     std::vector<Rule> rules;
@@ -98,13 +102,13 @@ void Styles::add(const std::string& source)
             if (!level)
                 break;
         }
-        const std::string body = trim(css.substr(open + 1, close - open - 1));
+        const auto body = std::make_shared<const std::string>(trim(css.substr(open + 1, close - open - 1)));
         at = close + 1;
         if (selectors.empty() || selectors[0] == '@') {
             ignored = ignored || selectors.compare(0, 10, "@font-face");
             continue;
         }
-        for (size_t s = 0; s <= selectors.size();) {
+        for (size_t s = 0; s <= selectors.size() && rules.size() < 5000;) {
             const size_t comma = std::min(selectors.find(',', s), selectors.size());
             const std::string sel = trim(selectors.substr(s, comma - s));
             s = comma + 1;
@@ -156,11 +160,64 @@ std::string Styles::match(const std::string& tag, const Attributes& a) const
                 p = classes.find(c, p + 1);
             all = all && p != std::string::npos;
         }
-        if (all)
-            out += r.properties + ";";
+        if (all && out.size() <= kMostStyle)
+            (out += *r.properties) += ';';
     }
     return out;
 }
+
+// How much there is to draw once each <use> puts its copy. Ten that use ten that use ten... take
+// a file of 1 KB to billions of elements.
+class Copies {
+public:
+    void open(const std::string* id)
+    {
+        open_.push_back(id ? named(*id) : open_.empty() ? named("") : open_.back());
+        if (open_.size() > 1 && open_.back() != open_[open_.size() - 2])
+            parts_[open_[open_.size() - 2]].links.push_back(open_.back());
+        parts_[open_.back()].own++;
+        written_++;
+    }
+    void close() { open_.pop_back(); }
+    void use(const std::string& id)
+    {
+        const size_t target = named(id); // first, because it can move the parts
+        parts_[open_.back()].links.push_back(target);
+    }
+    double all() { return parts_.empty() ? 0 : count(0, 0) - written_; }
+
+private:
+    struct Part {
+        double own = 0, total = -1;
+        std::vector<size_t> links;
+        bool busy = false;
+    };
+    size_t named(const std::string& id)
+    {
+        const auto at = names_.emplace(id, parts_.size());
+        if (at.second)
+            parts_.emplace_back();
+        return at.first->second;
+    }
+    double count(size_t i, int level)
+    {
+        Part& p = parts_[i];
+        if (p.total >= 0)
+            return p.total;
+        if (p.busy || level > 500) // a circle draws nothing; a chain this long is not a drawing
+            return p.busy ? 0 : 1e30;
+        p.busy = true;
+        double n = p.own;
+        for (const size_t k : p.links)
+            n += count(k, level + 1);
+        p.busy = false;
+        return p.total = n;
+    }
+    std::map<std::string, size_t> names_;
+    std::vector<Part> parts_;
+    std::vector<size_t> open_;
+    double written_ = 0;
+};
 
 // What a text inherits from the elements around it.
 struct Inherited {
@@ -182,7 +239,15 @@ struct Piece { // of a text
 
 } // namespace
 
-static void inherit(Inherited& i, const Attributes& a, const std::string& style)
+// "url(#name)" gives "name".
+static std::string url_target(const std::string& value)
+{
+    const size_t a = value.find("url(#"), b = value.find(')', a);
+    return a == std::string::npos || b == std::string::npos ? "" : value.substr(a + 5, b - a - 5);
+}
+
+// lost becomes true with what Direct2D does not draw. clip gets the name of the clip path.
+static void inherit(Inherited& i, const Attributes& a, const std::string& style, bool* lost, std::string* clip)
 {
     auto set = [&](std::string name, const std::string& raw) {
         const std::string value = trim(raw.substr(0, raw.find("!important")));
@@ -202,6 +267,11 @@ static void inherit(Inherited& i, const Attributes& a, const std::string& style)
             i.keep_spaces = value == "preserve";
         else if (name == "white-space")
             i.keep_spaces = value.compare(0, 3, "pre") == 0;
+        else if (name == "clip-path")
+            *clip = url_target(value);
+        else if (value != "none" && value != "normal" && value != "0")
+            for (const char* n : {"filter", "mask", "marker", "marker-start", "marker-mid", "marker-end", "text-decoration", "letter-spacing", "word-spacing", "mix-blend-mode"})
+                *lost = *lost || name == n;
     };
     for (const auto& p : a)
         set(p.first, p.second);
@@ -224,9 +294,14 @@ static void put(std::string& out, const std::string& name, const std::string& va
 
 // ---- Rewrite ----
 
-SvgPrepared prepare_svg(const std::string& svg, const SvgOutline& outline)
+SvgPrepared prepare_svg(const std::string& svg, const SvgOutline& outline, const std::function<bool()>& cancelled)
 {
-    SvgPrepared result;
+    // Direct2D needs some seconds for this many, and cannot be stopped.
+    static const double kMostCopies = 200000;
+    static const size_t kMostText = 256u << 20;
+    SvgPrepared result, too_complex;
+    too_complex.too_complex = true;
+    Copies copies;
     Styles styles;
     for (XmlReader x(svg);;) {
         const XmlReader::Token t = x.next();
@@ -324,8 +399,13 @@ SvgPrepared prepare_svg(const std::string& svg, const SvgOutline& outline)
                 out += "</" + open.back() + ">";
             open.pop_back();
             stack.pop_back();
+            copies.close();
             continue;
         }
+        if (out.size() > kMostText)
+            return too_complex;
+        if (cancelled && cancelled())
+            return SvgPrepared();
         if (t == XmlReader::Text) {
             if (text_depth) {
                 Piece p = parents.back();
@@ -345,9 +425,14 @@ SvgPrepared prepare_svg(const std::string& svg, const SvgOutline& outline)
         if (open.empty() && tag != "svg")
             return SvgPrepared();
         const std::string* inline_style = find(a, "style");
-        const std::string sheet = styles.match(tag, a), style = sheet + (inline_style ? *inline_style : "");
+        const std::string sheet = styles.match(tag, a);
+        if (sheet.size() > kMostStyle)
+            return too_complex;
+        const std::string style = sheet + (inline_style ? *inline_style : "");
         Inherited now = stack.back();
-        inherit(now, a, style);
+        std::string clip;
+        inherit(now, a, style, &lost, &clip);
+        lost = lost || tag == "pattern";
 
         if (tag == "style" || tag == "script" || tag == "title" || tag == "desc" || tag == "metadata" || tag == "foreignObject" || !tag.compare(0, 7, "animate") || tag == "textPath" ||
             open.size() > 200) {
@@ -358,7 +443,7 @@ SvgPrepared prepare_svg(const std::string& svg, const SvgOutline& outline)
         }
 
         const bool first = open.empty(), is_text = tag == "text";
-        std::string attributes;
+        std::string attributes, target;
         if (first)
             attributes = " xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\"";
         for (const auto& p : a) {
@@ -375,6 +460,8 @@ SvgPrepared prepare_svg(const std::string& svg, const SvgOutline& outline)
                 }
                 if (n == "xlink:href" && find(a, "href"))
                     continue;
+                if (tag == "use" && p.second[0] == '#')
+                    target = p.second.substr(1);
                 put(attributes, "xlink:href", p.second);
                 continue;
             }
@@ -419,6 +506,10 @@ SvgPrepared prepare_svg(const std::string& svg, const SvgOutline& outline)
         }
 
         stack.push_back(now);
+        copies.open(find(a, "id"));
+        for (const std::string* name : {&target, &clip})
+            if (!name->empty())
+                copies.use(*name);
         if (is_text || text_depth) {
             Piece p = parents.empty() ? Piece() : parents.back();
             p.font = now.font;
@@ -457,6 +548,8 @@ SvgPrepared prepare_svg(const std::string& svg, const SvgOutline& outline)
             out += "</" + open.back() + ">";
         open.pop_back();
     }
+    if (copies.all() > kMostCopies)
+        return too_complex;
     if (lost)
         result.notes.push_back(L"Some advanced effects of the drawing were left out");
     if (curved)

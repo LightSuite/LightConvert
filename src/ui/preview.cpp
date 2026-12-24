@@ -35,7 +35,7 @@ static bool from_text(const std::wstring& path, Preview* out)
     return true;
 }
 
-std::shared_ptr<Preview> make_preview(const std::wstring& path, Fmt format, int width, int height, const std::wstring& temp)
+std::shared_ptr<Preview> make_preview(const std::wstring& path, Fmt format, int width, int height, const std::wstring& temp, const std::atomic<bool>* cancel)
 {
     auto out = std::make_shared<Preview>();
     const FormatInfo& info = format_info(format);
@@ -54,6 +54,7 @@ std::shared_ptr<Preview> make_preview(const std::wstring& path, Fmt format, int 
         return out;
     Job job;
     job.input = path;
+    job.cancel = cancel;
     job.output_dir = temp;
     job.from = format;
     job.to = as_text ? Fmt::Txt : Fmt::Png;

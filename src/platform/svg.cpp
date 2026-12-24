@@ -206,11 +206,12 @@ Result engine_svg(const Job& job)
     if (!read_file(job.input, &file, &r.error, 100 << 20) || !direct.init(&r.error))
         return r;
     const SvgPrepared svg =
-        prepare_svg(decode_text(file.data.get(), file.size), [&](const std::string& text, const SvgFont& f, double* advance) { return direct.outline(text, f, advance); });
-    if (svg.xml.empty())
-        return fail(L"The file is not an SVG drawing");
+        prepare_svg(decode_text(file.data.get(), file.size), [&](const std::string& text, const SvgFont& f, double* advance) { return direct.outline(text, f, advance); },
+                    [&] { return job.cancelled(); });
     if (job.cancelled())
         return stopped();
+    if (svg.xml.empty())
+        return fail(svg.too_complex ? L"The drawing repeats its parts too many times to be drawn" : L"The file is not an SVG drawing");
 
     // A drawing has no fixed number of pixels, so the size asked for can also be bigger.
     const double side = std::max(svg.width, svg.height);
@@ -221,6 +222,11 @@ Result engine_svg(const Job& job)
     p.height = std::max(1, (int)(svg.height * k + 0.5));
     p.alpha = true;
     p.dpi_x = p.dpi_y = job.to == Fmt::Pdf ? 96 * k : 0;
+    if (want > 16384)
+        r.note(L"A drawing can have up to 16384 pixels on its longest side");
+    const PixelMemory memory(job, p.width, p.height);
+    if (job.cancelled())
+        return stopped();
     Com<IWICBitmap> bitmap;
     if (!direct.draw(svg.xml, p.width, p.height, &bitmap, &r.error))
         return r;

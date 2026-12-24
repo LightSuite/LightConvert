@@ -157,14 +157,18 @@ Result engine_image_pdf(const Job& job)
         return r;
     PdfWriter pdf([&](const uint8_t* d, size_t n) { return out.write(d, n); });
 
-    // A JPEG that does not change goes in as it is.
+    // A JPEG that keeps its size goes in as it is, so the quality of the options does not matter.
     if (job.from == Fmt::Jpg && !job.options.max_side) {
         Buffer file;
         JpegInfo info;
         if (!read_file(job.input, &file, &r.error))
             return r;
         if (read_jpeg_info(file.data.get(), file.size, &info) && info.bits == 8 && (info.components == 1 || info.components == 3 || info.components == 4)) {
-            add_page(pdf, add_jpeg(pdf, file.data.get(), file.size, info), info.orientation, info.width, info.height, info.dpi_x, info.dpi_y);
+            const std::string clean = job.options.strip_metadata ? strip_jpeg(file.data.get(), file.size) : "";
+            const int id = clean.empty() ? add_jpeg(pdf, file.data.get(), file.size, info) : add_jpeg(pdf, (const uint8_t*)clean.data(), clean.size(), info);
+            add_page(pdf, id, info.orientation, info.width, info.height, info.dpi_x, info.dpi_y);
+            if (!jpeg_end(file.data.get(), file.size))
+                r.note(kCutPicture);
             pdf.finish(narrow(file_stem(job.input)));
             out.commit(&r);
             return r;
@@ -174,6 +178,8 @@ Result engine_image_pdf(const Job& job)
     ImageFile in;
     if (!in.open(job.input, job.from, &r.error))
         return r;
+    if (is_cut(job.input, job.from))
+        r.note(kCutPicture);
     const int count = job.from == Fmt::Tiff ? in.count() : 1;
     const bool photo = job.from == Fmt::Jpg || job.from == Fmt::Heic || job.from == Fmt::Dng || job.from == Fmt::Avif || job.from == Fmt::Webp;
     for (int i = 0; i < count; i++) {
@@ -182,6 +188,7 @@ Result engine_image_pdf(const Job& job)
         Picture p;
         if (!in.load(i, job.options.max_side, false, &p, &r.error))
             return r;
+        const PixelMemory memory(job, p.width, p.height);
         const int id = add_picture(pdf, p, job.options, photo && !p.alpha, &r.error);
         if (!id)
             return r;

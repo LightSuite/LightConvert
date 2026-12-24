@@ -5,6 +5,7 @@
 #include <cstring>
 
 #include "engines.h"
+#include "jpeg_info.h"
 #include "png_writer.h"
 
 // Missing in the headers of MinGW. Interfaces must not go in an unnamed namespace: GCC would
@@ -86,8 +87,6 @@ Com<IWICBitmapSource> from_bitmap(const Bitmap& b)
 
 // ---- Background behind transparent pixels ----
 
-namespace {
-
 // WIC asks for rows as it needs them, so the picture is never whole in memory.
 class FlattenSource : public IWICBitmapSource {
 public:
@@ -156,8 +155,6 @@ private:
     LONG refs_ = 1;
 };
 
-} // namespace
-
 Com<IWICBitmapSource> flatten(IWICBitmapSource* from, bool black)
 {
     Com<IWICBitmapSource> pre = to_format(from, GUID_WICPixelFormat32bppPBGRA);
@@ -206,10 +203,35 @@ static Com<IStream> biggest_png_of_icon(const std::wstring& path)
     return s;
 }
 
+// PNG keeps EXIF data in a part of its own.
+static bool read_png_exif(const std::wstring& path, JpegInfo* out)
+{
+    InputFile f;
+    uint8_t h[8];
+    if (!f.open(path, nullptr))
+        return false;
+    uint64_t at = 8;
+    for (int i = 0; i < 100000 && f.read_at(at, h, 8); i++) {
+        const uint32_t n = (uint32_t)h[0] << 24 | h[1] << 16 | h[2] << 8 | h[3];
+        if (!memcmp(h + 4, "eXIf", 4)) {
+            Buffer exif;
+            exif.allocate(std::min(n, 65536u));
+            return f.read_at(at + 8, exif.data.get(), exif.size) && read_exif(exif.data.get(), exif.size, out);
+        }
+        at += 12 + (uint64_t)n;
+    }
+    return false;
+}
+
 bool ImageFile::open(const std::wstring& path, Fmt format, std::wstring* error)
 {
     format_ = format;
     decoder_.reset();
+    if (format == Fmt::Png) {
+        JpegInfo exif;
+        png_exif_ = read_png_exif(path, &exif);
+        png_turn_ = exif.orientation;
+    }
     if (!wic()) {
         *error = L"Windows Imaging Component is not available";
         return false;
@@ -220,8 +242,16 @@ bool ImageFile::open(const std::wstring& path, Fmt format, std::wstring* error)
         if (png)
             hr = wic()->CreateDecoderFromStream(png.get(), nullptr, WICDecodeMetadataCacheOnDemand, decoder_.put());
     }
-    if (FAILED(hr))
-        hr = wic()->CreateDecoderFromFilename(long_path(path).c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, decoder_.put());
+    if (FAILED(hr)) {
+        // With a file name, WIC does not let anyone move the file while it reads.
+        const HANDLE h = CreateFileW(long_path(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            *error = last_error_text();
+            return false;
+        }
+        file_.reset(h);
+        hr = wic()->CreateDecoderFromFileHandle(reinterpret_cast<ULONG_PTR>(h), nullptr, WICDecodeMetadataCacheOnDemand, decoder_.put());
+    }
     if (SUCCEEDED(hr))
         hr = decoder_->GetFrameCount(&count_);
     if (SUCCEEDED(hr) && !count_)
@@ -280,7 +310,7 @@ static Com<IWICMetadataQueryReader> metadata(IWICBitmapFrameDecode* frame)
 static int orientation(IWICBitmapFrameDecode* frame, Fmt format)
 {
     // The HEIF and RAW decoders already turn the picture.
-    if (format != Fmt::Jpg && format != Fmt::Tiff && format != Fmt::Webp && format != Fmt::Png)
+    if (format != Fmt::Jpg && format != Fmt::Tiff && format != Fmt::Webp)
         return 1;
     const Com<IWICMetadataQueryReader> r = metadata(frame);
     if (!r)
@@ -288,7 +318,7 @@ static int orientation(IWICBitmapFrameDecode* frame, Fmt format)
     PROPVARIANT v;
     PropVariantInit(&v);
     int o = 1;
-    const std::wstring name = format == Fmt::Png ? L"/eXIf/{ushort=274}" : std::wstring(ifd_path(format)) + L"/{ushort=274}";
+    const std::wstring name = std::wstring(ifd_path(format)) + L"/{ushort=274}";
     if (SUCCEEDED(r->GetMetadataByName(name.c_str(), &v)) && v.vt == VT_UI2 && v.uiVal >= 1 && v.uiVal <= 8)
         o = v.uiVal;
     PropVariantClear(&v);
@@ -416,7 +446,7 @@ bool ImageFile::load(int index, int max_side, bool keep_deep, Picture* out, std:
         return false;
     }
     const FormatTraits t = traits(format);
-    const int turn = orientation(frame.get(), format_);
+    const int turn = format_ == Fmt::Png ? png_turn_ : orientation(frame.get(), format_);
     const Com<IWICColorContext> profile = other_profile(frame.get());
     const bool shrink = max_side > 0 && (int)std::max(w, h) > max_side;
 
@@ -516,6 +546,7 @@ bool ImageFile::load(int index, int max_side, bool keep_deep, Picture* out, std:
     out->pixels = s;
     out->width = (int)w;
     out->height = (int)h;
+    out->lost_depth = t.deep && keep_deep && !out->deep;
     return true;
 }
 
@@ -526,7 +557,7 @@ bool ImageFile::size(int index, int* width, int* height) const
     UINT w = 0, h = 0;
     if (!frame || FAILED(frame->GetSize(&w, &h)) || !w || !h)
         return false;
-    if (orientation(frame.get(), format_) > 4)
+    if ((format_ == Fmt::Png ? png_turn_ : orientation(frame.get(), format_)) > 4)
         std::swap(w, h);
     *width = (int)w;
     *height = (int)h;
@@ -535,32 +566,58 @@ bool ImageFile::size(int index, int* width, int* height) const
 
 // ---- Metadata ----
 
+// Description, maker, model, program, date, author and copyright. Not the orientation: the
+// pixels are already turned.
+static const int kKeptTags[] = {270, 271, 272, 305, 306, 315, 33432};
+
+static bool has_any(const Com<IWICMetadataQueryReader>& r, const std::vector<std::wstring>& names)
+{
+    for (const std::wstring& n : names) {
+        PROPVARIANT v;
+        PropVariantInit(&v);
+        const bool found = r && SUCCEEDED(r->GetMetadataByName(n.c_str(), &v));
+        PropVariantClear(&v);
+        if (found)
+            return true;
+    }
+    return false;
+}
+
 bool ImageFile::has_metadata(int index) const
 {
+    if (format_ == Fmt::Png)
+        return png_exif_;
     if (format_ != Fmt::Jpg && format_ != Fmt::Tiff && format_ != Fmt::Heic && format_ != Fmt::Webp)
         return false;
     HRESULT hr;
     const Com<IWICBitmapFrameDecode> frame = frame_at(decoder_.get(), format_, (UINT)index, &hr);
-    const Com<IWICMetadataQueryReader> r = frame ? metadata(frame.get()) : Com<IWICMetadataQueryReader>();
-    PROPVARIANT v;
-    PropVariantInit(&v);
-    const bool found = r && SUCCEEDED(r->GetMetadataByName((std::wstring(ifd_path(format_)) + L"/exif").c_str(), &v));
-    PropVariantClear(&v);
-    return found;
+    const std::wstring ifd = ifd_path(format_);
+    std::vector<std::wstring> names = {ifd + L"/exif", ifd + L"/gps"};
+    if (format_ != Fmt::Tiff) // scanners write their own name in every TIFF
+        for (const int tag : kKeptTags)
+            names.push_back(ifd + L"/{ushort=" + std::to_wstring(tag) + L"}");
+    return frame && has_any(metadata(frame.get()), names);
 }
 
-bool ImageFile::copy_metadata(int index, IWICBitmapFrameEncode* to, Fmt format) const
+bool ImageFile::has_labels(int index) const
 {
-    if ((format != Fmt::Jpg && format != Fmt::Tiff) || !has_metadata(index))
+    if (format_ != Fmt::Jpg && format_ != Fmt::Tiff)
         return false;
+    HRESULT hr;
+    const Com<IWICBitmapFrameDecode> frame = frame_at(decoder_.get(), format_, (UINT)index, &hr);
+    return frame && has_any(metadata(frame.get()), format_ == Fmt::Jpg ? std::vector<std::wstring>{L"/xmp", L"/app13/irb/8bimiptc/iptc"} : std::vector<std::wstring>{L"/ifd/xmp", L"/ifd/iptc"});
+}
+
+void ImageFile::copy_metadata(int index, IWICBitmapFrameEncode* to, Fmt format) const
+{
+    if ((format != Fmt::Jpg && format != Fmt::Tiff) || format_ == Fmt::Png || !has_metadata(index))
+        return;
     HRESULT hr;
     const Com<IWICBitmapFrameDecode> frame = frame_at(decoder_.get(), format_, (UINT)index, &hr);
     const Com<IWICMetadataQueryReader> r = metadata(frame.get());
     Com<IWICMetadataQueryWriter> w;
     if (!r || FAILED(to->GetMetadataQueryWriter(w.put())))
-        return false;
-    // Description, maker, model, program, date, author and copyright. Not the orientation: the
-    // pixels are already turned.
+        return;
     const std::wstring a = ifd_path(format_), b = ifd_path(format);
     const auto copy = [&](const std::wstring& name) {
         PROPVARIANT v;
@@ -569,7 +626,7 @@ bool ImageFile::copy_metadata(int index, IWICBitmapFrameEncode* to, Fmt format) 
             w->SetMetadataByName((b + name).c_str(), &v);
         PropVariantClear(&v);
     };
-    for (const int tag : {270, 271, 272, 305, 306, 315, 33432})
+    for (const int tag : kKeptTags)
         copy(L"/{ushort=" + std::to_wstring(tag) + L"}");
     // Everything about the shot and the place, one by one because the groups do not copy whole.
     for (const wchar_t* group : {L"/exif", L"/gps"}) {
@@ -592,7 +649,6 @@ bool ImageFile::copy_metadata(int index, IWICBitmapFrameEncode* to, Fmt format) 
                 copy(group + n);
         }
     }
-    return true;
 }
 
 // ---- Writing ----
@@ -926,8 +982,9 @@ bool encode_icon(const Picture& p, std::string* out, std::wstring* error)
 
 // ---- Engine ----
 
-// Decoders do not complain about a file that is missing its end: they leave that part blank.
-static bool is_cut(const std::wstring& path, Fmt format)
+const wchar_t kCutPicture[] = L"The file is incomplete, so part of the picture may be missing";
+
+bool is_cut(const std::wstring& path, Fmt format)
 {
     InputFile f;
     if ((format != Fmt::Png && format != Fmt::Jpg) || !f.open(path, nullptr))
@@ -941,13 +998,43 @@ static bool is_cut(const std::wstring& path, Fmt format)
         }
         return true;
     }
-    Buffer end;
-    end.allocate((size_t)std::min<uint64_t>(f.size(), 65536));
-    f.read_at(f.size() - end.size, end.data.get(), end.size);
-    for (size_t i = 0; i + 1 < end.size; i++)
-        if (end.data[i] == 0xFF && end.data[i + 1] == 0xD9)
+    // Most of them end with the mark, so the rest of the file does not have to be read.
+    Buffer all;
+    all.allocate((size_t)std::min<uint64_t>(f.size(), 4096));
+    f.read_at(f.size() - all.size, all.data.get(), all.size);
+    for (size_t i = all.size; i-- > 1;)
+        if (all.data[i] == 0xD9 && all.data[i - 1] == 0xFF)
             return false;
-    return true;
+    std::wstring ignored;
+    return read_file(path, &all, &ignored) && !jpeg_end(all.data.get(), all.size);
+}
+
+// ---- Memory ----
+
+static SRWLOCK s_memory_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE s_memory_free = CONDITION_VARIABLE_INIT;
+static uint64_t s_memory_used = 0;
+
+PixelMemory::PixelMemory(const Job& job, int width, int height) : bytes_((uint64_t)width * height * 8)
+{
+    static const uint64_t most = [] {
+        MEMORYSTATUSEX m;
+        m.dwLength = sizeof m;
+        return GlobalMemoryStatusEx(&m) ? m.ullTotalPhys / 4 : 1ull << 30;
+    }();
+    AcquireSRWLockExclusive(&s_memory_lock);
+    while (s_memory_used && s_memory_used + bytes_ > most && !job.cancelled())
+        SleepConditionVariableSRW(&s_memory_free, &s_memory_lock, 100, 0);
+    s_memory_used += bytes_;
+    ReleaseSRWLockExclusive(&s_memory_lock);
+}
+
+PixelMemory::~PixelMemory()
+{
+    AcquireSRWLockExclusive(&s_memory_lock);
+    s_memory_used -= bytes_;
+    ReleaseSRWLockExclusive(&s_memory_lock);
+    WakeAllConditionVariable(&s_memory_free);
 }
 
 Result engine_image(const Job& job)
@@ -961,7 +1048,7 @@ Result engine_image(const Job& job)
     if (in.count() > 1 && !pages)
         r.note(L"Only the first of " + std::to_wstring(in.count()) + L" frames was used");
     if (is_cut(job.input, job.from))
-        r.note(L"The file is incomplete, so part of the picture may be missing");
+        r.note(kCutPicture);
 
     OutputSet out(job);
     for (int i = 0; i < count; i++) {
@@ -970,13 +1057,28 @@ Result engine_image(const Job& job)
         Picture p;
         std::wstring path;
         const bool keeps = job.to == Fmt::Png || job.to == Fmt::Tiff || (job.to == Fmt::Gif && job.from != Fmt::Tiff);
-        if (!in.load(i, job.options.max_side, keeps, &p, &r.error) || !out.next(count > 1 ? L"page " + std::to_wstring(i + 1) : L"", &path, &r.error) ||
+        // No icon is bigger than 256.
+        const int most = job.to == Fmt::Ico ? (job.options.max_side ? std::min(256, job.options.max_side) : 256) : job.options.max_side;
+        if (!in.load(i, most, keeps, &p, &r.error))
+            return r;
+        const PixelMemory memory(job, p.width, p.height);
+        if (job.cancelled())
+            return stopped();
+        if (!out.next(count > 1 ? L"page " + std::to_wstring(i + 1) : L"", &path, &r.error) ||
             !encode_picture(p, job, path, &r.error, &in, i))
             return r;
         if (p.alpha && (job.to == Fmt::Jpg || job.to == Fmt::Bmp))
             r.note(std::wstring(L"Transparent areas are now ") + (job.options.black_background ? L"black" : L"white"));
         if (!job.options.strip_metadata && job.to != Fmt::Jpg && job.to != Fmt::Tiff && in.has_metadata(i))
             r.note(std::wstring(L"The camera data of the photo is not kept in ") + format_info(job.to).name);
+        else if (!job.options.strip_metadata && job.from == Fmt::Png && in.has_metadata(i))
+            r.note(L"The camera data of the photo is not kept");
+        if (!job.options.strip_metadata && in.has_labels(i))
+            r.note(L"Titles, tags and ratings that photo programs added are not kept");
+        if (job.to == Fmt::Gif && !p.indexed)
+            r.note(L"GIF has only 256 colors, and its pixels are either solid or transparent");
+        if (p.lost_depth)
+            r.note(L"Colors now use 8 bits per channel instead of 16");
         job.report((i + 1.0) / count);
     }
     if (job.to == Fmt::Dds)

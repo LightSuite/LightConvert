@@ -18,6 +18,9 @@ struct Card {
     bool automatic = false; // it was a suggestion, so if it fails another one takes its place
     bool saving = false, saved = false, preview_asked = false, big_asked = false;
     Options options;
+    Options used;           // the ones of the result
+    bool save_next = false; // when it ends, with the two that follow
+    std::wstring save_folder, save_stem;
     std::shared_ptr<Ticket> ticket;
     std::wstring folder;    // temporary
     Result result;
@@ -25,6 +28,11 @@ struct Card {
     std::wstring save_error;
     std::shared_ptr<Preview> preview, big;
 };
+
+bool same_options(const Options& a, const Options& b);
+
+// The user changed the options after converting.
+inline bool is_old(const Card& c) { return c.state == Card::Done && !same_options(c.options, c.used); }
 
 struct Source {
     uint32_t id = 0;
@@ -50,6 +58,7 @@ public:
     void reveal(const Control& c); // scrolls until it is seen
     bool key(UINT vk);   // keys that no control took
     bool busy() const;   // something is moving on the screen
+    bool saving() const { return saves_ > 0; }
     void run_posted(void* task); // WM_APP_TASK
     void apply_theme();
 
@@ -108,12 +117,14 @@ private:
     uint32_t selected_ = 0; // 0 is all the files
     uint32_t detail_ = 0;   // card
     Fmt batch_to_ = Fmt::None;
-    Options batch_options_;
+    Options batch_options_, batch_used_;
     std::wstring filter_;
     int side_scroll_ = 0, page_scroll_ = 0, side_max_ = 0, page_max_ = 0;
     int page_step_ = 0;                  // of the wheel
     RECT side_view_{}, page_view_{};     // the parts that scroll
     uint32_t want_focus_ = 0;            // for the next frame
     int adding_ = 0;
-    std::atomic<int> tasks_{0};
+    bool too_many_ = false;              // files, so some were left out
+    std::atomic<int> tasks_{0}, saves_{0}; // the first counts everything
+    std::atomic<bool> closing_{false};
 };

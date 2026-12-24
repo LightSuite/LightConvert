@@ -1,5 +1,7 @@
 #include "files.h"
 
+#include <aclapi.h>
+
 #include <cstring>
 
 void* system_function(const wchar_t* dll, const char* name)
@@ -83,6 +85,11 @@ bool make_folder(const std::wstring& path)
 
 void remove_folder(const std::wstring& path)
 {
+    const DWORD a = GetFileAttributesW(long_path(path).c_str());
+    if (a == INVALID_FILE_ATTRIBUTES || a & FILE_ATTRIBUTE_REPARSE_POINT) {
+        RemoveDirectoryW(long_path(path).c_str()); // the link, not what it points to
+        return;
+    }
     WIN32_FIND_DATAW fd;
     const HANDLE h = FindFirstFileW(long_path(path + L"\\*").c_str(), &fd);
     if (h != INVALID_HANDLE_VALUE) {
@@ -93,8 +100,6 @@ void remove_folder(const std::wstring& path)
             const std::wstring full = path + L"\\" + name;
             if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
                 DeleteFileW(long_path(full).c_str());
-            else if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
-                RemoveDirectoryW(long_path(full).c_str()); // the link, not what it points to
             else
                 remove_folder(full);
         } while (FindNextFileW(h, &fd));
@@ -196,19 +201,42 @@ static std::wstring temp_name()
     return b;
 }
 
+// "D:\" already has its slash.
+static std::wstring join(const std::wstring& folder, const std::wstring& name)
+{
+    return folder + (!folder.empty() && folder.back() == L'\\' ? L"" : L"\\") + name;
+}
+
+// Windows allows 255 letters in a name. The end, with the number and the extension, stays.
+static std::wstring fit_name(std::wstring stem, const std::wstring& tail)
+{
+    if (stem.size() + tail.size() > 255) {
+        stem.resize(tail.size() < 255 ? 255 - tail.size() : 0);
+        if (!stem.empty() && stem.back() >= 0xD800 && stem.back() < 0xDC00) // half of an emoji
+            stem.pop_back();
+    }
+    return stem + tail;
+}
+
 static std::wstring numbered(const std::wstring& folder, const std::wstring& stem, const std::wstring& ext, int n)
 {
-    return folder + L"\\" + stem + (n ? L" (" + std::to_wstring(n) + L")" : L"") + (ext.empty() ? L"" : L"." + ext);
+    return join(folder, fit_name(stem, (n ? L" (" + std::to_wstring(n) + L")" : L"") + (ext.empty() ? L"" : L"." + ext)));
 }
 
 // Moves to the first free name. Works even if two programs do it at the same time.
 static bool move_to_free_name(const std::wstring& from, const std::wstring& folder, const std::wstring& stem, const std::wstring& ext, std::wstring* to)
 {
+    int waits = 0;
     for (int n = 0; n < 10000; n++) {
         *to = numbered(folder, stem, ext, n);
         if (MoveFileExW(long_path(from).c_str(), long_path(*to).c_str(), 0))
             return true;
         const DWORD e = GetLastError();
+        if (e == ERROR_SHARING_VIOLATION && waits++ < 20) { // an antivirus reads each new file
+            Sleep(100);
+            n--;
+            continue;
+        }
         // Moving over an existing folder gives "access denied".
         if (e != ERROR_ALREADY_EXISTS && e != ERROR_FILE_EXISTS && !(e == ERROR_ACCESS_DENIED && file_exists(*to))) {
             SetLastError(e);
@@ -218,14 +246,25 @@ static bool move_to_free_name(const std::wstring& from, const std::wstring& fold
     return false;
 }
 
+// A file that moves keeps the permissions of the temporary folder, where only its owner can
+// enter. This gives it the ones of its new folder.
+static void inherit_permissions(const std::wstring& path)
+{
+    ACL none;
+    if (InitializeAcl(&none, sizeof none, ACL_REVISION))
+        SetNamedSecurityInfoW(const_cast<wchar_t*>(long_path(path).c_str()), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, &none, nullptr);
+}
+
 // To another disk Windows has to copy: under a temporary name until it is complete.
 static bool move_anywhere(const std::wstring& from, const std::wstring& folder, const std::wstring& stem, const std::wstring& ext, std::wstring* to)
 {
-    if (move_to_free_name(from, folder, stem, ext, to))
+    if (move_to_free_name(from, folder, stem, ext, to)) {
+        inherit_permissions(*to);
         return true;
+    }
     if (GetLastError() != ERROR_NOT_SAME_DEVICE)
         return false;
-    const std::wstring temp = folder + L"\\" + temp_name();
+    const std::wstring temp = join(folder, temp_name());
     if (CopyFileExW(long_path(from).c_str(), long_path(temp).c_str(), nullptr, nullptr, nullptr, COPY_FILE_FAIL_IF_EXISTS) && move_to_free_name(temp, folder, stem, ext, to)) {
         DeleteFileW(long_path(from).c_str());
         return true;
@@ -256,7 +295,7 @@ bool place_result(std::vector<std::wstring>* files, const std::wstring& folder, 
     if (!move_to_free_name(from, folder, stem, L"", &to)) {
         if (GetLastError() != ERROR_NOT_SAME_DEVICE)
             return failed();
-        const std::wstring temp = folder + L"\\" + temp_name();
+        const std::wstring temp = join(folder, temp_name());
         bool good = make_folder(temp);
         for (const std::wstring& f : *files)
             good = good && CopyFileExW(long_path(f).c_str(), long_path(temp + L"\\" + file_name(f)).c_str(), nullptr, nullptr, nullptr, COPY_FILE_FAIL_IF_EXISTS);
@@ -266,6 +305,8 @@ bool place_result(std::vector<std::wstring>* files, const std::wstring& folder, 
             return false;
         }
         remove_folder(from);
+    } else {
+        inherit_permissions(to);
     }
     for (std::wstring& f : *files)
         f = to + L"\\" + file_name(f);
@@ -287,7 +328,7 @@ bool OutputFile::open(const std::wstring& folder, const std::wstring& stem, cons
         *error = last_error_text();
         return false;
     }
-    temp_ = folder + L"\\" + temp_name();
+    temp_ = join(folder, temp_name());
     if (!keep_open) {
         // Some libraries choose the container by the extension.
         temp_ += L"." + ext;
@@ -410,15 +451,15 @@ OutputSet::~OutputSet()
 bool OutputSet::next(const std::wstring& suffix, std::wstring* path, std::wstring* error)
 {
     if (folder_.empty()) {
-        const std::wstring folder = job_.output_dir + L"\\" + temp_name();
+        const std::wstring folder = join(job_.output_dir, temp_name());
         if (!make_folder(folder)) {
             *error = last_error_text();
             return false;
         }
         folder_ = folder;
     }
-    names_.push_back(file_stem(job_.input) + (suffix.empty() ? L"" : L" - " + suffix));
-    *path = folder_ + L"\\" + names_.back() + L"." + format_info(job_.to).ext;
+    names_.push_back(fit_name(file_stem(job_.input), (suffix.empty() ? L"" : L" - " + suffix) + L"." + format_info(job_.to).ext));
+    *path = folder_ + L"\\" + names_.back();
     return true;
 }
 
@@ -427,7 +468,7 @@ bool OutputSet::commit(Result* result)
     const std::wstring stem = file_stem(job_.input), ext = format_info(job_.to).ext;
     std::wstring to;
     if (names_.size() == 1) {
-        if (!move_to_free_name(folder_ + L"\\" + names_[0] + L"." + ext, job_.output_dir, stem, ext, &to)) {
+        if (!move_to_free_name(folder_ + L"\\" + names_[0], job_.output_dir, stem, ext, &to)) {
             result->error = last_error_text();
             return false;
         }
@@ -441,7 +482,7 @@ bool OutputSet::commit(Result* result)
     }
     folder_.clear();
     for (const std::wstring& n : names_)
-        result->files.push_back(to + L"\\" + n + L"." + ext);
+        result->files.push_back(to + L"\\" + n);
     result->ok = true;
     return true;
 }

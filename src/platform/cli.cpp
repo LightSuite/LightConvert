@@ -79,6 +79,7 @@ static std::wstring list_formats()
 
 int run_cli(const std::vector<std::wstring>& args)
 {
+    const ComThread com; // or COM would end each time that no thread of the queue is left
     Job base;
     std::vector<std::wstring> files;
     int jobs = 0;
@@ -114,7 +115,7 @@ int run_cli(const std::vector<std::wstring>& args)
         bool known = false;
         for (const auto& n : ints)
             if (a == n.name) {
-                if (!numeric || number < n.min || number > n.max)
+                if (!numeric || !(number >= n.min && number <= n.max)) // also "nan"
                     return wrong(a + L" must be a number from " + std::to_wstring(n.min) + L" to " + std::to_wstring(n.max));
                 *n.to = (int)number;
                 known = true;

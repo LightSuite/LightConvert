@@ -1,8 +1,6 @@
 // Adapted from LightCleaner (MIT, Daniel Khadour).
 #include "theme.h"
 
-#include <dwmapi.h>
-
 #include <cmath>
 
 COLORREF blend(COLORREF a, COLORREF b, double t)
@@ -32,6 +30,17 @@ Theme load_theme(ThemeMode mode)
     if (mode == ThemeMode::System)
         RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &light, &size);
     Theme t;
+    HIGHCONTRASTW high{};
+    high.cbSize = sizeof high;
+    if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof high, &high, 0) && high.dwFlags & HCF_HIGHCONTRASTON) {
+        // Only the colors that the user chose.
+        t.bg = t.card = t.control = GetSysColor(COLOR_WINDOW);
+        t.border = t.text = t.text2 = t.good = t.bad = GetSysColor(COLOR_WINDOWTEXT);
+        t.accent = GetSysColor(COLOR_HIGHLIGHT);
+        t.on_accent = GetSysColor(COLOR_HIGHLIGHTTEXT);
+        t.dark = luminance(t.bg) < 0.5;
+        return t;
+    }
     t.dark = mode == ThemeMode::Dark || (mode == ThemeMode::System && !light);
     if (t.dark) {
         t.bg = RGB(32, 32, 32);
@@ -41,8 +50,6 @@ Theme load_theme(ThemeMode mode)
         t.text2 = RGB(196, 196, 196);
         t.accent = RGB(76, 194, 255);
         t.control = RGB(55, 55, 55);
-        t.hover = RGB(66, 66, 66);
-        t.pressed = RGB(50, 50, 50);
         t.good = RGB(52, 211, 153);
         t.bad = RGB(255, 133, 133);
     } else {
@@ -53,8 +60,6 @@ Theme load_theme(ThemeMode mode)
         t.text2 = RGB(92, 92, 92);
         t.accent = RGB(0, 95, 184);
         t.control = RGB(255, 255, 255);
-        t.hover = RGB(244, 244, 244);
-        t.pressed = RGB(234, 234, 234);
         t.good = RGB(4, 120, 87);
         t.bad = RGB(185, 28, 28);
     }
@@ -75,7 +80,11 @@ Theme load_theme(ThemeMode mode)
 
 void apply_window_theme(HWND hwnd, const Theme& t)
 {
-    const auto set = [hwnd](DWORD attribute, DWORD value) { DwmSetWindowAttribute(hwnd, attribute, &value, sizeof value); };
+    static const auto dwm = system_function_as<HRESULT(WINAPI*)(HWND, DWORD, const void*, DWORD)>(L"dwmapi.dll", "DwmSetWindowAttribute");
+    const auto set = [hwnd](DWORD attribute, DWORD value) {
+        if (dwm)
+            dwm(hwnd, attribute, &value, sizeof value);
+    };
     set(20, t.dark); // DWMWA_USE_IMMERSIVE_DARK_MODE
     set(35, t.bg);   // DWMWA_CAPTION_COLOR, Windows 11
     set(36, t.text); // DWMWA_TEXT_COLOR, Windows 11

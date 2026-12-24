@@ -168,6 +168,8 @@ int run_fuzz(int argc, char** argv)
     SetInformationJobObject(limits, JobObjectExtendedLimitInformation, &info, sizeof info);
     AssignProcessToJobObject(limits, GetCurrentProcess());
     SetUnhandledExceptionFilter(on_crash);
+    ULONG stack = 65536; // so it can also tell that the stack ended
+    SetThreadStackGuarantee(&stack);
     std::set_terminate([] {
         keep("exception");
         TerminateProcess(GetCurrentProcess(), 5);
@@ -199,6 +201,10 @@ int run_fuzz(int argc, char** argv)
         if (!r.below(4))
             job.options.max_side = 1 + (int)r.below(300);
         snprintf(s_what, sizeof s_what, "from %.80s to %s", s.name.c_str(), narrow(format_info(job.to).ext).c_str());
+        if (getenv("FUZZ_TRACE")) {
+            printf("%llu %s side %d\n", (unsigned long long)s_number, s_what, job.options.max_side);
+            fflush(stdout);
+        }
         const HANDLE f = CreateFileW(s_input.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
         DWORD n = 0;
         WriteFile(f, data.data(), (DWORD)data.size(), &n, nullptr);
@@ -206,6 +212,10 @@ int run_fuzz(int argc, char** argv)
         s_since = GetTickCount64();
         const Result result = convert(job);
         s_since = 0;
+        if (!HeapValidate(GetProcessHeap(), 0, nullptr)) {
+            keep("damaged the memory");
+            TerminateProcess(GetCurrentProcess(), 6);
+        }
         done++;
         good += result.ok;
         const int left = count_files(out);
