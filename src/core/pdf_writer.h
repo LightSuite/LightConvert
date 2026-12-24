@@ -39,3 +39,11 @@ private:
 
 std::string pdf_number(double v);               // short, never with an exponent
 std::string pdf_string(const std::string& utf8); // with its delimiters
+
+// Puts strings and numbers one after the other. Much less code than adding std::string.
+struct PdfText {
+    std::string s;
+    PdfText& operator<<(const char* text);
+    PdfText& operator<<(const std::string& text);
+    PdfText& operator<<(double v);
+};
