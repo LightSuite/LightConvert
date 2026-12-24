@@ -1,0 +1,77 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Validate version tag
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          & scripts\release-local.ps1 -CheckTag $env:TAG
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          release: false
+          update: false
+          cache: true
+          install: mingw-w64-ucrt-x86_64-gcc
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup install failed" }
+      - name: Build, test and package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
+          & scripts\release-local.ps1 -RequireSetup
+      - name: Attest build provenance
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            dist/LightConvert-v*-win64.zip
+            dist/LightConvert-v*-win64-setup.exe
+      - name: Publish GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:TAG.Substring(1)
+          $files = foreach ($name in "LightConvert-v$version-win64.zip", "LightConvert-v$version-win64-setup.exe") {
+              foreach ($path in "dist\$name", "dist\$name.sha256") {
+                  if (-not (Test-Path $path)) { throw "Missing release asset: $path" }
+                  $path
+              }
+          }
+          $existing = @(gh release list --repo $env:REPO --limit 200 --json tagName --jq '.[].tagName')
+          if ($LASTEXITCODE -ne 0) { throw "gh release list failed" }
+          if ($existing -contains $env:TAG) {
+              gh release upload $env:TAG @files --repo $env:REPO --clobber
+              if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+          } else {
+              gh release create $env:TAG @files --repo $env:REPO --title "LightConvert $env:TAG" --generate-notes
+              if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+          }

@@ -85,7 +85,8 @@ TEST_GROUP(zip_files)
 
 TEST_GROUP(xml_reader)
 {
-    XmlReader x("<?xml version='1.0'?><!DOCTYPE a [<!ENTITY z 'zz'>]><w:a r:id=\"1 &amp; 2\" b='&#233;'><!-- <no/> -->t&lt;x&z;<c/><![CDATA[<raw>]]></w:a>");
+    const std::string first = "<?xml version='1.0'?><!DOCTYPE a [<!ENTITY z 'zz'>]><w:a r:id=\"1 &amp; 2\" b='&#233;'><!-- <no/> -->t&lt;x&z;<c/><![CDATA[<raw>]]></w:a>";
+    XmlReader x(first); // it keeps no copy
     CHECK(x.next() == XmlReader::Open && x.is("a") && x.name() == "w:a" && x.get("id") == "1 & 2" && x.get("b") == "\xC3\xA9" && x.get("none", "-") == "-");
     CHECK(x.next() == XmlReader::Text && x.text() == "t<x&z;");
     CHECK(x.next() == XmlReader::Open && x.is("c") && x.depth() == 2);
