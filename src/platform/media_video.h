@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+
 #include "media_mf.h"
 #include "pixels.h"
 
@@ -22,7 +24,7 @@ public:
     int show_width = 0, show_height = 0;   // as the user sees it
     int degrees = 0;                       // clockwise turn that it needs
     double fps = 0, seconds = 0, bitrate = 0; // 0 when they are not known
-    UINT32 matrix = 0, range = 0, transfer = 0, primaries = 0;
+
     YuvColor color;
     bool hdr = false;
     std::wstring note;
@@ -79,7 +81,8 @@ public:
     {
         if (fps_ <= 0)
             return true;
-        const int64_t tick = (int64_t)(f->time * fps_ / kSecond + 0.5);
+        // The picture that is closest to the moment, as far as one alone can know.
+        const int64_t tick = (int64_t)(f->time * fps_ / kSecond + std::min(0.5, f->duration * fps_ / kSecond / 2));
         if (tick <= last_)
             return false;
         last_ = tick;
@@ -97,11 +100,12 @@ class VideoWriter {
 public:
     // audio can be empty.
     VideoWriter(const Job& job, std::unique_ptr<AudioTrack> audio) : job_(job), audio_(std::move(audio)) {}
-    HRESULT open(const std::wstring& path, int width, int height, double fps, double bitrate, UINT32 matrix, UINT32 primaries, UINT32 transfer, const AudioPlan& plan, bool hardware);
+    HRESULT open(const std::wstring& path, int width, int height, double fps, double bitrate, const AudioPlan& plan, bool hardware);
     // The pictures must come in order. Each one lasts until the next.
     HRESULT add(Com<IMFSample> sample, int64_t time, int64_t duration);
-    HRESULT finish(int64_t end); // end of the last picture; 0 uses its duration
-    std::wstring audio_error() const { return audio_ ? audio_->error() : std::wstring(); }
+    HRESULT finish(int64_t end); // of the last picture; 0 uses its duration
+    // What went wrong with the sound, if the video is fine.
+    std::wstring audio_note() const { return !audio_ ? std::wstring() : audio_->error().empty() ? audio_->source().note : L"Part of the sound was lost. " + audio_->error(); }
 
 private:
     HRESULT flush(int64_t until);
@@ -116,5 +120,7 @@ private:
     std::vector<float> block_;
 };
 
+// The custom is BT.601 for small pictures and BT.709 for the others.
+inline bool usual_bt709(int height) { return height >= 720; }
 double video_bitrate(int width, int height, double fps, int quality, bool wmv);
 Com<IMFSample> new_frame(int width, int height, Com<IMFMediaBuffer>* buffer, BYTE** data);

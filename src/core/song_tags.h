@@ -22,3 +22,7 @@ void read_chunk_tags(const ReadAt& read, uint64_t size, bool aiff, Tags* out);
 
 // The picture inside data that may have something before it. Empty if it is not JPEG or PNG.
 std::string picture_only(const std::string& data);
+
+// The start of a WAV or FLAC file that Windows cannot write.
+std::string wav_info(const Tags& t);                 // a LIST chunk; empty without titles
+std::string flac_picture(const std::string& cover);  // a metadata block that is not the last

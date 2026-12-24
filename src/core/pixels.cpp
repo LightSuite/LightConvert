@@ -224,3 +224,19 @@ void limit_range(uint8_t* y, uint8_t* uv, int stride, int width, int height)
         for (int x = 0; x < width; x++)
             uv[x] = (uint8_t)(((uv[x] - 128) * 57569 + (128 << 16) + 32768) >> 16); // 224 / 255
 }
+
+void change_matrix(uint8_t* y, uint8_t* uv, int stride, int width, int height, bool to_bt709)
+{
+    // Parts of 16384: what U and V add to Y, U and V.
+    static const int kTo601[6] = {1664, 3213, 16218, -1813, -1187, 16112}, kTo709[6] = {-1936, -3485, 16689, 1878, 1230, 16799};
+    const int* k = to_bt709 ? kTo709 : kTo601;
+    const auto byte = [](int v) { return (uint8_t)std::min(255, std::max(0, v)); };
+    for (int row = 0; row + 1 < height; row += 2, y += (ptrdiff_t)stride * 2, uv += stride)
+        for (int x = 0; x + 1 < width; x += 2) {
+            const int u = uv[x] - 128, v = uv[x + 1] - 128, add = (k[0] * u + k[1] * v + 8192) >> 14;
+            for (uint8_t* p : {y + x, y + x + 1, y + stride + x, y + stride + x + 1})
+                *p = byte(*p + add);
+            uv[x] = byte(128 + ((k[2] * u + k[3] * v + 8192) >> 14));
+            uv[x + 1] = byte(128 + ((k[4] * u + k[5] * v + 8192) >> 14));
+        }
+}

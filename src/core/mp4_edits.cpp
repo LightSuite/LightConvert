@@ -118,7 +118,9 @@ Mp4Edits read_mp4_edits(const ReadAt& read, uint64_t size)
                 const uint64_t lasts = wide ? be64(&d[p]) : be32(&d[p]);
                 const int64_t from = wide ? (int64_t)be64(&d[p + 8]) : (int32_t)be32(&d[p + 4]);
                 if (from >= 0) {
-                    skip += (double)from / t.scale;
+                    // After a wait, Windows does apply this part.
+                    if (!skip)
+                        skip = (double)from / t.scale;
                     break;
                 }
                 skip -= (double)lasts / scale; // nothing for a while

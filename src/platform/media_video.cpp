@@ -57,10 +57,7 @@ HRESULT VideoSource::read_type()
         const UINT32 v = get_u32(t.get(), key);
         return v ? v : get_u32(native_.get(), key);
     };
-    matrix = either(MF_MT_YUV_MATRIX);
-    range = either(MF_MT_VIDEO_NOMINAL_RANGE);
-    transfer = either(MF_MT_TRANSFER_FUNCTION);
-    primaries = either(MF_MT_VIDEO_PRIMARIES);
+    const UINT32 range = either(MF_MT_VIDEO_NOMINAL_RANGE), transfer = either(MF_MT_TRANSFER_FUNCTION);
     get_pair(native_.get(), MF_MT_PIXEL_ASPECT_RATIO, &px, &py);
     get_pair(native_.get(), MF_MT_FRAME_RATE, &n, &d);
     fps = n && d ? (double)n / d : 0;
@@ -68,10 +65,8 @@ HRESULT VideoSource::read_type()
         fps = 0;
     bitrate = get_u32(native_.get(), MF_MT_AVG_BITRATE);
     hdr = transfer == MFVideoTransFunc_2084 || transfer == MFVideoTransFunc_HLG;
-    // Without a mark, the custom is BT.601 for small pictures and BT.709 for the others.
-    if (!matrix)
-        matrix = height >= 720 ? MFVideoTransferMatrix_BT709 : MFVideoTransferMatrix_BT601;
-    color.bt709 = matrix != MFVideoTransferMatrix_BT601;
+    const UINT32 matrix = either(MF_MT_YUV_MATRIX);
+    color.bt709 = matrix ? matrix != MFVideoTransferMatrix_BT601 : usual_bt709(height);
     color.full = range == MFNominalRange_0_255;
     degrees = (int)(get_u32(native_.get(), MF_MT_VIDEO_ROTATION) % 360 / 90 * 90);
     show_width = width;
@@ -162,7 +157,7 @@ bool VideoSource::open(const Job& job, double at, std::wstring* error, bool* mis
         first = false;
         if (f.time <= near_start) {
             before = f;
-            if (at <= 0)
+            if (f.time >= -near_start)
                 break;
             continue;
         }
@@ -280,6 +275,9 @@ bool FrameShaper::to_nv12(const FramePixels& p, const VideoSource& v, uint8_t* o
     }
     if (v.color.full)
         limit_range(out, uv, stride, width, height);
+    // The encoders do not write which colors they are, and players guess it from the size.
+    if (v.color.bt709 != usual_bt709(height))
+        change_matrix(out, uv, stride, width, height, usual_bt709(height));
     return true;
 }
 
@@ -319,7 +317,7 @@ Com<IMFSample> new_frame(int width, int height, Com<IMFMediaBuffer>* buffer, BYT
     return new_sample((DWORD)(width * height * 3 / 2), buffer, data);
 }
 
-HRESULT VideoWriter::open(const std::wstring& path, int width, int height, double fps, double bitrate, UINT32 matrix, UINT32 primaries, UINT32 transfer, const AudioPlan& plan, bool hardware)
+HRESULT VideoWriter::open(const std::wstring& path, int width, int height, double fps, double bitrate, const AudioPlan& plan, bool hardware)
 {
     const bool wmv = job_.to == Fmt::Wmv;
     HRESULT hr = writer_.open(path, wmv ? MFTranscodeContainerType_ASF : MFTranscodeContainerType_MPEG4, hardware);
@@ -335,11 +333,7 @@ HRESULT VideoWriter::open(const std::wstring& path, int width, int height, doubl
         set_pair(t, MF_MT_FRAME_RATE, film ? (UINT32)std::lround(fps * 1.001) * 1000 : (UINT32)std::lround(fps * 1000), film ? 1001 : 1000);
         set_pair(t, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
         t->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
-        t->SetUINT32(MF_MT_YUV_MATRIX, matrix);
-        if (primaries)
-            t->SetUINT32(MF_MT_VIDEO_PRIMARIES, primaries);
-        if (transfer)
-            t->SetUINT32(MF_MT_TRANSFER_FUNCTION, transfer);
+        t->SetUINT32(MF_MT_YUV_MATRIX, usual_bt709(height) ? MFVideoTransferMatrix_BT709 : MFVideoTransferMatrix_BT601);
     }
     in->SetUINT32(MF_MT_DEFAULT_STRIDE, (UINT32)width);
     out->SetUINT32(MF_MT_AVG_BITRATE, (UINT32)bitrate);
@@ -400,7 +394,19 @@ HRESULT VideoWriter::add(Com<IMFSample> sample, int64_t time, int64_t duration)
 
 HRESULT VideoWriter::finish(int64_t end)
 {
-    HRESULT hr = flush(end > held_time_ ? std::min(end, held_time_ + held_duration_) : held_time_ + held_duration_);
+    if (end <= held_time_)
+        end = held_time_ + held_duration_;
+    HRESULT hr = S_OK;
+    const int64_t again = end - kSecond / 25;
+    if (job_.to == Fmt::Wmv && held_ && again > held_time_ + kSecond / 25) {
+        // WMV does not say how much the last picture lasts: a long one goes twice.
+        Com<IMFMediaBuffer> same;
+        Com<IMFSample> copy;
+        if (SUCCEEDED(held_->GetBufferByIndex(0, same.put())) && SUCCEEDED(mf()->create_sample(copy.put())) && SUCCEEDED(copy->AddBuffer(same.get())))
+            hr = add(std::move(copy), again, end - again);
+    }
+    if (SUCCEEDED(hr))
+        hr = flush(end);
     if (SUCCEEDED(hr) && audio_)
         writer_.get()->NotifyEndOfSegment(stream_);
     if (SUCCEEDED(hr))
@@ -459,7 +465,14 @@ static Result encode_video(const Job& job, bool allow_hardware)
     }
 
     FrameShaper shape;
-    shape.plan(video, o.video_height, 0);
+    // What the encoders of Windows accept.
+    const double small = std::min(video.show_width, video.show_height), big = std::max(video.show_width, video.show_height), high = video.show_height;
+    double scale = o.video_height ? o.video_height / high : 1;
+    const double most = std::min(4096 / big, 2304 / small);
+    if (scale > most)
+        r.note(L"The video was made smaller: the encoder of Windows only goes up to 4096 x 2304");
+    scale = std::max(std::min(scale, most), std::min(most, 48 / small));
+    shape.plan(video, scale == 1 ? 0 : std::max(2, (int)std::lround(high * scale)), 0);
     const double fps = o.fps && (video.fps <= 0 || o.fps < video.fps - 0.01) ? o.fps : video.fps;
     FramePicker picker(o.fps && fps == o.fps ? fps : 0);
     // More than what the original has would only make the file bigger.
@@ -475,11 +488,13 @@ static Result encode_video(const Job& job, bool allow_hardware)
         return r;
     VideoWriter writer(job, std::move(audio));
     const bool hardware = allow_hardware && !wmv && worth_hardware(shape.width, shape.height, seconds * (fps > 0 ? fps : 30));
-    HRESULT hr = writer.open(out.temp_path(), shape.width, shape.height, fps, bitrate, video.matrix, video.primaries, video.transfer, plan, hardware);
+    HRESULT hr = writer.open(out.temp_path(), shape.width, shape.height, fps, bitrate, plan, hardware);
     VideoFrame f;
+    int64_t last = 0;
     while (SUCCEEDED(hr) && video.next(&f) && f.time < end) {
         if (job.cancelled())
             return stopped();
+        last = std::min(end, f.time + f.duration);
         if (!picker.take(&f))
             continue;
         const FramePixels pixels(f, video);
@@ -499,7 +514,7 @@ static Result encode_video(const Job& job, bool allow_hardware)
     if (job.cancelled())
         return stopped();
     if (SUCCEEDED(hr))
-        hr = writer.finish(o.end > 0 ? end : 0);
+        hr = writer.finish(last);
     if (job.cancelled())
         return stopped();
     if (FAILED(hr) && hardware) // its driver may fail where the encoder of Windows does not
@@ -510,6 +525,8 @@ static Result encode_video(const Job& job, bool allow_hardware)
     }
     if (!video.note.empty())
         r.note(video.note);
+    if (!writer.audio_note().empty())
+        r.note(writer.audio_note());
     out.commit(&r);
     return r;
 }

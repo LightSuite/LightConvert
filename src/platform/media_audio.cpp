@@ -347,6 +347,17 @@ public:
                 seconds = (double)g.samples / rate;
             }
         }
+        // Some codecs of Windows say yes and then fail.
+        DWORD flags = 0;
+        for (int i = 0; i < 100 && !ahead_ && !(flags & MF_SOURCE_READERF_ENDOFSTREAM); i++)
+            if (FAILED(hr = reader_->ReadSample(kStream, 0, nullptr, &flags, &ahead_time_, ahead_.put()))) {
+                error = codec_error(sub_, hr);
+                return hr;
+            }
+        if (FAILED(hr = read_type())) { // Dolby only knows its channels now
+            error = media_error(hr);
+            return hr;
+        }
         // Codecs without loss keep more than 16 bits when the original has them.
         const UINT32 deep = get_u32(native_.get(), MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
         if (sub_ == MFAudioFormat_FLAC || sub_ == MFAudioFormat_ALAC || sub_ == MFAudioFormat_PCM || sub_ == MFAudioFormat_WMAudio_Lossless)
@@ -360,6 +371,7 @@ public:
             return;
         const double to = (double)(frame + shift_) / rate - 0.3;
         if (to > 1 && reader_seek(reader_.get(), to)) {
+            ahead_.reset();
             wanted_ = frame;
             sought_ = true;
         }
@@ -389,8 +401,10 @@ public:
             }
             DWORD flags = 0;
             LONGLONG time = 0;
-            Com<IMFSample> s;
-            const HRESULT hr = reader_->ReadSample(kStream, 0, nullptr, &flags, &time, s.put());
+            Com<IMFSample> s = std::move(ahead_);
+            if (s)
+                time = ahead_time_;
+            const HRESULT hr = s ? S_OK : reader_->ReadSample(kStream, 0, nullptr, &flags, &time, s.put());
             if (FAILED(hr) || (flags & MF_SOURCE_READERF_ERROR)) {
                 // A cut file gives everything up to the damage.
                 if (!at_)
@@ -418,9 +432,15 @@ public:
             if (FAILED(s->ConvertToContiguousBuffer(b.put())) || FAILED(b->Lock(&data, nullptr, &n)))
                 continue;
             const size_t frames = n / layout_.frame_bytes();
-            pending_.resize(frames * channels);
+            pending_.resize(frames * layout_.channels);
             pcm_to_float(layout_, data, pending_.size(), pending_.data());
             b->Unlock();
+            if (channels < layout_.channels) {
+                for (size_t i = 0; i < frames; i++)
+                    for (int c = 0; c < channels; c++)
+                        pending_[i * channels + c] = pending_[i * layout_.channels + c];
+                pending_.resize(frames * channels);
+            }
             const int64_t where = std::llround(time * 1e-7 * rate) - shift_;
             const bool first = first_;
             first_ = false;
@@ -468,8 +488,11 @@ private:
         layout_.bits = (int)get_u32(t.get(), MF_MT_AUDIO_BITS_PER_SAMPLE);
         layout_.kind = sub == MFAudioFormat_Float ? PcmLayout::Float : layout_.bits == 8 ? PcmLayout::Unsigned : PcmLayout::Int;
         layout_.channels = channels = (int)get_u32(t.get(), MF_MT_AUDIO_NUM_CHANNELS);
+        // The Dolby decoder gives 6 channels always, and in a stereo file 4 are silent.
+        if (channels > 2 && get_u32(native_.get(), MF_MT_AUDIO_NUM_CHANNELS) == 2)
+            channels = 2;
         rate = (int)get_u32(t.get(), MF_MT_AUDIO_SAMPLES_PER_SECOND);
-        mask = get_u32(t.get(), MF_MT_AUDIO_CHANNEL_MASK);
+        mask = channels > 2 ? get_u32(t.get(), MF_MT_AUDIO_CHANNEL_MASK) : 0;
         return channels < 1 || channels > 32 || rate < 1 || !layout_.frame_bytes() ? MF_E_INVALIDMEDIATYPE : S_OK;
     }
 
@@ -480,6 +503,8 @@ private:
     GUID sub_{};
     PcmLayout layout_;
     std::vector<float> pending_;
+    Com<IMFSample> ahead_; // read when opening
+    LONGLONG ahead_time_ = 0;
     int64_t at_ = 0, silence_ = 0, wanted_ = 0, shift_ = 0, last_ = INT64_MAX;
     bool sought_ = false, first_ = true;
 };
@@ -637,15 +662,15 @@ bool plan_audio(Fmt to, const AudioSource& in, const Options& o, AudioPlan* p, R
 
 // ---- WAV ----
 
-static const uint64_t kWavLimit = 0xFFFFFFFFull - 4096;
+static const uint64_t kWavLimit = 0xFFFFFFFFull - 65536; // with the titles
 
-static std::string wav_header(const AudioPlan& p, uint32_t mask, uint64_t bytes, bool long_file)
+static std::string wav_header(const AudioPlan& p, uint32_t mask, uint64_t bytes, uint64_t after, bool long_file)
 {
     std::string h;
     const auto put = [&](uint64_t v, int n) { for (; n--; v >>= 8) h += (char)v; };
     const bool wide = p.channels > 2 || p.bits > 16;
     const uint32_t align = (uint32_t)(p.channels * p.bits / 8), format = wide ? 40 : 16;
-    const uint64_t riff = 4 + 8 + format + 8 + bytes + (bytes & 1) + (long_file ? 36 : 0);
+    const uint64_t riff = 4 + 8 + format + 8 + bytes + (bytes & 1) + after + (long_file ? 36 : 0);
     h += long_file ? "RF64" : "RIFF";
     put(long_file ? 0xFFFFFFFF : riff, 4);
     h += "WAVE";
@@ -677,7 +702,7 @@ static std::string wav_header(const AudioPlan& p, uint32_t mask, uint64_t bytes,
     return h;
 }
 
-static void write_wav(const Job& job, AudioTrack& track, const AudioPlan& p, double seconds, Result* r)
+static void write_wav(const Job& job, AudioTrack& track, const AudioPlan& p, double seconds, const Tags& tags, Result* r)
 {
     OutputFile out;
     if (!out.open(job, &r->error))
@@ -688,7 +713,7 @@ static void write_wav(const Job& job, AudioTrack& track, const AudioPlan& p, dou
     const double guess = (seconds + 1) * p.rate * align;
     const bool long_file = guess > (double)kWavLimit;
     uint64_t bytes = 0;
-    std::string h = wav_header(p, mask, 0, long_file);
+    std::string h = wav_header(p, mask, 0, 0, long_file);
     out.write(h.data(), h.size());
     std::vector<float> block;
     std::vector<uint8_t> raw;
@@ -715,7 +740,11 @@ static void write_wav(const Job& job, AudioTrack& track, const AudioPlan& p, dou
     }
     if (bytes & 1)
         out.write("", 1);
-    h = wav_header(p, mask, bytes, long_file);
+    const std::string info = wav_info(tags);
+    out.write(info.data(), info.size());
+    if (!tags.cover.empty())
+        r->note(L"WAV files do not have a place for the cover");
+    h = wav_header(p, mask, bytes, info.size(), long_file);
     out.write_at(0, h.data(), h.size());
     out.commit(r);
 }
@@ -743,10 +772,12 @@ Result convert_audio(const Job& job)
         seconds = o.end;
     seconds = std::max(0.0, seconds - o.start);
     Tags tags = source->tags;
+    if (tags.empty())
+        tags = read_tags(job);
     AudioTrack track(std::move(source), p.rate, p.channels, o.start, o.end);
 
     if (job.to == Fmt::Wav) {
-        write_wav(job, track, p, seconds, &r);
+        write_wav(job, track, p, seconds, tags, &r);
     } else {
         OutputFile out;
         if (!out.open(job, &r.error, false))
@@ -780,9 +811,7 @@ Result convert_audio(const Job& job)
             r.error = media_error(hr);
             return r;
         }
-        if (tags.empty())
-            tags = read_tags(job);
-        if (!tags.empty() && !write_tags(out.temp_path(), tags))
+        if (!tags.empty() && !write_tags(out.temp_path(), job.to, tags))
             r.note(L"The title, artist and cover of the original could not be kept");
         out.commit(&r);
     }

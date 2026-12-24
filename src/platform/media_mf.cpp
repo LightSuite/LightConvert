@@ -199,7 +199,7 @@ HRESULT MediaWriter::end_audio()
     HRESULT hr = S_OK;
     if (unit_ > 1 && (audio_frames_ || !waiting_.empty())) {
         if (spare_ == unit_ * 8)
-            mp3_frames_ = (audio_frames_ + (int64_t)(waiting_.size() / audio_channels_) + 1201 + (int64_t)unit_ - 1) / (int64_t)unit_;
+            mp3_samples_ = audio_frames_ + (int64_t)(waiting_.size() / audio_channels_);
         waiting_.resize((waiting_.size() / audio_channels_ + spare_ + unit_ - 1) / unit_ * unit_ * audio_channels_);
         hr = send_audio(waiting_);
     }
@@ -231,19 +231,28 @@ HRESULT MediaWriter::send_audio(const std::vector<float>& block)
     return S_OK;
 }
 
-// Cuts an MP3 after a number of frames.
-static void cut_mp3(const std::wstring& path, int64_t frames)
+// Cuts an MP3 after the frame that has its last sample.
+static void cut_mp3(const std::wstring& path, int64_t samples, int64_t unit)
 {
+    int64_t frames = (samples + 1201 + unit - 1) / unit;
     static const uint16_t kbps[2][16] = {{0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0}, {0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0}};
     static const int rates[4] = {44100, 48000, 32000, 0};
-    uint64_t at = 0;
+    // The sink writes the exact length for the players, and counts what is cut here.
+    static const char kGaps[] = "iTunSMPB\0 00000000 000002a0 ";
+    char text[64];
+    const int size = snprintf(text, sizeof(text), "%08X %016llX 00000000 00000000", (unsigned)(frames * unit - 672 - samples), (unsigned long long)samples);
+    uint64_t at = 0, gaps = 0;
     {
         InputFile in;
         std::vector<uint8_t> b(1 << 20);
-        if (!in.open(path, nullptr) || !in.read_at(0, b.data(), 10))
+        if (!in.open(path, nullptr) || !in.read_at(0, b.data(), 1024))
             return;
+        const auto end = b.begin() + 1024, found = std::search(b.begin(), end, kGaps, kGaps + sizeof(kGaps) - 1);
+        if (found != end)
+            gaps = (uint64_t)(found - b.begin()) + sizeof(kGaps) - 1;
         if (!memcmp(b.data(), "ID3", 3))
             at = 10 + ((uint64_t)b[6] << 21 | b[7] << 14 | b[8] << 7 | b[9]);
+
         for (uint64_t from = 0, have = 0; frames > 0; frames--) {
             if (at + 4 > from + have) {
                 from = at;
@@ -260,6 +269,8 @@ static void cut_mp3(const std::wstring& path, int64_t frames)
                 return;
         }
     }
+    if (gaps)
+        overwrite(path, gaps, text, (size_t)size);
     const HANDLE h = CreateFileW(long_path(path).c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
     LARGE_INTEGER to;
     to.QuadPart = (LONGLONG)at;
@@ -276,7 +287,7 @@ HRESULT MediaWriter::finish()
     writer_.reset();
     file_->Close(); // most sinks have closed it, and then it gives an error
     file_.reset();
-    if (SUCCEEDED(hr) && mp3_frames_)
-        cut_mp3(path_, mp3_frames_);
+    if (SUCCEEDED(hr) && mp3_samples_)
+        cut_mp3(path_, mp3_samples_, (int64_t)unit_);
     return hr;
 }

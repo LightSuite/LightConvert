@@ -171,3 +171,28 @@ void read_chunk_tags(const ReadAt& read, uint64_t size, bool aiff, Tags* out)
         at += 8 + n + (n & 1);
     }
 }
+
+std::string wav_info(const Tags& t)
+{
+    static const struct { char id[5]; std::string Tags::*from; } names[] = {
+        {"INAM", &Tags::title}, {"IART", &Tags::artist}, {"IPRD", &Tags::album}, {"IGNR", &Tags::genre}, {"ICRD", &Tags::year}, {"ITRK", &Tags::track}, {"ICMT", &Tags::comment}};
+    const auto le = [](size_t n) { return std::string{(char)n, (char)(n >> 8), (char)(n >> 16), (char)(n >> 24)}; };
+    std::string all;
+    for (const auto& k : names) {
+        const std::string& s = t.*k.from;
+        if (s.empty() || s.size() >= 4096)
+            continue;
+        all += k.id + le(s.size() + 1) + s + '\0';
+        if (all.size() & 1)
+            all += '\0';
+    }
+    return all.empty() ? all : "LIST" + le(all.size() + 4) + "INFO" + all;
+}
+
+std::string flac_picture(const std::string& cover)
+{
+    const auto be = [](size_t n) { return std::string{(char)(n >> 24), (char)(n >> 16), (char)(n >> 8), (char)n}; };
+    const std::string mime = cover[0] == '\x89' ? "image/png" : "image/jpeg";
+    const std::string body = be(3) + be(mime.size()) + mime + be(0) + be(0) + be(0) + be(0) + be(0) + be(cover.size()) + cover;
+    return body.size() >> 24 ? std::string() : be(6u << 24 | body.size()) + body;
+}

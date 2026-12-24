@@ -44,3 +44,6 @@ void bgra_to_nv12(const uint8_t* src, int stride, int width, int height, bool bt
 
 // Full range to the usual one, in place.
 void limit_range(uint8_t* y, uint8_t* uv, int stride, int width, int height);
+
+// From the colors of BT.709 to those of BT.601, or the other way, in place.
+void change_matrix(uint8_t* y, uint8_t* uv, int stride, int width, int height, bool to_bt709);

@@ -184,7 +184,7 @@ Result gif_to_video(const Job& job)
     scale = std::min(scale, std::min(4096.0 / std::max(w, h), 2304.0 / std::min(w, h)));
     const bool whole = scale == std::floor(scale);
     const int ow = ((int)std::lround(w * scale) + 1) & ~1, oh = ((int)std::lround(h * scale) + 1) & ~1;
-    const bool bt709 = oh >= 720;
+    const bool bt709 = usual_bt709(oh);
 
     // The times first: they decide the length and the speed.
     std::vector<UINT> delays(count);
@@ -213,7 +213,7 @@ Result gif_to_video(const Job& job)
     if (seconds <= 0)
         return fail(L"The file is shorter than the start that was chosen");
     VideoWriter writer(job, nullptr);
-    hr = writer.open(out.temp_path(), ow, oh, fps, video_bitrate(ow, oh, fps, o.quality, wmv), bt709 ? MFVideoTransferMatrix_BT709 : MFVideoTransferMatrix_BT601, 0, 0, AudioPlan(), false);
+    hr = writer.open(out.temp_path(), ow, oh, fps, video_bitrate(ow, oh, fps, o.quality, wmv), AudioPlan(), false);
 
     const size_t bytes = (size_t)w * h * 4;
     std::vector<uint8_t> canvas(bytes), saved, piece, flat((size_t)ow * oh * 4), solid(bytes);

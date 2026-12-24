@@ -7,7 +7,8 @@
 // The edit lists of MP4 and MOV files, which say when each track starts. Media Foundation does
 // not read or write them, and without them sound and picture do not match.
 
-// Seconds at the start of each track that are not shown. Less than 0 is a wait before it.
+// Seconds at the start of each track that are not shown and Windows shows. Less than 0 is a
+// wait before it.
 struct Mp4Edits {
     double video = 0, audio = 0;
 };

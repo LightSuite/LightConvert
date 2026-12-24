@@ -138,17 +138,7 @@ static bool patch_edits(const std::wstring& path, const Mp4Edits& edits)
         if (!in.read_at(at, &moov[0], moov.size()))
             return false;
     }
-    if (!add_mp4_edits(&moov, edits))
-        return false;
-    const HANDLE h = CreateFileW(long_path(path).c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (h == INVALID_HANDLE_VALUE)
-        return false;
-    LARGE_INTEGER to;
-    to.QuadPart = (LONGLONG)at;
-    DWORD done = 0;
-    const bool ok = SetFilePointerEx(h, to, nullptr, FILE_BEGIN) && WriteFile(h, moov.data(), (DWORD)moov.size(), &done, nullptr) && done == moov.size();
-    CloseHandle(h);
-    return ok;
+    return add_mp4_edits(&moov, edits) && overwrite(path, at, moov.data(), moov.size());
 }
 
 CopyStatus copy_media(const Job& job, Result* r)
@@ -291,7 +281,7 @@ CopyStatus copy_media(const Job& job, Result* r)
         return CopyStatus::No;
     if (only_sound) {
         const Tags tags = read_tags(job);
-        if (!tags.empty() && !write_tags(out.temp_path(), tags))
+        if (!tags.empty() && !write_tags(out.temp_path(), job.to, tags))
             r->note(L"The title, artist and cover of the original could not be kept");
     }
     out.commit(r);

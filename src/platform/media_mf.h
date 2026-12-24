@@ -112,7 +112,7 @@ public:
     ~AudioTrack();
     bool read(std::vector<float>* block); // false at the end or on errors
     const std::wstring& error() const { return source_->error; }
-    AudioSource& source() { return *source_; }
+    AudioSource& source() const { return *source_; }
     int rate() const { return rate_; }
     int channels() const { return channels_; }
 
@@ -157,15 +157,18 @@ private:
     int audio_rate_ = 0, audio_channels_ = 0, audio_bits_ = 16;
     // The MP3 and WMA encoders of Windows lose the end of the sound when it is not whole frames.
     size_t unit_ = 1, spare_ = 0;
-    int64_t mp3_frames_ = 0; // that the file must have
+    int64_t mp3_samples_ = 0; // without the silence of the end
     std::wstring path_;
     std::vector<float> waiting_;
 };
 
 // ---- Titles and covers ----
 
+// Writes over a part of a closed file, or after its end.
+bool overwrite(const std::wstring& path, uint64_t at, const void* data, size_t size);
+
 Tags read_tags(const Job& job);
-bool write_tags(const std::wstring& path, const Tags& tags);
+bool write_tags(const std::wstring& path, Fmt format, const Tags& tags);
 
 // ---- Engines ----
 

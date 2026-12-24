@@ -61,9 +61,39 @@ Tags read_tags(const Job& job)
     return t;
 }
 
-bool write_tags(const std::wstring& path, const Tags& t)
+bool overwrite(const std::wstring& path, uint64_t at, const void* data, size_t size)
 {
-    const Com<IPropertyStore> s = open_store(path, true);
+    const HANDLE h = CreateFileW(long_path(path).c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return false;
+    LARGE_INTEGER to;
+    to.QuadPart = (LONGLONG)at;
+    DWORD done = 0;
+    const bool ok = SetFilePointerEx(h, to, nullptr, FILE_BEGIN) && WriteFile(h, data, (DWORD)size, &done, nullptr) && done == size;
+    CloseHandle(h);
+    return ok;
+}
+
+// Windows ignores the cover of a FLAC without saying it.
+static bool add_flac_cover(const std::wstring& path, const std::string& cover)
+{
+    Buffer file;
+    std::wstring error;
+    const std::string block = flac_picture(cover);
+    if (block.empty() || !read_file(path, &file, &error, 1u << 30) || file.size < 42 || memcmp(file.data.get(), "fLaC", 4))
+        return false;
+    // After the first block, that always has 34 bytes.
+    const uint8_t type = file.data[4];
+    std::string all((const char*)file.data.get(), 42);
+    all[4] = (char)(type & 127);
+    all += block;
+    all[42] = (char)((type & 128) | 6);
+    return overwrite(path, all.size(), file.data.get() + 42, file.size - 42) && overwrite(path, 0, all.data(), all.size());
+}
+
+bool write_tags(const std::wstring& path, Fmt format, const Tags& t)
+{
+    Com<IPropertyStore> s = open_store(path, true);
     if (!s)
         return false;
     bool good = true;
@@ -90,7 +120,7 @@ bool write_tags(const std::wstring& path, const Tags& t)
         }
         good = SUCCEEDED(s->SetValue(*k.key, v)) && good; // it copies the value
     }
-    if (!t.cover.empty()) {
+    if (!t.cover.empty() && format != Fmt::Flac) {
         PROPVARIANT v;
         PropVariantInit(&v);
         v.vt = VT_STREAM;
@@ -98,5 +128,10 @@ bool write_tags(const std::wstring& path, const Tags& t)
         good = v.pStream && SUCCEEDED(s->SetValue(PKEY_ThumbnailStream, v)) && good;
         PropVariantClear(&v);
     }
-    return SUCCEEDED(s->Commit()) && good;
+    good = SUCCEEDED(s->Commit()) && good;
+    if (!t.cover.empty() && format == Fmt::Flac) {
+        s.reset(); // it has the file open
+        good = add_flac_cover(path, t.cover) && good;
+    }
+    return good;
 }
