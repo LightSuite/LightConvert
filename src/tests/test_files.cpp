@@ -89,7 +89,7 @@ TEST_GROUP(internet_mark)
     CHECK(put(job.input, "a,b\n1,2\n"));
     Result r = convert(job);
     CHECK(r.ok && r.files.size() == 1 && !file_exists(r.files[0] + mark));
-    CHECK(put(job.input + mark, "[ZoneTransfer]\r\nZoneId=3\r\n"));
+    CHECK(put(job.input + mark, "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://example.com/private\r\n"));
     r = convert(job);
     CHECK(r.ok && r.files.size() == 1 && get(r.files[0] + mark) == "[ZoneTransfer]\r\nZoneId=3\r\n");
 }

@@ -5,4 +5,4 @@
 // Markdown: CommonMark with the tables, task lists, strikethrough and links of GitHub.
 
 void read_markdown(const std::string& text, DocInput& in);
-std::string write_markdown(const Doc& doc);
+std::string write_markdown(const Doc& doc, const Stop& stop = nullptr, std::vector<std::wstring>* notes = nullptr);

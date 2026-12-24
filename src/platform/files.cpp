@@ -448,10 +448,16 @@ void copy_internet_mark(const std::wstring& from, const std::vector<std::wstring
     Buffer mark;
     if (!read_start(from + name, &mark, 4096) || !mark.size)
         return;
+    // Only the zone. The rest is the address of the download, that can be private.
+    const std::string all(reinterpret_cast<const char*>(mark.data.get()), mark.size);
+    const size_t at = all.find("ZoneId=");
+    if (at == std::string::npos || at + 7 >= all.size() || all[at + 7] < '0' || all[at + 7] > '4')
+        return;
+    const std::string zone = "[ZoneTransfer]\r\nZoneId=" + all.substr(at + 7, 1) + "\r\n";
     for (const std::wstring& to : files) {
         const HANDLE h = CreateFileW(long_path(to + name).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h != INVALID_HANDLE_VALUE) {
-            write_all(h, 0, mark.data.get(), mark.size);
+            write_all(h, 0, reinterpret_cast<const uint8_t*>(zone.data()), zone.size());
             CloseHandle(h);
         }
     }

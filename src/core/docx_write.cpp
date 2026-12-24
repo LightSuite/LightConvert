@@ -15,7 +15,7 @@ static const int kQuoteStyles = 9;
 
 static const char* extension(const std::string& mime)
 {
-    return mime == "image/png" ? "png" : mime == "image/jpeg" ? "jpeg" : mime == "image/gif" ? "gif" : mime == "image/bmp" ? "bmp" : mime == "image/tiff" ? "tiff" : nullptr;
+    return mime == "image/png" ? "png" : mime == "image/jpeg" ? "jpeg" : mime == "image/gif" ? "gif" : mime == "image/bmp" ? "bmp" : nullptr;
 }
 
 bool docx_image(const std::string& mime) { return extension(mime) != nullptr; }
@@ -96,24 +96,21 @@ struct DocxWriter final : InlineSink {
     bool in_link = false, header = false;
     int count[kMaxListLevel + 1] = {}; // as Word will count them
     int ordered_num = 0;
+    size_t steps = 0;
+    bool failed = false; // or cancelled
 
     std::vector<std::wstring>* notes;
 
-    DocxWriter(const Doc& d, ZipWriter& z, std::vector<std::wstring>* n) : doc(d), zip(z), notes(n) {}
-
-    void note(const wchar_t* text)
-    {
-        if (notes && std::find(notes->begin(), notes->end(), text) == notes->end())
-            notes->push_back(text);
-    }
+    DocxWriter(const Doc& d, ZipWriter& z, const Stop& s, std::vector<std::wstring>* n) : doc(d), zip(z), notes(n) { stop = &s; }
 
     bool flush(size_t limit)
     {
-        if (out.size() < limit)
+        failed = failed || (!(++steps & 63) && *stop && (*stop)());
+        if (!failed && out.size() < limit)
             return true;
-        const bool ok = zip.write(out.data(), out.size());
+        failed = failed || !zip.write(out.data(), out.size());
         out.clear();
-        return ok;
+        return !failed;
     }
 
     void open(uint8_t style, const Span& s) override
@@ -130,16 +127,16 @@ struct DocxWriter final : InlineSink {
             // Word does not open a file with one of these in the name of a server.
             const size_t server = target.find("://");
             if (server != std::string::npos && target.substr(server + 3, target.find_first_of("/?#", server + 3) - server - 3).find('%') != std::string::npos) {
-                note(L"Some links have addresses that Word does not accept, and are plain text now");
+                add_note(notes, L"Some links have addresses that Word does not accept, and are plain text now");
                 return;
             }
-            const auto known = links.emplace(target, next_rel);
-            if (known.second) {
+            const int id = remember(links, target, next_rel);
+            if (id == next_rel) {
                 cat(rels, {"<Relationship Id=\"rId", next_rel++, "\" Type=\"" RELS "/hyperlink\" Target=\""});
                 append_xml(rels, target, true);
                 rels += "\" TargetMode=\"External\"/>";
             }
-            cat(out, {"<w:hyperlink r:id=\"rId", known.first->second, "\">"});
+            cat(out, {"<w:hyperlink r:id=\"rId", id, "\">"});
         }
         in_link = true;
     }
@@ -197,6 +194,7 @@ struct DocxWriter final : InlineSink {
 
     void text(const Span& s) override
     {
+        flush(1 << 20); // the next one after the paragraph sees the error
         run_start(s);
         float w = 0, h = 0;
         if (s.image >= 0 && (size_t)s.image < doc.images.size() && docx_image(doc.images[(size_t)s.image].mime) && image_points(doc.images[(size_t)s.image], &w, &h)) {
@@ -229,7 +227,7 @@ struct DocxWriter final : InlineSink {
         if (!ordered_num || count[level] + 1 != number) {
             if (next_num > 2040) {
                 ordered_num = 0;
-                note(L"Word has a limit of about 2000 numbered lists. The numbers of the last ones are plain text");
+                add_note(notes, L"Word has a limit of about 2000 numbered lists. The numbers of the last ones are plain text");
                 return 0;
             }
             const int id = next_num++;
@@ -290,7 +288,7 @@ struct DocxWriter final : InlineSink {
         const Grid g = make_grid(b);
         const std::string indent = std::to_string(360 * (std::min<int>(b.quote, kMaxQuote) + b.level));
         if (g.columns > kColumns || g.rows.size() > kRows)
-            note(L"Word has a limit of 63 columns and 32767 rows, so big tables are in several pieces");
+            add_note(notes, L"Word has a limit of 63 columns and 32767 rows, so big tables are in several pieces");
         for (size_t r0 = 0; r0 < g.rows.size(); r0 += kRows)
             for (size_t c0 = 0; c0 < g.columns; c0 += kColumns) {
                 const size_t c1 = std::min(c0 + kColumns, g.columns), r1 = std::min(r0 + kRows, g.rows.size());
@@ -326,7 +324,7 @@ struct DocxWriter final : InlineSink {
                         if (above || below)
                             out += above ? "<w:vMerge/>" : "<w:vMerge w:val=\"restart\"/>";
                         out += "</w:tcPr><w:p>";
-                        if (cell && !above) {
+                        if (g.at(r, c).first) {
                             if (cell->align) {
                                 out += "<w:pPr>";
                                 align(cell->align);
@@ -363,7 +361,7 @@ struct DocxWriter final : InlineSink {
             if (e == std::string::npos)
                 e = t.size();
             part.spans.clear();
-            add_text(part.spans, t.data() + at, e - at);
+            add_text(part.spans, Piece(t.data() + at, e - at));
             paragraph(part, 0);
             if (!flush(1 << 18))
                 return false;
@@ -375,9 +373,9 @@ struct DocxWriter final : InlineSink {
 
 } // namespace
 
-bool write_docx(const Doc& doc, bool letter, ZipWriter& zip, const std::function<bool()>& stop, std::vector<std::wstring>* notes)
+bool write_docx(const Doc& doc, bool letter, ZipWriter& zip, const Stop& stop, std::vector<std::wstring>* notes)
 {
-    DocxWriter w(doc, zip, notes);
+    DocxWriter w(doc, zip, stop, notes);
     w.page_width = (letter ? 12240 : 11906) / 20.0 - 2 * 56.7;
     std::string s;
     const auto part = [&](const char* name, std::initializer_list<Piece> parts) {
@@ -390,7 +388,7 @@ bool write_docx(const Doc& doc, bool letter, ZipWriter& zip, const std::function
 #define WORD "application/vnd.openxmlformats-officedocument.wordprocessingml."
 #define IMAGE(kind) "<Default Extension=\"" kind "\" ContentType=\"image/" kind "\"/>"
     if (!part("[Content_Types].xml", {"<Types xmlns=\"" OFFICE "package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/>"
-                                      IMAGE("png") IMAGE("jpeg") IMAGE("gif") IMAGE("bmp") IMAGE("tiff")
+                                      IMAGE("png") IMAGE("jpeg") IMAGE("gif") IMAGE("bmp")
                                       "<Override PartName=\"/word/document.xml\" ContentType=\"" WORD "document.main+xml\"/><Override PartName=\"/word/styles.xml\" ContentType=\"" WORD "styles+xml\"/><Override PartName=\"/word/settings.xml\" ContentType=\"" WORD
                                       "settings+xml\"/><Override PartName=\"/word/numbering.xml\" ContentType=\"" WORD "numbering+xml\"/><Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/></Types>"}) ||
         !part("_rels/.rels", {"<Relationships xmlns=\"" OFFICE "package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"" RELS "/officeDocument\" Target=\"word/document.xml\"/><Relationship Id=\"rId2\" Type=\"" OFFICE
@@ -403,12 +401,12 @@ bool write_docx(const Doc& doc, bool letter, ZipWriter& zip, const std::function
     const std::vector<std::string> names = heading_names(doc);
     for (size_t i = 0; i < names.size(); i++)
         if (!names[i].empty())
-            w.headings.emplace(names[i], (int)i);
+            remember(w.headings, names[i], (int)i);
     w.out = kXml;
     w.out += "<w:document " MAIN " xmlns:r=\"" RELS "\" xmlns:wp=\"" OFFICE "drawingml/2006/wordprocessingDrawing\" xmlns:a=\"" OFFICE "drawingml/2006/main\" xmlns:pic=\"" OFFICE "drawingml/2006/picture\"><w:body>";
     for (size_t i = 0; i < doc.blocks.size(); i++) {
         const Block& b = doc.blocks[i];
-        if ((!(i & 255) && stop && stop()) || !w.flush(1 << 18))
+        if (!w.flush(1 << 18))
             return false;
         switch (b.kind) {
         case BlockKind::Rule: w.out += "<w:p><w:pPr><w:pBdr><w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"1\" w:color=\"BFBFBF\"/></w:pBdr></w:pPr></w:p>"; break;

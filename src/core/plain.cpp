@@ -28,7 +28,7 @@ void read_plain(const std::string& text, DocInput& in)
     std::string line;
     size_t count = 0;
     while (p < end) {
-        if (!(++count & 4095) && in.stopped())
+        if (!(++count & 1023) && in.stopped())
             return;
         const char* e = p;
         while (e < end && *e != '\n' && *e != '\r' && *e != '\f')
@@ -138,18 +138,31 @@ static std::vector<std::pair<std::string, size_t>> wrap(const std::string& s, si
     return out;
 }
 
-static void write_table(std::string& out, const std::string& before, const Block& b)
+static void write_table(std::string& out, const std::string& before, const Block& b, const Stop& stop)
 {
     static const size_t kWidest = 48;
     const Grid g = make_grid(b);
     std::vector<size_t> widths(g.columns);
-    for (const auto& row : g.rows)
-        for (size_t c = 0; c < row.size(); c++)
-            if (row[c].first && row[c].cell->colspan < 2 && widths[c] < kWidest)
+    for (const bool wide : {false, true}) // the cells over several columns go last
+        for (size_t r = 0; r < g.rows.size(); r++) {
+            if (!(r & 255) && halt(stop, out.size()))
+                return;
+            const auto& row = g.rows[r];
+            for (size_t c = 0; c < row.size(); c++) {
+                if (!row[c].first || (row[c].cell->colspan > 1) != wide || (!wide && widths[c] >= kWidest))
+                    continue;
+                size_t most = 0, last = c, room = widths[c];
                 for (const auto& l : wrap(inline_plain(row[c].cell->spans), kWidest))
-                    widths[c] = std::max(widths[c], l.second);
+                    most = std::max(most, l.second);
+                while (++last < row.size() && last < c + row[c].cell->colspan)
+                    room += widths[last] + 2;
+                widths[last - 1] += most > room ? most - room : 0;
+            }
+        }
     std::vector<std::vector<std::pair<std::string, size_t>>> cells(g.columns);
     for (size_t r = 0; r < g.rows.size(); r++) {
+        if (!(r & 255) && halt(stop, out.size()))
+            return;
         size_t lines = 1;
         for (size_t c = 0; c < g.columns; c++) {
             cells[c].clear();
@@ -159,7 +172,7 @@ static void write_table(std::string& out, const std::string& before, const Block
             size_t room = widths[c];
             for (size_t k = c + 1; k < g.columns && k < c + cell.cell->colspan; k++)
                 room += widths[k] + 2;
-            cells[c] = wrap(inline_plain(cell.cell->spans), std::max<size_t>(room, 8));
+            cells[c] = wrap(inline_plain(cell.cell->spans), room);
             lines = std::max(lines, cells[c].size());
         }
         for (size_t l = 0; l < lines; l++) {
@@ -187,33 +200,30 @@ static void write_table(std::string& out, const std::string& before, const Block
     }
 }
 
-std::string write_plain(const Doc& doc)
+std::string write_plain(const Doc& doc, const Stop& stop)
 {
+    size_t steps = 0;
     std::string out;
     Nesting nest;
     const auto nothing = [](const Nesting::Level&) {};
-    const auto prefix = [&](size_t count) {
-        std::string s;
-        for (size_t i = 0; i < count; i++)
-            s += nest.levels[i].quote ? "> " : std::string((size_t)nest.levels[i].width, ' ');
-        return s;
-    };
     BlockKind last = BlockKind::PageBreak;
     int last_level = 0;
     for (const Block& b : doc.blocks) {
+        if (!(++steps & 255) && halt(stop, out.size()))
+            return "";
         const bool same = nest.move_to(b, nothing, nothing);
         const bool item = b.kind == BlockKind::ListItem;
         if (last != BlockKind::PageBreak && b.kind != BlockKind::PageBreak && !(item && last == BlockKind::ListItem && (same || b.level > last_level)))
             out += '\n';
         last = b.kind;
         last_level = b.level;
-        std::string first = prefix(nest.levels.size() - same), before = first;
+        std::string first = nest.prefix(nest.levels.size() - same), before = first;
         if (item) {
             std::string marker = b.ordered ? std::to_string(b.number) + ". " : "- ";
             if (same)
                 nest.levels.pop_back();
             nest.levels.push_back({false, b.ordered, b.level, b.number, (int)marker.size(), 0});
-            before = prefix(nest.levels.size());
+            before = nest.prefix(nest.levels.size());
             if (b.check >= 0)
                 marker += b.check ? "[x] " : "[ ] ";
             first += marker;
@@ -221,7 +231,7 @@ std::string write_plain(const Doc& doc)
         switch (b.kind) {
         case BlockKind::Rule: out += first + std::string(40, '-') + "\n"; continue;
         case BlockKind::PageBreak: out += '\f'; continue;
-        case BlockKind::Table: write_table(out, first, b); continue;
+        case BlockKind::Table: write_table(out, first, b, stop); continue;
         case BlockKind::Code: first = before += "    "; break;
         default: break;
         }
@@ -231,6 +241,8 @@ std::string write_plain(const Doc& doc)
         do {
             const char* nl = p < end ? (const char*)memchr(p, '\n', (size_t)(end - p)) : nullptr;
             const char* e = nl ? nl : end;
+            if (!(++steps & 4095))
+                halt(stop, out.size());
             out += first;
             out.append(p, e);
             size_t width = 0;

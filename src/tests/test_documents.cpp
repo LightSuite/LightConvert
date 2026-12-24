@@ -92,6 +92,14 @@ static Doc read_word(const std::string& z)
 }
 
 #define SAME(a, b) do { const std::string got_ = (a), want_ = (b); check(got_ == want_, #a, __FILE__, __LINE__, "\n--- got\n" + got_ + "--- want\n" + want_); } while (0)
+// Text that is left out must leave a note.
+static bool noted(const Doc& d, const wchar_t* what)
+{
+    for (const std::wstring& n : d.notes)
+        if (n.find(what) != std::wstring::npos)
+            return true;
+    return false;
+}
 static std::string md(const std::string& s) { return dump(read_with(read_markdown, s)); }
 static std::string html(const std::string& s) { return dump(read_with(read_html, s)); }
 
@@ -108,6 +116,10 @@ TEST_GROUP(markdown_text)
     SAME(md("![alt *x*](data:image/gif;base64,R0lGODlhAQABAAAAACw=)"), "P {:!alt x}\n");
     SAME(md("![pic](http://a.b/c.png) ![](http://a.b/c.png)"), "P {:pic>http://a.b/c.png} {:c.png>http://a.b/c.png}\n");
     SAME(md("a[^1]\n\n[^1]: note"), "P a{^:[1]}\nP [1] note\n");
+    SAME(md("a[^1]\n\n[^1]: b\n[^2]: c"), "P a{^:[1]}\nP [1] b\nP [2] c\n");
+    SAME(md("&copy 2020 &copy; &#65 [a](http://x.y/?a=1&reg_id=5&copy_b=2) http://x.y/?a&amp;b&lt"), "P &copy 2020 \u00A9 &#65 {:a>http://x.y/?a=1&reg_id=5&copy_b=2} {:http://x.y/?a&b&lt>http://x.y/?a&b&lt}\n");
+    SAME(md("<span style=\"font-weight:bold\">a <span>b</span> c</span> d <b>e</b> f</span>"), "P {b:a b c} d {b:e} f\n");
+    SAME(md("List<Map> H<SUB>2</SUB>O"), "P List<Map> H{,:2}O\n");
 }
 
 TEST_GROUP(markdown_blocks)
@@ -126,6 +138,23 @@ TEST_GROUP(markdown_blocks)
     SAME(md("<div align=center>\n\n# T\n\n</div>\n\n<details><summary>s</summary>\n\nb **c**\n\n</details>"), "H1a1 T\nP {b:s}\nP b {b:c}\n");
     SAME(md("<table><tr><td>a</td>\n\n<td>b</td></tr></table>\n\n<!-- c\n\nd -->\n\nx"), "T /<a><b>\nP x\n");
     SAME(md("a\r\nb\r\rc"), "P a b\nP c\n");
+    SAME(md("<!-- n --> Visible <b>text</b>\n\n<!-- a\nb --> <!-- c --> tail\n\n- <!-- d -->\n- e"), "P Visible {b:text}\nP tail\nL0 \nL0 e\n");
+    const Doc d = read_with(read_markdown, "a|b\n-|-\n1|2||\n3|4|lost");
+    SAME(dump(d), "TH /<a><b>/<1><2>/<3><4>\n");
+    CHECK(noted(d, L"beyond its header") && read_with(read_markdown, "a|b\n-|-\n1|2||").notes.empty());
+}
+
+// What a Doc says after a trip through Markdown.
+static std::string through_markdown(const Doc& d) { return md(write_markdown(d)); }
+
+TEST_GROUP(markdown_writer)
+{
+    SAME(through_markdown(read_with(read_html, "<table><tr><th>op<th>is<tr><td>||<td>logical or<tr><td><code>a\\|b</code><td>\\|<tr><td><code>x|y</code><td>|</table>")), "TH /<op><is>/<||><logical or>/<{c:a\\|b}><\\|>/<{c:x|y}><|>\n");
+    SAME(through_markdown(read_with(read_html, "Name<br><b>X</b><br><i>Y</i>")), "P Name\\n{b:X}\\n{i:Y}\n");
+    SAME(through_markdown(read_with(read_html, "<a href='http://a.b/'>^1</a> &amp;copy")), "P {:^1>http://a.b/} &copy\n");
+    Doc d = read_with(read_markdown, "x");
+    d.blocks[0].spans[0].text = "\t    Indented";
+    SAME(through_markdown(d), "P Indented\n");
 }
 
 TEST_GROUP(html_pages)
@@ -141,6 +170,25 @@ TEST_GROUP(html_pages)
     SAME(html("&eacute;&nbsp;x&amp;y&copy z&#150;&#0; a&b <3 <a href=\"#q\">go</a><h2 id=q>Q 1</h2><a href='#none'>n</a>"), "P \u00E9\u00A0x&y\u00A9 z\u2013\uFFFD a&b <3 {:go>#q-1}\nH2 Q 1\nP n\n");
     SAME(html("<div style='display:none'>no</div><p hidden>no</p><div style='page-break-after:always'>a</div>b"), "P a\nB \nP b\n");
     SAME(html("<p>a</b></i></div>b</p></table><td>c"), "P ab\nP c\n");
+    // What has no end tag must not take the rest of the page.
+    SAME(html("<p>one</p><p hidden>h<p>two</p><div><p hidden>h</div>three"), "P one\nP two\nP three\n");
+    SAME(html("<ul><li>a<li hidden>h<ul><li>i</ul><li>b</ul><p>c"), "L0 a\nL0 b\nP c\n");
+    SAME(html("<table><tr><td>a<td hidden>h<td>b<tr hidden><td>h<tr><td>c<td>d</table>e"), "T /<a><b>/<c><d>\nP e\n");
+    SAME(html("<button>a<p>b</p><div hidden>c<p>d</p><button>e</button><title>f"), "P a\nP b\nP c\nP d\nP f\n");
+    for (const char* s : {"<nav>x</nav>", "<div role=navigation>x</div>", "<button>x</button>", "<select><option>x</select>", "<textarea>x</textarea>", "<p hidden>x</p>"})
+        CHECK_MSG(noted(read_with(read_html, s), L"Menus, buttons"), s);
+    CHECK(read_with(read_html, "<button><img src=x></button><p hidden></p><textarea></textarea>").notes.empty());
+    CHECK(noted(read_with(read_html, "<p dir=rtl>x"), L"right to left") && noted(read_with(read_html, "<a href=#x>x</a>"), L"not headings"));
+    SAME(html("He said <q>hi</q> <q>you</q>"), "P He said \u201Chi\u201D \u201Cyou\u201D\n");
+    SAME(html("&crarr;&rarr &amp &amp;&lt;b&gt;&colon;&apos;&quot;&nbsp;x&yuml&Omega;"), "P \u21B5&rarr & &<b>:'\"\u00A0x\u00FF\u03A9\n");
+    SAME(html("<a b=c<b>x</b>"), "P <a b=c{b:x}\n");
+    // A browser shows several spaces as one, and the rows of a header must stay together.
+    Doc d = read_with(read_markdown, "x");
+    d.blocks[0].spans[0].text = "Name:      John\n  b\tc d";
+    const std::string page = write_html(d);
+    CHECK_MSG(page.find("<p>Name: \u00A0 \u00A0 \u00A0John<br>\n\u00A0 b\u00A0\u00A0\u00A0 c d</p>") != std::string::npos, page);
+    const std::string head = write_html(read_with(read_html, "<table><thead><tr><th rowspan=2>a<th>b<tr><td>c</thead><tr><td>d<td>e</table>"));
+    CHECK_MSG(head.find("<td>c</td></tr>\n</thead>\n<tbody>\n<tr><td>d") != std::string::npos, head);
     CHECK(html_charset((const uint8_t*)"<meta http-equiv=x content='text/html; charset=Shift_JIS'>", 58) == "shift_jis");
 }
 
@@ -193,15 +241,19 @@ TEST_GROUP(plain_text_files)
     const Doc d = read_with(read_plain, "a\r\nb  c\r\n\r\n\td\n\fe");
     SAME(dump(d), "P a\\nb\u00A0 c\nP \u00A0\u00A0\u00A0\u00A0d\nB \nP e\n");
     CHECK(write_plain(d) == "a\r\nb  c\r\n\r\n    d\r\n\fe\r\n");
+    const std::string wide = write_plain(read_with(read_html, "<table><tr><td colspan=2>abcdefgh<td>x<tr><td>1<td>2<td>3</table>"));
+    CHECK_MSG(wide == "abcdefgh  x\r\n1  2      3\r\n", wide);
 }
 
-static std::string word_file(const std::string& body, const std::string& styles = "", const std::string& numbering = "")
+static std::string word_file(const std::string& body, const std::string& styles = "", const std::string& numbering = "", const std::string& relations = "", const std::string& notes = "")
 {
     std::string z;
     ZipWriter w([&](const uint8_t* p, size_t n) { z.append((const char*)p, n); return true; }, [&](uint64_t at, const void* p, size_t n) { z.replace((size_t)at, n, (const char*)p, n); return true; });
     w.add("word/document.xml", "<w:document><w:body>" + body + "</w:body></w:document>", 0);
     w.add("word/styles.xml", "<w:styles>" + styles + "</w:styles>", 0);
     w.add("word/numbering.xml", "<w:numbering>" + numbering + "</w:numbering>", 0);
+    w.add("word/_rels/document.xml.rels", "<Relationships>" + relations + "</Relationships>", 0);
+    w.add("word/other/notes2.xml", "<w:footnotes>" + notes + "</w:footnotes>", 0);
     w.finish();
     return z;
 }
@@ -253,6 +305,52 @@ TEST_GROUP(word_documents)
     CHECK(read_word(zip_doc(d)).blocks.size() == 4);
 }
 
+// What Word shows and the first version of the reader lost.
+TEST_GROUP(word_details)
+{
+    const auto run = [](const std::string& t, const std::string& format = "") { return "<w:r><w:rPr>" + format + "</w:rPr><w:t>" + t + "</w:t></w:r>"; };
+    const auto para = [](const std::string& runs, const std::string& format = "") { return "<w:p><w:pPr>" + format + "</w:pPr>" + runs + "</w:p>"; };
+    const auto item = [&](const char* num, const char* level) { return para(run("x"), std::string("<w:numPr><w:ilvl w:val='") + level + "'/><w:numId w:val='" + num + "'/></w:numPr>"); };
+    const auto field = [](const char* type) { return std::string("<w:r><w:fldChar w:fldCharType='") + type + "'/></w:r>"; };
+    const auto cell = [](const std::string& in, const char* format = "") { return "<w:tc><w:tcPr>" + std::string(format) + "</w:tcPr>" + in + "</w:tc>"; };
+    const auto box = [](const std::string& in) { return "<w:r><w:txbxContent>" + in + "</w:txbxContent></w:r>"; };
+    const std::string styles = "<w:style w:type='character' w:styleId='Hid'><w:name w:val='Hid'/><w:rPr><w:vanish/></w:rPr></w:style><w:style w:type='paragraph' w:styleId='Zip'><w:name w:val='Zip Code'/></w:style>"
+                               "<w:style w:type='paragraph' w:styleId='HX'><w:name w:val='heading !'/></w:style><w:style w:type='paragraph' w:styleId='H9'><w:name w:val='heading 9'/></w:style>"
+                               "<w:style w:type='paragraph' w:styleId='MC'><w:name w:val='My Code'/><w:rPr><w:rFonts w:ascii='Consolas'/></w:rPr></w:style>";
+    const auto level = [](const char* i, const char* format, const char* text) { return std::string("<w:lvl w:ilvl='") + i + "'><w:start w:val='1'/><w:numFmt w:val='" + format + "'/><w:lvlText w:val='" + text + "'/></w:lvl>"; };
+    const std::string numbers = "<w:abstractNum w:abstractNumId='0'>" + level("0", "decimal", "%1.") + level("1", "decimal", "%1.%2") + level("2", "lowerLetter", "(%3)") + level("3", "decimal", "%4)") +
+                                "</w:abstractNum><w:num w:numId='1'><w:abstractNumId w:val='0'/></w:num><w:num w:numId='2'><w:abstractNumId w:val='0'/><w:lvlOverride w:ilvl='0'>" + level("0", "upperRoman", "%1.") + "</w:lvlOverride></w:num>";
+    const auto read = [&](const std::string& body) { return read_word(word_file(body, styles, numbers)); };
+    Doc d = read(para(run("a") + run("HIDDEN", "<w:vanish/>") + run("b", "<w:rStyle w:val='Hid'/><w:vanish w:val='0'/>")));
+    SAME(dump(d), "P ab\n");
+    CHECK(noted(d, L"Hidden text"));
+    SAME(dump(read(item("1", "0") + item("1", "1") + item("1", "2") + item("1", "2") + item("1", "3") + item("1", "0") + item("2", "0"))), "N0#1 x\nP1 1.1 x\nP1 (a) x\nP1 (b) x\nN3#1 x\nN0#2 x\nP III. x\n");
+    SAME(dump(read(para(field("begin") + run("A")) + para(run("B")) + para(run("C")))), "P A\nP B\nP C\n");
+    SAME(dump(read(para(field("begin") + run("no") + field("separate") + run("A") + field("end") + run("B")))), "P AB\n");
+    SAME(dump(read(para("<w:r><w:ruby><w:rt><w:r><w:t>kan</w:t></w:r></w:rt><w:rubyBase>" + run("K") + "</w:rubyBase></w:ruby></w:r>" + run("a") + "<w:r><w:ptab/></w:r>" + run("b\nc")))), "P K(kan)a\tb c\n");
+    d = read(para("<w:r><w:sym w:font='Symbol' w:char='F022'/><w:sym w:font='Symbol' w:char='F0B6'/><w:sym w:font='Symbol' w:char='F0CE'/><w:sym w:font='Symbol' w:char='F04A'/><w:sym w:font='Symbol' w:char='F061'/><w:sym w:font='Symbol' w:char='F0FE'/></w:r>"));
+    SAME(dump(d), "P \u2200\u2202\u2208\u03D1\u03B1\u23AD\n");
+    CHECK(d.notes.empty() && noted(read(para("<w:r><w:sym w:font='Wingdings 2' w:char='F0FC'/></w:r>")), L"Wingdings"));
+    CHECK(noted(read(para(run("x"), "<w:bidi/>")), L"right to left"));
+    SAME(dump(read(para(run("a"), "<w:pStyle w:val='Zip'/>") + para(run("b"), "<w:pStyle w:val='HX'/>") + para(run("c"), "<w:pStyle w:val='H9'/>") + para(run("d"), "<w:pStyle w:val='MC'/>"))), "P a\nP b\nH6 c\nC d\n");
+    // Tables and text boxes, each inside of the other.
+    SAME(dump(read(para(run("a") + box("<w:tbl><w:tr>" + cell(para(run("1"))) + cell(para(run("2"))) + "</w:tr></w:tbl>") + run("b")))), "P ab\nT /<1><2>\n");
+    SAME(dump(read("<w:tbl><w:tr>" + cell(para(run("1") + box(para(run("in"))))) + cell(para(run("2"))) + "</w:tr></w:tbl>" + para(run("after")))), "T /<1><2>\nP in\nP after\n");
+    CHECK(noted(read("<w:tbl><w:tr>" + cell(para(run("1")), "<w:vMerge w:val='restart'/>") + cell(para("")) + "</w:tr><w:tr>" + cell(para(run("2")), "<w:vMerge/>") + cell(para("")) + "</w:tr></w:tbl>"), L"Hidden text"));
+    // Parts with other names, found by their relation.
+    d = read_word(word_file(para(run("a") + "<w:r><w:footnoteReference w:id='1'/></w:r>"), styles, numbers, "<Relationship Id='x' Type='http://x/footnotes' Target='./a/../other/notes2.xml'/>", "<w:footnote w:id='1'>" + para(run("note")) + "</w:footnote>"));
+    CHECK(noted(d, L"Footnotes are at the end") && dump(d).find("[1] note") != std::string::npos);
+    CHECK(!noted(read(para("<w:r><w:footnoteReference w:id='1'/></w:r>")), L"Footnotes are at the end"));
+    // The end of a note that never started does not take the document.
+    SAME(dump(read_word(word_file(para(run("a") + "<w:r><w:footnoteReference w:id='1'/></w:r>") + para(run("b")), styles, numbers, "<Relationship Id='x' Type='http://x/footnotes' Target='other/notes2.xml'/>", "<w:footnot w:id='1'>" + para(run("note")) + "</w:footnote></w:footnote>"))), "P a{^:[1]}\nP b\n");
+
+    // A cell that others cut is written once.
+    d = read_with(read_html, "<table><tr><td>a<td rowspan=3>b<td>c<tr><td colspan=3>d<tr><td>e<td>f</table>");
+    const std::string back = dump(read_word(zip_doc(d)));
+    CHECK_MSG(back.find("<d>") == back.rfind("<d>") && back.find("d>") != std::string::npos, back);
+    CHECK(!docx_image("image/tiff") && docx_image("image/png"));
+}
+
 static double seconds()
 {
     LARGE_INTEGER f, t;
@@ -277,6 +375,107 @@ TEST_GROUP(hostile_documents)
             const double took = seconds() - start;
             CHECK_MSG(took < 1.5 && made < 200000000, p + std::string(" ") + std::to_string(took) + " s " + std::to_string(made));
         }
+    }
+}
+
+static std::string many(const std::string& s, size_t n)
+{
+    std::string out;
+    out.reserve(s.size() * n);
+    while (n--)
+        out += s;
+    return out;
+}
+
+static size_t text_size(const Doc& d)
+{
+    size_t n = 0;
+    const auto add = [&](const std::vector<Span>& spans) {
+        for (const Span& s : spans)
+            n += s.text.size() + s.link.size();
+    };
+    for (const Block& b : d.blocks) {
+        add(b.spans);
+        for (const auto& row : b.rows)
+            for (const TableCell& c : row)
+                add(c.spans);
+    }
+    return n;
+}
+
+// Small files that ask for too much, and work that must end when the user cancels.
+TEST_GROUP(limits_of_documents)
+{
+    const double start = seconds();
+    const std::string big(1000000, 'y');
+    Doc d = read_with(read_markdown, "[a]: http://x/" + big + "\n\n" + many("[a] b ", 3000));
+    CHECK(text_size(d) < 80000000 && noted(d, L"Long addresses") && plain_text(d.blocks[0].spans).size() == 12000 - 1);
+    d = read_with(read_html, "<a href='http://x/" + big + "'>" + many("<b>x</b>y", 3000));
+    CHECK(text_size(d) < 80000000 && noted(d, L"Long addresses"));
+    const std::string image = "<w:r><w:drawing><wp:docPr descr='" + big + "'/>" + many("<a:blip r:embed='I'/>", 3000) + "</w:drawing></w:r>";
+    d = read_word(word_file("<w:p>" + image + many("<w:hyperlink r:id='L'><w:r><w:t>a</w:t></w:r></w:hyperlink><w:r><w:t>b</w:t></w:r>", 3000) + "</w:p>", "", "",
+                            "<Relationship Id='L' Type='x/hyperlink' Target='http://x/" + big + "' TargetMode='External'/><Relationship Id='I' Type='x/image' Target='" + many("a/../", 100000) + "x.png'/>"));
+    CHECK(text_size(d) < 80000000 && noted(d, L"Long addresses"));
+    // Addresses that are not long, but are many.
+    d = read_with(read_html, "<a href='http://x/" + std::string(80, 'z') + "'>" + many("<b>x</b>y", 400000));
+    CHECK(text_size(d) < 90000000 && noted(d, L"Long addresses"));
+    // A paragraph with too many pieces to read the result again.
+    d = read_with(read_markdown, many("a **b** *c* ", 26000));
+    CHECK(write_markdown(d).find("a <strong>b</strong> <em>c</em> a ") == 0);
+    SAME(dump(read_with(read_markdown, write_markdown(d))), dump(d));
+    // An image that is used many times is in the page only while it fits.
+    d = Doc();
+    d.images.resize(1);
+    d.images[0].mime = "image/png";
+    d.images[0].data.resize(30u << 20);
+    d.blocks.resize(1);
+    d.blocks[0].spans.resize(9);
+    for (Span& s : d.blocks[0].spans)
+        s.image = 0;
+    std::vector<std::wstring> notes;
+    CHECK(write_html(d, nullptr, &notes).size() < 360000000 && notes.size() == 1);
+
+    // A table that is almost empty stays as text, with nothing lost.
+    d = read_with(read_html, "<table><tr>" + many("<td colspan=1000>a", 4) + "<td rowspan=65534>z" + many("<tr>", 65533) + "<tr><td>end</table>");
+    SAME(dump(d), "P a  a  a  a  z\nP end\n");
+    CHECK(noted(d, L"too many empty cells"));
+    d = read_with(read_markdown, many("a|", 4000) + "\n" + many("-|", 4000) + "\n" + many("x\n", 5000));
+    CHECK(d.blocks.size() == 5001 && write_markdown(d).size() < 100000);
+    d = read_with(read_html, many("<table><tr><td colspan=1000>a<td rowspan=2>b" + many("<tr>", 900) + "<tr><td>c</table>", 20));
+    CHECK(d.blocks.size() > 20 && write_plain(d).size() < 100000000);
+    // With no room left, each table with a merged cell is text, and they keep their order.
+    d = read_with(read_html, "<table><tr>" + many("<td colspan=999>a", 4) + many("<tr>", 999) + "<tr><td>b</table>" + many("<table><tr><td colspan=99>c<td rowspan=99>d<tr><td>e</table>f", 30000));
+    CHECK(d.blocks.size() > 60000 && plain_text(d.blocks.back().spans) == "f" && plain_text(d.blocks[d.blocks.size() - 2].spans) == "e");
+
+    for (const std::string& s : {"a\n=" + std::string(400000, ' ') + "x", "a\n=" + std::string(400000, ' ') + "\nz", many("<a/b=", 100000), "<table>\n" + many("\n", 200000) + "<tr><td>x</table>", many("<button>", 50000), many("<p hidden>", 50000), many("&zzzz;", 200000), many("<b> </b>", 50000)})
+        for (const Reader read : {(Reader)read_markdown, (Reader)read_html})
+            read_with(read, s);
+    CHECK_MSG(seconds() - start < 6, std::to_string(seconds() - start));
+
+    // One paragraph, one table and one element, stopped at the second question.
+    const std::string styled = many("word *it* `c` [a](b) ", 100000), rows = many("<tr><td>a<td>b", 20000);
+    int asked = 0;
+    const Stop stop = [&asked] { return ++asked > 1; };
+    const auto cancelled = [&](Reader read, const std::string& text) {
+        Doc part;
+        DocInput in(part);
+        in.stop = stop;
+        asked = 0;
+        read(text, in);
+        return text_size(part);
+    };
+    CHECK(cancelled(read_markdown, styled) < 1000000 && cancelled(read_html, "<table>" + rows) < 20000 && cancelled(read_html, "<p>" + many("&zzzz;", 200000)) < 900000);
+    for (const Doc& whole : {read_with(read_markdown, styled), read_with(read_html, "<table>" + rows + "</table>")}) {
+        asked = 0;
+        CHECK(write_html(whole, stop).size() < 1000000);
+        asked = 0;
+        CHECK(write_markdown(whole, stop).size() < 1000000);
+        asked = 0;
+        CHECK(write_plain(whole, stop).size() < 3000000);
+        asked = 0;
+        size_t made = 0;
+        ZipWriter w([&](const uint8_t*, size_t n) { made += n; return true; }, [](uint64_t, const void*, size_t) { return true; });
+        CHECK(!write_docx(whole, false, w, stop) && made < 100000);
     }
 }
 
@@ -372,4 +571,37 @@ TEST_GROUP(document_files)
     CHECK(r.ok && read_file(r.files[0], &data, &error) && !memcmp(data.data.get(), "\u6771\u4EAC", 6));
     job.to = Fmt::Xlsx;
     CHECK(convert(job).error.find(L"no tables") != std::wstring::npos);
+
+    // One bad byte does not change the others, but a page can also say something that is not true.
+    const auto written = [&](const char* page, Fmt to) {
+        put_file(in + L"\\t.html", page);
+        Job j = job;
+        j.input = in + L"\\t.html";
+        j.to = to;
+        const Result w = convert(j);
+        CHECK_MSG(w.ok && w.files.size() == 1, narrow(w.error));
+        std::string text;
+        if (w.ok && read_file(w.files[0], &data, &error))
+            text.assign((const char*)data.data.get(), data.size);
+        for (const std::wstring& f : w.files)
+            DeleteFileW(f.c_str());
+        DeleteFileW(j.input.c_str());
+        return text;
+    };
+    CHECK(written("<meta charset=utf-8><p>se\u00F1or ma\u00F1ana \xE9 fin", Fmt::Txt) == "se\u00F1or ma\u00F1ana \uFFFD fin\r\n");
+    CHECK(written("<meta charset=utf-8><p>se\xF1or \xE9", Fmt::Txt) == "se\u00F1or \u00E9\r\n");
+
+    // Tables, with their merged cells and without changing any value.
+    static const char page[] = "<p>x</p><table><tr><th>Id</th><th>City</th><th>Sum</th></tr><tr><td>007</td><td rowspan=2>Gda\u0144sk, \"X\"</td><td>12.50</td></tr><tr><td>12345678901234567</td><td>=1+1</td></tr></table>";
+    std::string s = written(page, Fmt::Csv);
+    CHECK_MSG(s.find("Id,City,Sum\r\n007,\"Gda\u0144sk, \"\"X\"\"\",12.50\r\n12345678901234567,,=1+1\r\n") != std::string::npos, s);
+    s = written(page, Fmt::Tsv);
+    CHECK_MSG(s.find("Id\tCity\tSum\r\n007\t") != std::string::npos, s);
+    s = written(page, Fmt::Json);
+    CHECK_MSG(s.find("\"007\"") != std::string::npos && s.find("\"12345678901234567\"") != std::string::npos && s.find("\"City\"") != std::string::npos, s);
+    s = written(page, Fmt::Xlsx);
+    ZipReader z;
+    std::string xml;
+    CHECK(z.open(s.data(), s.size()) == ZipStatus::Ok && z.extract(*z.find("xl/worksheets/sheet1.xml"), &xml, 1 << 20) == ZipStatus::Ok);
+    CHECK_MSG(xml.find("<f>") == std::string::npos && xml.find("12.5") != std::string::npos, xml);
 }
