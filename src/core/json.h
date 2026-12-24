@@ -16,6 +16,9 @@
 // False with a reason that has the line of the error.
 bool read_json(Table& table, std::string text, bool lines, const TableStep& step, std::wstring* error);
 
+// From JSON to NDJSON or back. Each value stays as it was, without the spaces.
+bool rewrite_json(std::string text, bool lines, bool to_lines, const ByteSink& out, const TableStep& step, std::wstring* error);
+
 // Rows as objects, or as lists when the sheet has no header. Several sheets give an object with
 // a list for each one, except with lines. columns has the plan of each sheet.
 bool write_json(const Table& table, const std::vector<std::vector<Column>>& columns, bool lines, const ByteSink& out, const TableStep& step);

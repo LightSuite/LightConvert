@@ -23,8 +23,9 @@ bool looks_like_text(const uint8_t* data, size_t size);
 // start of a file, so a character split at the end is not an error.
 Encoding detect_encoding(const uint8_t* data, size_t size, bool cut = false);
 
-// Any supported encoding to UTF-8, without byte order mark. used tells which one it was.
-std::string decode_text(const uint8_t* data, size_t size, Encoding encoding = Encoding::Auto, Encoding* used = nullptr, bool cut = false);
+// Any supported encoding to UTF-8, without byte order mark. used tells which one it was, and
+// damaged if something was not valid and became U+FFFD.
+std::string decode_text(const uint8_t* data, size_t size, Encoding encoding = Encoding::Auto, Encoding* used = nullptr, bool cut = false, bool* damaged = nullptr);
 
 // Escapes for HTML and XML. attribute also escapes quotes.
 void append_xml(std::string& out, const char* s, size_t n, bool attribute = false);

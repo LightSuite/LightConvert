@@ -1,4 +1,4 @@
-#include <new>
+#include <algorithm>
 
 #include "csv.h"
 #include "document_io.h"
@@ -50,12 +50,26 @@ Result engine_table(const Job& job)
         Buffer data;
         if (!read_file(job.input, &data, &result.error))
             return result;
-        std::string text = decode_text(data.data.get(), data.size, job.options.encoding);
+        bool damaged = false;
+        std::string text = decode_text(data.data.get(), data.size, job.options.encoding, nullptr, false, &damaged);
         data = Buffer();
-        if (job.from == Fmt::Json || job.from == Fmt::Ndjson)
+        if (damaged)
+            table.notes.push_back(kDamagedText);
+        const bool json = one_of(job.from, {Fmt::Json, Fmt::Ndjson});
+        if (json && one_of(job.to, {Fmt::Json, Fmt::Ndjson})) {
+            OutputFile file;
+            if (!file.open(job, &result.error))
+                return result;
+            // A write that failed says why in commit().
+            if (rewrite_json(std::move(text), job.from == Fmt::Ndjson, job.to == Fmt::Ndjson, [&file](const uint8_t* d, size_t n) { return file.write(d, n); }, part_of(job, 0, 1), &result.error) || !file.write("", 0))
+                file.commit(&result);
+            result.notes = std::move(table.notes);
+            return result;
+        }
+        if (json)
             ok = read_json(table, std::move(text), job.from == Fmt::Ndjson, step, &result.error);
         else
-            ok = read_csv(table, std::move(text), job.options.delimiter, job.from == Fmt::Tsv, step);
+            ok = read_csv(table, std::move(text), job.options.delimiter, job.from == Fmt::Tsv, step, &result.error);
     }
     if (!ok)
         return result;
@@ -65,10 +79,16 @@ Result engine_table(const Job& job)
 
 // ---- Output ----
 
-static bool same_name(const std::string& a, const std::string& b)
+// The key that Windows uses to sort a name, without looking at case.
+static std::string fold_name(const std::string& name)
 {
-    const std::wstring x = widen(a), y = widen(b);
-    return CompareStringEx(LOCALE_NAME_INVARIANT, NORM_IGNORECASE | NORM_LINGUISTIC_CASING, x.data(), (int)x.size(), y.data(), (int)y.size(), nullptr, nullptr, 0) == CSTR_EQUAL;
+    const std::wstring s = widen(name);
+    const DWORD how = LCMAP_SORTKEY | NORM_IGNORECASE | NORM_LINGUISTIC_CASING;
+    const int size = LCMapStringEx(LOCALE_NAME_INVARIANT, how, s.data(), (int)s.size(), nullptr, 0, nullptr, nullptr, 0);
+    std::string key((size_t)size, 0);
+    if (size)
+        LCMapStringEx(LOCALE_NAME_INVARIANT, how, s.data(), (int)s.size(), (LPWSTR)&key[0], size, nullptr, nullptr, 0);
+    return key;
 }
 
 static std::wstring name_for_file(const std::string& name)
@@ -120,9 +140,7 @@ void save_table(const Job& job, Table& table, Result* result)
 {
     result->ok = false;
     const TableStep step = part_of(job, 0.45, 1);
-    for (size_t i = table.sheets.size(); i--;)
-        if (!table.sheets[i].columns())
-            table.sheets.erase(table.sheets.begin() + (ptrdiff_t)i);
+    table.sheets.erase(std::remove_if(table.sheets.begin(), table.sheets.end(), [](const Sheet& s) { return !s.columns(); }), table.sheets.end());
     if (table.sheets.empty()) {
         result->error = L"The file has no data";
         return;
@@ -144,11 +162,15 @@ void save_table(const Job& job, Table& table, Result* result)
             find |= kFindNumbers;
         if (job.options.detect_types && job.to == Fmt::Xlsx)
             find |= kFindDates;
-        plans.push_back(plan_columns(s, find, job.options.date_order == DateOrder::Mdy, job.to == Fmt::Xlsx || json ? &notes : nullptr));
+        if (job.options.date_order != DateOrder::Mdy)
+            find |= kDayFirst;
+        if (job.options.date_order != DateOrder::Dmy)
+            find |= kMonthFirst;
+        plans.push_back(plan_columns(s, find, job.to == Fmt::Xlsx || json ? &notes : nullptr));
         // A cell in a far corner makes a sheet with millions of cells that are not there.
         const size_t all = s.rows() * plans.back().size();
         if (too_sparse(all, s.cells.size()) && job.to != Fmt::Xlsx) {
-            result->error = L"The cells of this table are too far from each other for this format. Convert it to XLSX";
+            result->error = job.from == Fmt::Xlsx ? L"The cells of this workbook are too far from each other: some are in far rows or columns. Delete them in Excel and try again" : L"The cells of this table are too far from each other for this format. Convert it to XLSX";
             return;
         }
         cells += all;
@@ -176,14 +198,14 @@ void save_table(const Job& job, Table& table, Result* result)
     if (one_sheet) {
         OutputSet set(job);
         std::vector<Sheet> sheets = std::move(table.sheets);
-        std::vector<std::string> used;
+        UniqueNames names(80, fold_name);
         bool formulas = false;
         for (size_t i = 0; i < sheets.size(); i++) {
             const TableStep each = part_of(job, 0.45 + 0.55 * (double)i / (double)sheets.size(), 0.45 + 0.55 * (double)(i + 1) / (double)sheets.size());
             std::wstring path;
             OutputFile file;
             Result one;
-            const std::wstring suffix = sheets.size() > 1 ? widen(unique_name(narrow(name_for_file(sheets[i].name)), 80, &used, same_name)) : L"";
+            const std::wstring suffix = sheets.size() > 1 ? widen(names.add(narrow(name_for_file(sheets[i].name)))) : L"";
             if (!set.next(suffix, &path, &result->error) || !file.open(file_folder(path), file_stem(path), format_info(job.to).ext, &result->error))
                 return;
             const ByteSink out = [&file](const uint8_t* d, size_t n) { return file.write(d, n); };
@@ -218,7 +240,7 @@ void save_table(const Job& job, Table& table, Result* result)
     bool ok = false, joined = false;
     switch (job.to) {
     case Fmt::Xlsx:
-        ok = write_xlsx(table, plans, out, [&file](uint64_t at, const void* d, size_t n) { return file.write_at(at, d, n); }, same_name, step, &notes);
+        ok = write_xlsx(table, plans, out, [&file](uint64_t at, const void* d, size_t n) { return file.write_at(at, d, n); }, fold_name, step, &notes);
         break;
     case Fmt::Json: ok = write_json(table, plans, false, out, step); break;
     case Fmt::Html: ok = write_table_html(table, plans, stem, out, step); break;

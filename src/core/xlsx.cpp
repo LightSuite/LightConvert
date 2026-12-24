@@ -1,5 +1,6 @@
 #include "xlsx.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -158,25 +159,26 @@ static std::string column_letters(size_t i)
     return s;
 }
 
-static std::string sheet_name(const std::string& name, std::vector<std::string>* used, SameName same)
+static std::string sheet_name(const std::string& name, UniqueNames* names, FoldName fold)
 {
     std::string s;
-    for (const char c : name)
+    for (size_t i = 0; i < name.size(); i++) {
+        const char c = name[i];
         s += (uint8_t)c < 32 || strchr("[]:*?/\\", c) ? '_' : c;
+        // Excel does not open a workbook with U+FFFE or U+FFFF in a name.
+        if (s.size() > 2 && (uint8_t)c >= 0xBE && !s.compare(s.size() - 3, 2, "\xEF\xBF"))
+            s.replace(s.size() - 3, 3, "_");
+    }
     while (!s.empty() && (s.front() == '\'' || s.front() == ' '))
         s.erase(0, 1);
+    s.resize(fitting(s.data(), s.size(), 31));
     while (!s.empty() && s.back() == '\'')
         s.pop_back();
     if (s.empty())
         s = "Sheet1";
-    if (same(s, "History")) // Excel has it for itself
+    if (fold(s) == fold("History")) // Excel has it for itself
         s += '_';
-    s = unique_name(s, 31, used, same);
-    if (s.back() == '\'') { // the cut left one at the end
-        s.back() = '_';
-        s = unique_name(s, 31, used, same);
-    }
-    return s;
+    return names->add(s);
 }
 
 static void append_int(std::string& b, size_t v)
@@ -222,44 +224,34 @@ static void append_text(std::string& b, const char* s, size_t n, const bool (&sp
     b.append(from, end);
 }
 
-// Bytes of the longest start with no more than kMostText UTF-16 units.
-static size_t fitting(const Cell& c)
-{
-    if (c.size <= kMostText)
-        return c.size;
-    const char *p = c.data, *end = p + c.size;
-    for (size_t units = 0; p < end;) {
-        const char* before = p;
-        units += next_utf8(p, end) >= 0x10000 ? 2 : 1;
-        if (units > kMostText)
-            return (size_t)(before - c.data);
-    }
-    return c.size;
-}
-
-// JSON has numbers that the other formats do not. One goes as a number if Excel keeps it.
+// JSON has numbers that the other formats do not. One goes as a number if Excel keeps its digits.
 static bool number_for_excel(const Cell& c)
 {
-    size_t digits = 0;
-    bool whole = true, first = true;
-    for (size_t i = 0; i < c.size; i++) {
-        const char ch = c.data[i];
-        if (digit(ch)) {
-            first = first && ch == '0';
-            digits += !first;
-        } else if (ch == 'e' || ch == 'E') {
-            whole = false;
-            break;
-        } else {
-            whole = whole && ch != '.';
-        }
+    std::string digits;
+    bool whole = true;
+    for (size_t i = 0; i < c.size && (c.data[i] | 0x20) != 'e'; i++) {
+        whole = whole && c.data[i] != '.';
+        if (digit(c.data[i]) && (c.data[i] != '0' || !digits.empty()))
+            digits += c.data[i];
     }
-    if (c.size > 40 || digits > (whole ? 15u : 17u))
-        return false;
-    char *end = nullptr;
+    char* end = nullptr;
     const std::string s = c.str();
     const double v = strtod(s.c_str(), &end);
-    return c.size && !*end && std::isfinite(v) && std::fabs(v) < 9.99e307 && (v == 0 || std::fabs(v) > 2.3e-308);
+    if (!c.size || c.size > 40 || *end || digits.size() > (whole ? 15u : 17u))
+        return false;
+    if (digits.empty())
+        return true; // zero
+    if (!(std::fabs(v) > 2.3e-308 && std::fabs(v) < 9.99e307))
+        return false;
+    if (digits.size() <= 15)
+        return true;
+    // Programs write 16 or 17 digits so the same binary number comes back. Others lose the last ones.
+    char b[40];
+    snprintf(b, sizeof b, "%.*e", (int)digits.size() - 1, v);
+    size_t same = 0;
+    for (const char* p = b; *p != 'e'; p++)
+        same += digit(*p) && same < digits.size() && *p == digits[same];
+    return same == digits.size();
 }
 
 namespace {
@@ -306,9 +298,9 @@ public:
         b += "</cols><sheetData>";
         size_t out_row = 0;
         if (again)
-            row(s, 0, ++out_row, columns, letters);
+            row(s, 0, ++out_row, columns, letters, false);
         for (size_t r = part.from; r < part.to; r++) {
-            row(s, r, ++out_row, columns, letters);
+            row(s, r, ++out_row, columns, letters, r + 1 == part.to);
             if (b.size() > 100000) {
                 if (!zip_.write(b.data(), b.size()) || !step(r - part.from))
                     return false;
@@ -355,13 +347,15 @@ private:
         return s;
     }
 
-    void row(const Sheet& s, size_t r, size_t number, const std::vector<Column>& columns, const std::vector<std::string>& letters)
+    // The last cell of the last row is always there, so the empty rows and columns before it are
+    // not lost when the file is read again. The reader only trusts a cell without value or style.
+    void row(const Sheet& s, size_t r, size_t number, const std::vector<Column>& columns, const std::vector<std::string>& letters, bool last)
     {
         const Cell* cells = s.row(r);
         size_t n = s.row_size(r);
         while (n && !cells[n - 1].size)
             n--;
-        if (!n)
+        if (!n && !last)
             return;
         if (n > letters.size()) {
             note(L"Excel has room for 16,384 columns: the rest were left out");
@@ -384,6 +378,8 @@ private:
             b += '"';
             value(c, columns[i], i, head);
         }
+        if (last && n < letters.size())
+            add_format(b, "<c r=\"%s%s\"/>", letters.back().c_str(), row_.c_str());
         b += "</row>";
     }
 
@@ -450,7 +446,7 @@ private:
     {
         if (c.type == CellType::Number)
             note(L"Excel keeps 15 digits of a number, so the longer ones are text");
-        const size_t n = fitting(c);
+        const size_t n = fitting(c.data, c.size, kMostText);
         if (n < c.size)
             note(L"Excel has room for 32,767 characters in a cell: the longer texts were cut");
         const char* s = c.data;
@@ -475,10 +471,10 @@ private:
 };
 }
 
-bool write_xlsx(const Table& table, const std::vector<std::vector<Column>>& columns, const ByteSink& out, const ZipWriter::Patch& patch, SameName same, const TableStep& step, std::vector<std::wstring>* notes)
+bool write_xlsx(const Table& table, const std::vector<std::vector<Column>>& columns, const ByteSink& out, const ZipWriter::Patch& patch, FoldName fold, const TableStep& step, std::vector<std::wstring>* notes)
 {
     std::vector<Part> parts;
-    std::vector<std::string> used;
+    UniqueNames names(31, fold);
     double total = 1, done = 0;
     for (size_t t = 0; t < table.sheets.size(); t++) {
         const Sheet& s = table.sheets[t];
@@ -488,7 +484,9 @@ bool write_xlsx(const Table& table, const std::vector<std::vector<Column>>& colu
             const size_t to = s.rows() - from > most ? from + most : s.rows();
             if (from)
                 notes->push_back(L"Excel has room for 1,048,576 rows in a sheet: the rest are in the next sheets");
-            parts.push_back({t, from, to, sheet_name(s.name, &used, same)});
+            if (!step(0))
+                return false;
+            parts.push_back({t, from, to, sheet_name(s.name, &names, fold)});
             from = to ? to : 1;
         }
     }
@@ -569,10 +567,33 @@ static std::string render(const char* f, size_t n, const Moment& m)
 namespace {
 struct Format {
     Shows shows = Shows::Number;
-    int decimals = 0;    // least that it shows, for "0.00"
+    int decimals = 0;    // least that it shows, for "0.00" and "0.00%"
+    size_t zeros = 0;    // digits of a code like "00000"
     bool comma = false;
+    bool percent = false;
+    bool unit = false;   // "$" or "kg", that a number does not have
     std::string look;    // of a date with a mark
 };
+
+// The formats of the workbook. Many cells share few of them.
+struct Formats {
+    std::vector<Format> list;
+    std::vector<uint32_t> cells; // which one each style has
+};
+
+// What the result does not have, for the notes.
+const unsigned kMerged = 1, kHidden = 2, kNoResult = 4, kFormula = 8, kLinks = 16, kFraction = 32, kUnit = 64, kComments = 128, kPictures = 256, kCharts = 512;
+const wchar_t* const kLost[] = {
+    L"Merged cells: the value is only in the first one",
+    L"The hidden rows and columns are also in the result",
+    L"Some formulas have no saved result, so their cells are empty. Open the workbook in Excel and save it to calculate them",
+    L"The formulas became their results",
+    L"The addresses of the links were left out",
+    L"The fractions of a second were rounded",
+    L"Some numbers had a symbol or a unit, like $ or kg, that was left out",
+    L"The comments were left out",
+    L"Images, charts and shapes were left out",
+    L"The sheets with only a chart were left out"};
 
 // Cuts XML that arrives in pieces into tags and texts, without copies. It is made for the big
 // files of a workbook; XmlReader is easier to use for the rest.
@@ -617,7 +638,8 @@ public:
             p = next;
         }
         b_.erase(0, (size_t)(p - b_.data()));
-        return b_.size() < (64u << 20);
+        // Real tags and texts are far from this, and a piece without end is read again each time.
+        return b_.size() < (1u << 20);
     }
 
 private:
@@ -666,6 +688,15 @@ bool attribute(const char* p, const char* end, char name, const char** value, si
         p = close + 1;
     }
     return false;
+}
+
+bool is_hidden(const char* p, const char* end)
+{
+    if (!memchr(p, 'h', (size_t)(end - p)))
+        return false;
+    const std::string s(p, end);
+    const size_t at = s.find("hidden=");
+    return at != std::string::npos && at + 8 < s.size() && (s[at + 8] == '1' || s[at + 8] == 't');
 }
 
 // Text with entities and with the escapes of Excel, added to the end.
@@ -788,10 +819,10 @@ struct SheetReader {
     Table& table;
     Sheet& sheet;
     const std::vector<Cell>& strings;
-    const std::vector<Format>& formats;
+    const Formats& formats;
     const bool shift_1904, as_shown;
     const wchar_t* error = nullptr;
-    bool merged = false, hidden = false, no_value = false;
+    unsigned lost = 0;
 
     std::vector<Cell> row;
     size_t row_number = 0; // of the row that is open, from 1
@@ -800,10 +831,12 @@ struct SheetReader {
     std::string value;
     char type = 'n';
     size_t style = 0;
-    bool in_data = false, in_value = false, inside = false, has_value = false, formula = false;
+    bool in_data = false, in_value = false, has_value = false, formula = false;
+    bool bare = false;     // the cell has nothing, not even a style
+    bool numbered = false; // the row says its number
     int phonetic = 0;
 
-    SheetReader(Table& t, Sheet& s, const std::vector<Cell>& shared, const std::vector<Format>& f, bool from_1904, bool shown) : table(t), sheet(s), strings(shared), formats(f), shift_1904(from_1904), as_shown(shown) {}
+    SheetReader(Table& t, Sheet& s, const std::vector<Cell>& shared, const Formats& f, bool from_1904, bool shown) : table(t), sheet(s), strings(shared), formats(f), shift_1904(from_1904), as_shown(shown) {}
 
     static size_t number(const char* p, size_t n)
     {
@@ -819,7 +852,7 @@ struct SheetReader {
         size_t size;
         if (!in_data) {
             in_data = same(name, n, "sheetData");
-            merged |= same(name, n, "mergeCell");
+            lost |= same(name, n, "mergeCell") ? kMerged : same(name, n, "hyperlink") ? kLinks : same(name, n, "col") && is_hidden(a, a_end) ? kHidden : 0;
             return true;
         }
         if (n == 1 && *name == 'c') {
@@ -827,23 +860,32 @@ struct SheetReader {
             style = 0;
             value.clear();
             has_value = formula = false;
+            bare = true;
             if (attribute(a, a_end, 'r', &v, &size)) {
                 size_t i = 0, c = 0;
                 for (; i < size && i < 4 && (v[i] | 0x20) >= 'a' && (v[i] | 0x20) <= 'z'; i++)
                     c = c * 26 + (size_t)((v[i] | 0x20) - 'a' + 1);
                 if (c)
                     column = c - 1;
+                const size_t r = numbered ? 0 : number(v + i, size - i);
+                row_number = r > row_number ? r : row_number;
+                numbered = true;
             }
-            if (attribute(a, a_end, 't', &v, &size))
+            if (attribute(a, a_end, 't', &v, &size)) {
+                bare = false;
                 type = same(v, size, "str") ? 'x' : same(v, size, "inlineStr") ? 'i' : size == 1 ? *v : 'n';
-            if (attribute(a, a_end, 's', &v, &size))
+            }
+            if (attribute(a, a_end, 's', &v, &size)) {
+                bare = false;
                 style = number(v, size);
+            }
         } else if (n == 1 && *name == 'v') {
             in_value = has_value = true;
         } else if (n == 1 && *name == 't') {
             in_value = has_value = type == 'i' && !phonetic;
         } else if (n == 1 && *name == 'f') {
             formula = true;
+            lost |= kFormula;
         } else if (same(name, n, "rPh")) {
             phonetic++;
         } else if (same(name, n, "row")) {
@@ -851,7 +893,8 @@ struct SheetReader {
             column = 0;
             const size_t r = attribute(a, a_end, 'r', &v, &size) ? number(v, size) : 0;
             row_number = r > row_number ? r : row_number + 1;
-            hidden |= memchr(a, 'h', (size_t)(a_end - a)) && std::string(a, a_end).find("hidden=\"1") != std::string::npos;
+            numbered = r > 0;
+            lost |= is_hidden(a, a_end) ? kHidden : 0;
         }
         return true;
     }
@@ -869,7 +912,7 @@ struct SheetReader {
             return true;
         if (n == 1 && *name == 'c') {
             const Cell c = finish();
-            if (c.size) {
+            if (c.size || (bare && !has_value && !formula)) {
                 if (column >= kMostColumns || row_number > kMostRows)
                     error = L"The workbook is damaged: a cell is out of the sheet";
                 else if (row.size() <= column && too_sparse(empty += column - row.size(), ++filled))
@@ -888,6 +931,8 @@ struct SheetReader {
                 while (sheet.rows() < row_number)
                     sheet.row_start.push_back(sheet.cells.size());
                 sheet.cells.insert(sheet.cells.end(), row.begin(), row.end());
+                if (sheet.cells.size() > kMostCells)
+                    error = L"The workbook has too many cells: more than 200 million in a sheet";
             }
         } else if (same(name, n, "sheetData")) {
             in_data = false;
@@ -904,7 +949,7 @@ struct SheetReader {
             return make(CellType::Text, value);
         }
         if (!has_value || value.empty()) {
-            no_value |= formula;
+            lost |= formula ? kNoResult : 0;
             return Cell();
         }
         if (type == 's') {
@@ -922,7 +967,7 @@ struct SheetReader {
         if (type == 'e')
             return make(CellType::Error, value);
         static const Format none;
-        const Format& f = style < formats.size() ? formats[style] : none;
+        const Format& f = style < formats.cells.size() ? formats.list[formats.cells[style]] : none;
         if (type == 'd') {
             double v = 0;
             const Cell c = iso_number(value.c_str(), &v) ? date(v, f, false) : Cell();
@@ -948,6 +993,17 @@ struct SheetReader {
             if (!plain && !(digits == value.size() && digits > 15 && digits < 400 && digit(value[value[0] == '-']) && value[value[0] == '-'] != '0'))
                 value = number_text(v);
         }
+        if (f.unit)
+            lost |= kUnit;
+        const size_t minus = value[0] == '-';
+        if (f.zeros && value.find_first_not_of("0123456789", minus) == std::string::npos) {
+            // A postal code or the like: its zeros are part of it.
+            if (value.size() - minus < f.zeros)
+                value.insert(minus, f.zeros - (value.size() - minus), '0');
+            return make(CellType::Text, value);
+        }
+        if (as_shown && f.percent)
+            value = number_text(strtod(value.c_str(), nullptr) * 100);
         if (as_shown && f.decimals && value.find('E') == std::string::npos) {
             size_t point = value.find('.');
             if (point == std::string::npos) {
@@ -962,6 +1018,8 @@ struct SheetReader {
                 return make(CellType::Text, value);
             }
         }
+        if (as_shown && f.percent)
+            return make(CellType::Text, value + "%");
         return make(CellType::Number, value);
     }
 
@@ -971,14 +1029,16 @@ struct SheetReader {
         if (v < 0 || v >= 2958466)
             return Cell();
         double day = std::floor(v);
-        int seconds = (int)std::floor((v - day) * 86400 + 0.5);
+        const double exact = (v - day) * 86400;
+        int seconds = (int)std::floor(exact + 0.5);
+        lost |= std::fabs(exact - seconds) > 0.0005 ? kFraction : 0;
         if (seconds == 86400) {
             seconds = 0;
             day++;
         }
         char t[40];
         const int h = seconds / 3600, m = seconds / 60 % 60, s = seconds % 60;
-        if (f.shows == Shows::Elapsed || (day == 0 && f.shows != Shows::Date)) {
+        if (f.shows == Shows::Elapsed || (day == 0 && (f.shows == Shows::Time || (f.shows == Shows::DateTime && !from_1904)))) {
             snprintf(t, sizeof t, "%02d:%02d:%02d", (int)day * 24 + h, m, s);
             return make(CellType::Time, t);
         }
@@ -1004,14 +1064,52 @@ struct SheetReader {
 };
 }
 
+// True for the formats of date_format, and not for others that an editor repeats.
+static bool own_date(const char* p)
+{
+    std::string seen;
+    char sep = 0;
+    for (int i = 0; i < 3; i++) {
+        if (i) {
+            if (*p++ != '\\' || !*p || !strchr("-/.", *p) || (sep && *p != sep))
+                return false;
+            sep = *p++;
+        }
+        const char c = *p;
+        size_t n = 0;
+        while (*p == c && c)
+            p++, n++;
+        if (!c || seen.find(c) != std::string::npos || !(c == 'y' ? n == 4 : (c == 'm' || c == 'd') && n < 3))
+            return false;
+        seen += c;
+    }
+    if (*p == '\\' && (p[1] == ' ' || p[1] == 'T')) {
+        p += 2;
+        return !strcmp(p, "hh:mm") || !strcmp(p, "hh:mm:ss");
+    }
+    return !*p;
+}
+
 static Format read_format(const std::string& code)
 {
     Format f;
     f.shows = format_shows(code);
     if (f.shows != Shows::Number) {
         const size_t half = code.size() / 2;
-        if (code.size() % 2 && code[half] == ';' && !code.compare(0, half, code, half + 1, half))
+        if (code.size() % 2 && code[half] == ';' && !code.compare(0, half, code, half + 1, half) && own_date(code.substr(0, half).c_str()))
             f.look = code.substr(0, half);
+        return f;
+    }
+    if (code.size() > 1 && code.size() < 40 && code.find_first_not_of('0') == std::string::npos)
+        f.zeros = code.size();
+    // "[$-" is only a language, and "$" also comes as "[$$-409]".
+    for (size_t i = 0; i < code.size() && code[i] != ';'; i++)
+        f.unit |= (code[i] == '"' && i + 1 < code.size() && code[i + 1] != '"') || code[i] == '$' ? !(i && code[i - 1] == '[' && i + 1 < code.size() && code[i + 1] == '-') : (uint8_t)code[i] >= 0x80;
+    const std::string first = code.substr(0, code.find(';')); // the others are for negative numbers and zero
+    f.percent = !first.empty() && first.back() == '%' && first.find_first_not_of("#,0.% \\") == std::string::npos;
+    if (f.percent) {
+        const size_t point = first.find('.');
+        f.decimals = point == std::string::npos ? 0 : (int)std::min<size_t>(first.find_first_not_of('0', point + 1) - point - 1, 30);
         return f;
     }
     size_t n = 2;
@@ -1039,6 +1137,11 @@ static Format builtin_format(int id)
         f.shows = Shows::Elapsed;
     else if (id == 2)
         f.decimals = 2;
+    else if (id == 9 || id == 10) {
+        f.percent = true;
+        f.decimals = id == 9 ? 0 : 2;
+    } else if ((id >= 5 && id <= 8) || id == 42 || id == 44)
+        f.unit = true; // money
     return f;
 }
 
@@ -1103,8 +1206,9 @@ bool read_xlsx(Table& table, const ZipReader& zip, bool as_shown, const TableSte
     };
     const auto load = [&](const ZipEntry& e, std::string* xml) {
         xml->clear();
-        return extract(e, [xml](const uint8_t* d, size_t n) { xml->append((const char*)d, n); return true; });
+        return extract(e, [&](const uint8_t* d, size_t n) { xml->append((const char*)d, n); return xml->size() < (256u << 20) && step(0); });
     };
+    const auto damaged = [&] { return fail(zip_error(status == ZipStatus::Stopped ? ZipStatus::Damaged : status)); };
 
     std::string book = "xl/workbook.xml", xml;
     for (const Link& l : read_links(zip, ""))
@@ -1116,12 +1220,18 @@ bool read_xlsx(Table& table, const ZipReader& zip, bool as_shown, const TableSte
     if (!e)
         return fail(L"This is not an Excel workbook, or it is damaged");
     if (!load(*e, &xml))
-        return fail(zip_error(status));
+        return damaged();
 
     struct Part { std::string name; const ZipEntry* entry; };
-    std::vector<Part> parts;
-    std::vector<Format> formats;
+    std::vector<Part> parts, hidden_parts;
+    Formats formats;
     const std::vector<Link> links = read_links(zip, book);
+    NameIndex ids; // of the links, in the same order
+    std::vector<size_t> link_at;
+    for (size_t i = 0; i < links.size(); i++)
+        if (ids.find(links[i].id.data(), links[i].id.size()) == link_at.size())
+            link_at.push_back(i);
+    unsigned lost = 0;
     bool from_1904 = false, missing = false;
     std::wstring hidden;
     {
@@ -1135,17 +1245,23 @@ bool read_xlsx(Table& table, const ZipReader& zip, bool as_shown, const TableSte
             } else if (x.is("sheet")) {
                 const std::string id = x.get("r:id", x.get("id").c_str()), state = x.get("state");
                 const std::string name = x.get("name");
-                const Link* link = nullptr;
-                for (const Link& l : links)
-                    if (l.id == id)
-                        link = &l;
+                const size_t at = ids.find(id.data(), id.size());
+                const Link* link = at < link_at.size() ? &links[link_at[at]] : nullptr;
+                if (!step(0))
+                    return false;
+                if (parts.size() + hidden_parts.size() >= kMostSheets)
+                    return fail(L"The workbook has too many sheets: more than 10,000");
                 if (link && !ends_with(link->type, "/worksheet")) {
-                    table.notes.push_back(L"The sheets with only a chart were left out");
-                } else if (state == "hidden" || state == "veryHidden") {
+                    lost |= kCharts;
+                    continue;
+                }
+                const ZipEntry* s = link ? zip.find(link->target) : nullptr;
+                if (state == "hidden" || state == "veryHidden") {
                     if (hidden.size() < 200)
                         hidden += (hidden.empty() ? L"" : L", ") + widen(name);
+                    if (s)
+                        hidden_parts.push_back({name, s});
                 } else {
-                    const ZipEntry* s = link ? zip.find(link->target) : nullptr;
                     missing |= !s;
                     if (s)
                         parts.push_back({name, s});
@@ -1153,45 +1269,58 @@ bool read_xlsx(Table& table, const ZipReader& zip, bool as_shown, const TableSte
             }
         }
     }
+    if (parts.empty() && !missing && !hidden_parts.empty()) {
+        parts.swap(hidden_parts); // the only data is there
+        table.notes.push_back(L"The sheets with data are hidden, and they were converted: " + hidden);
+    } else if (!hidden.empty()) {
+        table.notes.push_back(L"Hidden sheets were left out: " + hidden);
+    }
+    if (parts.empty() && (lost & kCharts))
+        return fail(L"This workbook has only charts, and no data");
     if (parts.empty() || missing)
         return fail(L"The workbook is damaged: it has no sheets, or some are missing");
-    if (!hidden.empty())
-        table.notes.push_back(L"Hidden sheets were left out: " + hidden);
 
     SharedStrings strings(table);
     for (const Link& l : links) {
         if (ends_with(l.type, "/styles") && (e = zip.find(l.target))) {
             if (!load(*e, &xml))
-                return fail(zip_error(status));
-            std::vector<std::pair<std::string, Format>> own;
+                return damaged();
+            // Excel has a limit of 65,490 styles.
+            NameIndex numbers; // of the formats, in the order of the list
+            const size_t most = 200000;
+            size_t count = 0;
             bool cells = false;
+            formats = Formats();
             XmlReader x(xml);
             for (XmlReader::Token t; (t = x.next()) != XmlReader::End;) {
+                if ((++count & 0xFFF) == 0 && !step(0))
+                    return false;
                 if (x.is("cellXfs")) {
                     cells = t == XmlReader::Open || (cells && t != XmlReader::Close);
-                } else if (t == XmlReader::Open && x.is("numFmt")) {
-                    own.emplace_back(x.get("numFmtId"), read_format(x.get("formatCode")));
-                } else if (t == XmlReader::Open && cells && x.is("xf")) {
+                } else if (t == XmlReader::Open && (x.is("numFmt") || (cells && x.is("xf")))) {
                     const std::string id = x.get("numFmtId");
-                    Format f = builtin_format(atoi(id.c_str()));
-                    for (const auto& o : own)
-                        if (o.first == id)
-                            f = o.second;
-                    formats.push_back(std::move(f));
+                    const size_t at = numbers.find(id.data(), id.size());
+                    if (at == formats.list.size())
+                        formats.list.push_back(builtin_format(atoi(id.c_str())));
+                    if (x.is("xf"))
+                        formats.cells.push_back((uint32_t)at);
+                    else
+                        formats.list[at] = read_format(x.get("formatCode"));
+                    if (formats.list.size() > most || formats.cells.size() > most)
+                        return fail(L"The workbook is damaged: it has too many styles");
                 }
             }
         } else if (ends_with(l.type, "/sharedStrings") && (e = zip.find(l.target))) {
             XmlPieces<SharedStrings> pieces(strings);
             const bool ok = extract(*e, [&](const uint8_t* d, size_t n) { return pieces.add(d, n) && step(0); });
             if (!ok)
-                return fail(zip_error(status == ZipStatus::Stopped ? ZipStatus::Damaged : status));
+                return damaged();
         }
     }
 
     double total = 1, done = 0;
     for (const Part& p : parts)
         total += (double)p.entry->size;
-    bool merged = false, hidden_rows = false, no_value = false;
     for (const Part& p : parts) {
         table.sheets.emplace_back();
         Sheet& sheet = table.sheets.back();
@@ -1203,22 +1332,19 @@ bool read_xlsx(Table& table, const ZipReader& zip, bool as_shown, const TableSte
             return pieces.add(d, n) && step(done / total);
         });
         if (!ok)
-            return fail(reader.error ? reader.error : zip_error(status == ZipStatus::Stopped ? ZipStatus::Damaged : status));
+            return reader.error ? fail(reader.error) : damaged();
         sheet.header = guess_header(sheet);
-        merged |= reader.merged;
-        hidden_rows |= reader.hidden;
-        no_value |= reader.no_value;
+        lost |= reader.lost;
     }
-    if (merged)
-        table.notes.push_back(L"Merged cells: the value is only in the first one");
-    if (hidden_rows)
-        table.notes.push_back(L"The hidden rows are also in the result");
-    if (no_value)
-        table.notes.push_back(L"Some formulas have no saved result, so their cells are empty. Open the workbook in Excel and save it to calculate them");
-    for (const ZipEntry& z : zip.entries())
-        if (z.name.find("/media/") != std::string::npos || z.name.find("/charts/") != std::string::npos) {
-            table.notes.push_back(L"Images and charts were left out");
-            break;
-        }
+    for (const ZipEntry& z : zip.entries()) {
+        const auto has = [&](const char* what) { return z.name.find(what) != std::string::npos; };
+        lost |= has("/media/") || has("/charts/") || has("/drawings/drawing") ? kPictures : 0;
+        lost |= has("/comments") || has("/threadedComments/") ? kComments : 0;
+    }
+    if (lost & kNoResult)
+        lost &= ~(unsigned)kFormula; // that note already talks about them
+    for (size_t i = 0; i < sizeof kLost / sizeof *kLost; i++)
+        if (lost >> i & 1)
+            table.notes.push_back(kLost[i]);
     return true;
 }

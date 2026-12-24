@@ -694,7 +694,7 @@ int App::options_view(Ui& ui, const RECT& r, uint32_t id, Fmt from, Fmt to, Opti
     if ((from == Fmt::Csv || from == Fmt::Tsv) && (to == Fmt::Xlsx || to == Fmt::Json || to == Fmt::Ndjson)) {
         toggle("types", L"Detect numbers and dates", &Options::detect_types);
         if (o.detect_types)
-            choice("dates", L"03/04/2025 is", {L"3 April", L"March 4"}, (int)o.date_order, [](Options& o, int i) { o.date_order = (DateOrder)i; });
+            choice("dates", L"03/04/2025 is", {L"Automatic", L"3 April", L"March 4"}, (int)o.date_order, [](Options& o, int i) { o.date_order = (DateOrder)i; });
     }
     if (to == Fmt::Pdf && (a.family == Family::Document || a.family == Family::Sheet)) {
         choice("paper", L"Paper", {L"A4", L"Letter"}, o.letter, [](Options& o, int i) { o.letter = i == 1; });

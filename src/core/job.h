@@ -10,7 +10,8 @@
 
 // The contract between the engines, the command line and the window.
 
-enum class DateOrder : uint8_t { Dmy, Mdy };
+// Auto needs a date that can only be read in one way, like 31/12/2026.
+enum class DateOrder : uint8_t { Auto, Dmy, Mdy };
 
 // One set of options for every engine. Each one reads only what it understands.
 // Zero means "keep what the original has" unless it says something else.
@@ -30,7 +31,7 @@ struct Options {
     char delimiter = 0;            // 0 finds it
     Encoding encoding = Encoding::Auto;
     bool detect_types = true;      // numbers and dates in XLSX instead of only text
-    DateOrder date_order = DateOrder::Dmy;
+    DateOrder date_order = DateOrder::Auto;
 
     // Audio and video
     int audio_kbps = 0;            // 0 uses 192
