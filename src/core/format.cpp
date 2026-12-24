@@ -302,7 +302,8 @@ Fmt detect_format(const uint8_t* d, size_t size, uint64_t total, const std::wstr
         return by_name == Fmt::Aac || by_name == Fmt::Flac ? by_name : Fmt::Mp3;
     if (size > 2 && d[0] == 0xFF && (d[1] & 0xF6) == 0xF0)
         return Fmt::Aac;
-    if (size > 2 && d[0] == 0xFF && (d[1] & 0xE0) == 0xE0 && (d[1] & 0x06) && (d[2] & 0xF0) != 0xF0 && (d[2] & 0x0C) != 0x0C)
+    // FF FE is also the mark of UTF-16, and no usual MP3 starts like that.
+    if (size > 2 && d[0] == 0xFF && (d[1] & 0xE0) == 0xE0 && (d[1] & 0x06) && (d[1] != 0xFE || by_name == Fmt::Mp3) && (d[2] & 0xF0) != 0xF0 && (d[2] & 0x0C) != 0x0C)
         return Fmt::Mp3;
     if (looks_like_text(d, size))
         return detect_text(d, size, size >= total, by_name);
