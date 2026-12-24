@@ -1,0 +1,122 @@
+#pragma once
+
+#include <functional>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "doc.h"
+
+// What the readers and writers of documents share.
+
+using Names = std::map<std::string, int>;
+
+static const int kMaxQuote = 16;    // deeper quotes and lists stay at this depth
+static const int kMaxListLevel = 8; // 0 to 8, as in Word
+
+// What a reader works with. It never opens anything by itself.
+struct DocInput {
+    Doc& doc;
+    std::function<bool()> stop;
+    // An image file next to the document. False when it is not there or not allowed.
+    std::function<bool(const std::string& path, std::vector<uint8_t>* data)> load;
+    Names images;  // already loaded
+    Names anchors; // name of a place in the document, to the block where it is
+
+    explicit DocInput(Doc& d) : doc(d) {}
+    void note(const wchar_t* text);
+    bool stopped() const { return stop && stop(); }
+};
+
+// Appends text, to the last span if it looks the same.
+void add_text(std::vector<Span>& spans, const char* s, size_t n, uint8_t style = 0, const std::string& link = std::string());
+inline void add_text(std::vector<Span>& spans, const std::string& s, uint8_t style = 0, const std::string& link = std::string()) { add_text(spans, s.data(), s.size(), style, link); }
+void append_spans(std::vector<Span>& to, std::vector<Span>&& from);
+std::string plain_text(const std::vector<Span>& spans);
+
+// Appends texts and numbers. Much less code than a chain of "+".
+struct Piece {
+    const char* s;
+    size_t n; // the number itself when s is nullptr, and kToEnd when s ends in zero
+    static const size_t kToEnd = (size_t)-1;
+    Piece(const char* t) : s(t), n(kToEnd) {}
+    Piece(const std::string& t) : s(t.data()), n(t.size()) {}
+    Piece(int v) : s(nullptr), n((size_t)v) {}
+    Piece(size_t v) : s(nullptr), n(v) {}
+};
+void cat(std::string& out, std::initializer_list<Piece> parts);
+
+// An image from a data: address or from a file next to the document. A remote one becomes a
+// link, and one that cannot be read becomes its description. Sizes in points, 0 if unknown.
+void add_image(DocInput& in, std::vector<Span>& spans, const std::string& src, const std::string& alt, uint8_t style, const std::string& link, float width = 0, float height = 0);
+int add_image_data(Doc& doc, std::vector<uint8_t>&& data, float width, float height); // -1 if it is not an image
+
+const char* image_mime(const uint8_t* data, size_t size); // nullptr if it is not an image
+bool image_points(const DocImage& image, float* width, float* height);
+
+void append_base64(std::string& out, const uint8_t* data, size_t size);
+std::string unescape_url(const std::string& s); // "%20" to a space
+
+// Decodes the HTML entity at p ("&eacute;", "&#233;"). Returns its length, 0 if it is not one.
+size_t html_entity(const char* p, const char* end, std::string& out);
+
+// The last step of every reader and the first of every writer: removes links that are not
+// safe, characters that no format accepts and line breaks at the ends.
+void finish_doc(Doc& doc);
+
+// Points the links to "#name" at the headings they lead to. The others lose the link.
+void resolve_anchors(DocInput& in);
+
+// The name that GitHub gives to each heading. Empty for the other blocks.
+std::vector<std::string> heading_names(const Doc& doc);
+
+// Limits what merged cells can cover: a few bytes could ask for millions of cells.
+void limit_spans(Block& table);
+
+// The cells of a table by row and column, with merged cells in every place that they cover.
+struct GridCell {
+    const TableCell* cell = nullptr; // nullptr where the row has no cell
+    bool first = false;              // the top left corner
+};
+struct Grid {
+    size_t columns = 0;
+    std::vector<std::vector<GridCell>> rows; // some rows can be shorter
+    std::vector<uint8_t> align;              // of each column: the one of its first cell with text
+    bool merged = false;
+    GridCell at(size_t r, size_t c) const { return c < rows[r].size() ? rows[r][c] : GridCell(); }
+};
+Grid make_grid(const Block& table);
+
+// Walks the spans opening and closing styles in the right order.
+static const uint8_t kLinkBit = 128;
+struct InlineSink {
+    virtual void open(uint8_t style, const Span& s) = 0; // one bit of SpanStyle, or kLinkBit
+    virtual void close(uint8_t style) = 0;
+    virtual void text(const Span& s) = 0;
+protected:
+    ~InlineSink() = default;
+};
+void walk_spans(const std::vector<Span>& spans, InlineSink& to);
+const char* style_tag(uint8_t bit); // "strong", "em"...
+
+// The quotes and lists that are open at some point of the document. Turns the flat list of
+// blocks into opening and closing.
+struct Nesting {
+    struct Level {
+        bool quote;
+        bool ordered;
+        int level;   // of the list, as in Block
+        int number;  // of the open item
+        int width;   // for the writer: columns of the marker
+        char marker;
+    };
+    std::vector<Level> levels;
+
+    // Closes what does not hold the block, then opens the quotes it needs. For an item, true
+    // means that it follows the item that is on top: same list.
+    bool move_to(const Block& b, const std::function<void(const Level&)>& opened, const std::function<void(const Level&)>& closed);
+    int quotes() const;
+};
+
+// Position of a name in a sorted list of names, or -1.
+int find_name(const char* const* names, int count, const char* s, size_t n);
