@@ -267,8 +267,10 @@ static std::wstring result_text(const Source& s, const Card& c)
     std::wstring out = size_text(c.size);
     if (c.result.files.size() > 1)
         return std::to_wstring(c.result.files.size()) + L" files \u00B7 " + out;
-    // Against the original it only means something for the same kind of file.
-    if (s.size && format_info(s.format).family == format_info(c.to).family && c.size < s.size * 95 / 100)
+    // Against the original it only means something for the same kind of file, and for documents
+    // and tables nobody converts to save space.
+    const Family family = format_info(c.to).family;
+    if (s.size && format_info(s.format).family == family && family != Family::Document && family != Family::Sheet && c.size < s.size * 95 / 100)
         out += L" \u00B7 " + std::to_wstring(100 - c.size * 100 / s.size) + L"% smaller";
     return out;
 }
