@@ -15,6 +15,8 @@ using ByteSource = std::function<size_t(uint8_t* to, size_t size)>;
 
 uint32_t crc32(uint32_t crc, const void* data, size_t size); // start with 0
 uint32_t adler32(uint32_t adler, const void* data, size_t size); // start with 1
+// The one of two pieces together, from the one of each. size is of the second piece.
+uint32_t adler32_join(uint32_t a, uint32_t b, uint64_t size);
 
 class Deflater {
 public:
@@ -23,6 +25,9 @@ public:
     ~Deflater();
     bool write(const void* data, size_t size);
     bool finish();
+    // Ends at a whole byte, but another Deflater can go on from there: so several threads can
+    // each compress a piece.
+    bool finish_piece();
 
 private:
     struct State;

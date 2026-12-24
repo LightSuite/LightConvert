@@ -3,6 +3,7 @@
 #include "deflate.h"
 #include "jpeg_info.h"
 #include "pdf_writer.h"
+#include "png_writer.h"
 #include "routes.h"
 #include "svg_prepare.h"
 #include "test_util.h"
@@ -152,4 +153,57 @@ TEST_GROUP(jpeg_header)
     const uint8_t cut[] = {0xFF, 0xD8, 0xFF, 0xE1, 0xFF, 0xFF, 'E', 'x', 'i', 'f'};
     CHECK(!read_jpeg_info(cut, sizeof cut, &i));
     CHECK(!read_jpeg_info(cut, 0, &i));
+}
+
+TEST_GROUP(png_pieces)
+{
+    // A picture written by pieces gives back its rows.
+    PngInfo i;
+    i.width = 37;
+    i.height = 50;
+    const size_t stride = png_stride(i);
+    CHECK(stride == 111);
+    std::string px;
+    for (size_t k = 0; k < stride * 50; k++)
+        px += (char)(k * k >> 7 ^ k);
+    const uint8_t* rows = (const uint8_t*)px.data();
+    for (const int each : {1, 7, 50}) {
+        std::string file = png_start(i);
+        uint32_t adler = 1;
+        for (int y = 0; y < 50; y += each) {
+            const PngPiece p = png_piece(i, rows + stride * (size_t)y, y ? rows + stride * (size_t)(y - 1) : nullptr, each < 50 - y ? each : 50 - y);
+            file += p.chunk;
+            adler = png_join(adler, p);
+        }
+        file += png_end(adler);
+        std::string z;
+        size_t at = 8;
+        while (at + 12 <= file.size()) {
+            const uint8_t* c = (const uint8_t*)file.data() + at;
+            const size_t n = (size_t)c[0] << 24 | c[1] << 16 | c[2] << 8 | c[3];
+            const uint32_t crc = (uint32_t)c[8 + n] << 24 | c[9 + n] << 16 | c[10 + n] << 8 | c[11 + n];
+            CHECK(crc32(0, c + 4, n + 4) == crc);
+            if (!memcmp(c + 4, "IDAT", 4))
+                z.append((const char*)c + 8, n);
+            at += n + 12;
+        }
+        CHECK(at == file.size());
+        std::string raw;
+        uint64_t used = 0;
+        CHECK(inflate(z.data() + 2, z.size() - 2, [&](const uint8_t* p, size_t n) { raw.append((const char*)p, n); return true; }, 1 << 20, &used) == InflateStatus::Ok);
+        CHECK(raw.size() == (stride + 1) * 50 && used + 6 == z.size() && adler32(1, raw.data(), raw.size()) == adler);
+        bool same = raw.size() == (stride + 1) * 50;
+        std::string back;
+        for (size_t y = 0; same && y < 50; y++)
+            for (size_t k = 0; k < stride; k++) {
+                const auto v = [&](size_t row, bool left) { return (int)(left && k < 3 ? 0 : (uint8_t)back[row * stride + k - (left ? 3 : 0)]); };
+                const int f = raw[y * (stride + 1)], a = k < 3 ? 0 : v(y, true), b = y ? v(y - 1, false) : 0, c = y && k >= 3 ? v(y - 1, true) : 0;
+                const int pa = abs(b - c), pb = abs(a - c), pc = abs(a + b - 2 * c);
+                const int guess = f == 0 ? 0 : f == 1 ? a : f == 2 ? b : f == 3 ? (a + b) / 2 : pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+                back += (char)(raw[y * (stride + 1) + 1 + k] + guess);
+            }
+        for (size_t k = 0; same && k < back.size(); k++) // red first
+            same = back[k] == px[k / 3 * 3 + 2 - k % 3];
+        CHECK(same);
+    }
 }

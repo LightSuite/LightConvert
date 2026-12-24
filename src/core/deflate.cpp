@@ -59,6 +59,13 @@ uint32_t adler32(uint32_t adler, const void* data, size_t size)
     return b << 16 | a;
 }
 
+uint32_t adler32_join(uint32_t a, uint32_t b, uint64_t size)
+{
+    const uint64_t m = 65521, a1 = a & 0xFFFF, b1 = a >> 16, a2 = b & 0xFFFF, b2 = b >> 16;
+    const uint64_t s = (a1 + a2 + m - 1) % m;
+    return (uint32_t)((b1 + b2 + size % m * (a1 + m - 1)) % m << 16 | s);
+}
+
 // ---- Tables of the format ----
 
 static const uint16_t kLenBase[29] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
@@ -502,6 +509,7 @@ struct Deflater::State {
     ByteSink sink;
     int chain, nice;
     bool ok = true;
+    bool piece = false;          // something else comes after the end
     std::vector<uint8_t> buf;    // window and new data
     size_t start = 0, end = 0;   // new data in buf
     uint32_t head[1 << kHashBits]; // position + 1 in buf; 0 is none
@@ -636,6 +644,7 @@ struct Deflater::State {
 
     void write_block(const uint8_t* raw, size_t raw_size, bool last)
     {
+        last = last && !piece;
         uint8_t len[288 + 30], cl_len[19];
         uint16_t lit_code[288], dist_code[30], cl_code[19];
         code_lengths(lit_freq, 286, 15, len);
@@ -836,6 +845,15 @@ bool Deflater::write(const void* data, size_t size)
         }
     }
     return s.ok;
+}
+
+bool Deflater::finish_piece()
+{
+    s_->piece = true;
+    s_->compress(true);
+    s_->write_stored(nullptr, 0, false);
+    s_->flush();
+    return s_->ok;
 }
 
 bool Deflater::finish()
