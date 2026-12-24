@@ -66,6 +66,12 @@ static const IID kIidRandomAccessStream = {0x905a0fe1, 0xbc53, 0x11df, {0x8c, 0x
 // page under half a gigabyte.
 static const double kMostSide = 16384, kMostPixels = 110e6;
 
+// Only one page is drawn at a time in the whole program. Windows.Data.Pdf creates decoders and
+// color profiles when a page first needs them, and not safely: when threads do it together the
+// program can crash or hang inside windowscodecs.dll (8 of 386 runs with 12 threads that start
+// together, 0 of 417 with this lock). Copying and encoding stay parallel: 24 files take 18% longer.
+static SRWLOCK drawing = SRWLOCK_INIT;
+
 namespace {
 
 HRESULT wait(PdfAsyncOp* op, const Job& job)
@@ -113,28 +119,29 @@ private:
 
 bool PdfView::open(const Job& job, const std::wstring& path, std::wstring* error)
 {
+    const auto stream = system_function_as<HRESULT(WINAPI*)(const wchar_t*, DWORD, REFIID, void**)>(L"shcore.dll", "CreateRandomAccessStreamOnFile");
+    Com<IInspectable> file;
+    HRESULT hr = stream ? stream(long_path(path).c_str(), 0 /* read */, kIidRandomAccessStream, file.put_void()) : E_NOTIMPL;
+    if (FAILED(hr)) {
+        *error = error_text(hr);
+        return false;
+    }
     using MakeString = HRESULT(WINAPI*)(const wchar_t*, UINT32, HSTRING*);
     using DropString = HRESULT(WINAPI*)(HSTRING);
     const auto make = system_function_as<MakeString>(L"combase.dll", "WindowsCreateString");
     const auto drop = system_function_as<DropString>(L"combase.dll", "WindowsDeleteString");
     const auto factory = system_function_as<HRESULT(WINAPI*)(HSTRING, REFIID, void**)>(L"combase.dll", "RoGetActivationFactory");
-    const auto stream = system_function_as<HRESULT(WINAPI*)(const wchar_t*, DWORD, REFIID, void**)>(L"shcore.dll", "CreateRandomAccessStreamOnFile");
     Com<PdfDocumentStatics> statics;
     HSTRING name = nullptr;
     const std::wstring type = L"Windows.Data.Pdf.PdfDocument";
-    if (!make || !drop || !factory || !stream || FAILED(make(type.c_str(), (UINT32)type.size(), &name))) {
+    if (!make || !drop || !factory || FAILED(make(type.c_str(), (UINT32)type.size(), &name))) {
         *error = L"This Windows cannot open PDF files";
         return false;
     }
-    HRESULT hr = factory(name, kIidPdfStatics, statics.put_void());
+    hr = factory(name, kIidPdfStatics, statics.put_void());
     drop(name);
     if (FAILED(hr)) {
         *error = L"This Windows cannot open PDF files. Editions without media features need the Media Feature Pack";
-        return false;
-    }
-    Com<IInspectable> file;
-    if (FAILED(hr = stream(long_path(path).c_str(), 0 /* read */, kIidRandomAccessStream, file.put_void()))) {
-        *error = error_text(hr);
         return false;
     }
     const std::wstring& password = job.options.password;
@@ -238,8 +245,10 @@ bool PdfView::draw(int index, const Options& o, Picture* out, bool* smaller, std
         dc_->SetTarget(target.get());
         dc_->BeginDraw();
         dc_->Clear(D2D1::ColorF(1, 1, 1, 1));
+        AcquireSRWLockExclusive(&drawing);
         hr = renderer_->RenderPageToDeviceContext(page.get(), dc_.get(), &params);
         const HRESULT end = dc_->EndDraw();
+        ReleaseSRWLockExclusive(&drawing);
         dc_->SetTarget(nullptr);
         hr = FAILED(hr) ? hr : end;
     }
@@ -265,17 +274,20 @@ bool PdfView::draw(int index, const Options& o, Picture* out, bool* smaller, std
     }
     Buffer pixels;
     const UINT bytes = gray ? 1 : 3, stride = (w * bytes + 3) & ~3u;
-    pixels.allocate((size_t)stride * h);
+    pixels.allocate((size_t)stride * h + 1); // each pixel writes one byte too many
     for (UINT y = 0; y < h; y++) {
-        const uint8_t* p = m.bits + (size_t)y * m.pitch;
+        const uint32_t* p = (const uint32_t*)(m.bits + (size_t)y * m.pitch);
         uint8_t* q = pixels.data.get() + (size_t)y * stride;
-        for (UINT x = 0; x < w; x++, p += 4)
-            for (UINT i = 0; i < bytes; i++)
-                *q++ = p[i];
+        if (gray)
+            for (UINT x = 0; x < w; x++)
+                q[x] = (uint8_t)p[x];
+        else
+            for (UINT x = 0; x < w; x++, q += 3)
+                memcpy(q, p + x, 4);
     }
     copy->Unmap();
     Com<IWICBitmap> bitmap;
-    hr = wic()->CreateBitmapFromMemory(w, h, gray ? GUID_WICPixelFormat8bppGray : GUID_WICPixelFormat24bppBGR, stride, (UINT)pixels.size, pixels.data.get(), bitmap.put());
+    hr = wic()->CreateBitmapFromMemory(w, h, gray ? GUID_WICPixelFormat8bppGray : GUID_WICPixelFormat24bppBGR, stride, stride * h, pixels.data.get(), bitmap.put());
     if (FAILED(hr)) {
         *error = error_text(hr);
         return false;
@@ -392,6 +404,7 @@ void render_pdf(const Job& job, const std::wstring& pdf, Result* result)
         const HANDLE h = CreateThread(nullptr, 0, PdfPages::helper, &all, 0, nullptr);
         if (!h)
             break;
+        SetThreadPriority(h, GetThreadPriority(GetCurrentThread())); // the queue lowers its own
         rendering++;
         threads[count++] = h;
     }
