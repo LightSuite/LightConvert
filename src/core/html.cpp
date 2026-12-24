@@ -94,7 +94,7 @@ const char* read_tag(const char* p, const char* end, HtmlTag* tag)
                 a.value_size = (size_t)(p++ - a.value);
             } else {
                 a.value = p;
-                while (p < end && !space(*p) && *p != '>')
+                while (p < end && !space(*p) && *p != '>' && *p != '<')
                     p++;
                 a.value_size = (size_t)(p - a.value);
             }
@@ -114,10 +114,11 @@ const HtmlTag::Attribute* HtmlTag::find(const char* attribute) const
     return nullptr;
 }
 
-static void append_decoded(std::string& out, const char* p, size_t n)
+static void append_decoded(std::string& out, const char* p, size_t n, DocInput* in = nullptr)
 {
     const char* end = p + n;
-    while (p < end) {
+    size_t steps = 0;
+    while (p < end && !(in && !(++steps & 0xFFFF) && in->stopped())) {
         const char* amp = (const char*)memchr(p, '&', (size_t)(end - p));
         out.append(p, amp ? amp : end);
         if (!amp)
@@ -235,10 +236,11 @@ private:
 
     void open_tag();
     void close_tag();
-    void skip_content(int id);
+    bool skip_content(int id);
     void text(const char* p, const char* end);
     void add(const std::string& s);
     void add_space();
+    void gap();
     void new_line();
     void boundary(); // a block starts or ends here
     void flush();
@@ -270,10 +272,12 @@ private:
     std::vector<Span> spans_;
     bool space_ = false;
     std::string run_, language_;
+    std::vector<size_t> no_end_[kHtmlTags]; // the ones to skip that are never closed
 
     Block table_;
     TableCell cell_;
     std::vector<uint8_t> first_th_;
+    size_t parts_ = 0; // rows, cells and pieces of text
     bool in_table_ = false, in_cell_ = false, cell_break_ = false, th_ = false, head_ = false, head_rows_ = false;
 };
 
@@ -327,8 +331,7 @@ void HtmlReader::add(const std::string& s)
         add_text(to, l.ordered ? std::to_string(l.number) + ". " : "\xE2\x80\xA2 ");
         lists_[now_.depth - 1].fresh = false;
     }
-    static const std::string none;
-    add_text(to, s, now_.style, now_.link < 0 ? none : links_[(size_t)now_.link]);
+    add_text(to, s, now_.style, now_.link < 0 ? kNoLink : in_.link(links_[(size_t)now_.link]));
 }
 
 // The space between two texts. It has a style or a link only if both of them do, because "**a **b"
@@ -336,16 +339,25 @@ void HtmlReader::add(const std::string& s)
 void HtmlReader::add_space()
 {
     std::vector<Span>& to = target();
-    static const std::string none;
-    const std::string& link = now_.link < 0 ? none : links_[(size_t)now_.link];
-    add_text(to, " ", to.back().style & now_.style, to.back().link == link ? link : none);
+    const std::string& link = now_.link < 0 ? kNoLink : links_[(size_t)now_.link];
+    add_text(to, " ", to.back().style & now_.style, to.back().link == link ? link : kNoLink);
+}
+
+// What is still to be written before something that is not text.
+void HtmlReader::gap()
+{
+    if (cell_break_ && !target().empty())
+        add_text(target(), "\n");
+    else if (space_ && !target().empty())
+        add_space();
+    space_ = cell_break_ = false;
 }
 
 void HtmlReader::text(const char* p, const char* end)
 {
     run_.clear();
     if (now_.pre) {
-        append_decoded(run_, p, (size_t)(end - p));
+        append_decoded(run_, p, (size_t)(end - p), &in_);
         run_.erase(std::remove(run_.begin(), run_.end(), '\r'), run_.end());
         if (!run_.empty())
             add(run_);
@@ -353,7 +365,8 @@ void HtmlReader::text(const char* p, const char* end)
     }
     const std::vector<Span>& to = target();
     bool start = to.empty() || cell_break_ || (to.back().image < 0 && !to.back().text.empty() && to.back().text.back() == '\n');
-    while (p < end) {
+    size_t words = 0;
+    while (p < end && !(!(++words & 0xFFFF) && in_.stopped())) {
         if (space(*p)) {
             space_ = true;
             p++;
@@ -370,7 +383,7 @@ void HtmlReader::text(const char* p, const char* end)
         while (p < end && !space(*p))
             p++;
         if (memchr(word, '&', (size_t)(p - word)))
-            append_decoded(run_, word, (size_t)(p - word));
+            append_decoded(run_, word, (size_t)(p - word), &in_);
         else
             run_.append(word, p);
     }
@@ -440,6 +453,7 @@ void HtmlReader::flush()
     if (spans_.empty())
         return;
     Block b;
+    parts_ += spans_.size();
     b.spans.swap(spans_);
     b.align = now_.align;
     if (now_.pre) {
@@ -509,6 +523,7 @@ void HtmlReader::start_row(bool forced)
 {
     end_cell();
     if (in_table_ && (!forced || table_.rows.empty())) {
+        parts_++;
         table_.rows.emplace_back();
         head_rows_ = head_rows_ || (head_ && table_.rows.size() == 1);
     }
@@ -526,6 +541,7 @@ void HtmlReader::start_cell()
     }
     start_row(true);
     cell_ = TableCell();
+    parts_++;
     cell_.colspan = number("colspan");
     cell_.rowspan = number("rowspan");
     cell_.align = now_.align > 2 ? 0 : now_.align;
@@ -542,6 +558,7 @@ void HtmlReader::end_cell()
     if (!in_cell_)
         return;
     in_cell_ = cell_break_ = space_ = false;
+    parts_ += cell_.spans.size();
     if (table_.rows.size() == 1)
         first_th_.push_back(th_);
     else if (th_)
@@ -585,7 +602,6 @@ void HtmlReader::end_table()
     }
     if (!tall)
         table_.rows.erase(std::remove_if(table_.rows.begin(), table_.rows.end(), [](const std::vector<TableCell>& r) { return r.empty(); }), table_.rows.end());
-    limit_spans(table_);
     if (list_start(table_))
         doc_.blocks.push_back(std::move(table_));
     table_ = Block();
@@ -593,17 +609,49 @@ void HtmlReader::end_table()
 
 // ---- Tags ----
 
-void HtmlReader::skip_content(int id)
+// The part of a table or list that a tag is, from the outside to the inside. The end tag of
+// these can be missing, and then the next one of the same part ends it.
+static int part_of(int id)
+{
+    switch (id) {
+    case Tag_thead:
+    case Tag_tbody:
+    case Tag_tfoot: return 1;
+    case Tag_tr: return 2;
+    case Tag_td:
+    case Tag_th: return 3;
+    case Tag_li: return 4;
+    case Tag_dt:
+    case Tag_dd: return 5;
+    case Tag_p: return 6;
+    default: return 0;
+    }
+}
+
+// False when the end is missing, so the content stays in the page.
+bool HtmlReader::skip_content(int id)
 {
     const char* from = p_;
+    bool words = false;
+    std::vector<size_t>& lost = no_end_[id];
+    if (!lost.empty() && (kKinds[id] == R || std::binary_search(lost.begin(), lost.end(), (size_t)from)))
+        return false;
     if (kKinds[id] == R) {
         const std::string name = kNames[id];
-        while (p_ < end_ && (p_ = (const char*)memchr(p_, '<', (size_t)(end_ - p_)))) {
+        for (; p_ < end_; p_++) {
+            p_ = (const char*)memchr(p_, '<', (size_t)(end_ - p_));
+            p_ = p_ ? p_ : end_;
             if ((size_t)(end_ - p_) > name.size() + 2 && p_[1] == '/' && same_name(p_ + 2, name.data(), name.size()))
                 break;
-            p_++;
+            if (p_ == end_)
+                break;
         }
-        const char* stop = p_ ? p_ : end_;
+        if (p_ == end_ && (id == Tag_title || id == Tag_textarea)) {
+            lost.push_back((size_t)from);
+            p_ = from;
+            return false;
+        }
+        const char* stop = p_;
         if (id == Tag_title && doc_.title.empty()) {
             std::string t;
             append_decoded(t, from, (size_t)(stop - from));
@@ -616,24 +664,56 @@ void HtmlReader::skip_content(int id)
         const char* gt = (const char*)memchr(stop, '>', (size_t)(end_ - stop));
         p_ = gt ? gt + 1 : end_;
     } else {
-        int level = 1;
+        const int part = part_of(id);
+        std::vector<size_t> open;
+        open.push_back((size_t)from);
+        int inside[kHtmlTags] = {}; // tags that are open since here
         HtmlTag t;
-        while (p_ < end_ && level) {
-            p_ = (const char*)memchr(p_, '<', (size_t)(end_ - p_));
-            if (!p_) {
-                p_ = end_;
+        size_t steps = 0;
+        while (!open.empty()) {
+            const char* lt = p_ < end_ ? (const char*)memchr(p_, '<', (size_t)(end_ - p_)) : nullptr;
+            const char* s = p_;
+            while (s < (lt ? lt : end_) && space(*s))
+                s++;
+            words = words || s < (lt ? lt : end_);
+            p_ = lt ? lt : end_;
+            if (!lt || (!(++steps & 4095) && in_.stopped()))
                 break;
-            }
             const char* e = read_tag(p_, end_, &t);
+            if (!e || t.id < 0 || (kKinds[t.id] & V)) {
+                p_ = e ? e : p_ + 1;
+                continue;
+            }
             // A menu that is never closed must not take the page with it.
-            if (e && id == Tag_nav && t.id == Tag_main)
-                return;
-            level += e && t.id == id ? (t.close ? -1 : 1) : 0;
-            p_ = e ? e : p_ + 1;
+            if (id == Tag_nav && t.id == Tag_main)
+                return true;
+            if (part && t.id != id && t.close && !inside[t.id] && (kKinds[t.id] & B))
+                return true;
+            if (part && !t.close) {
+                const bool nested = part < 4 ? inside[Tag_table] : part < 5 ? inside[Tag_ul] + inside[Tag_ol] + inside[Tag_menu] : part < 6 && inside[Tag_dl];
+                const int other = part_of(t.id);
+                if (part == 6 ? (kKinds[t.id] & B) != 0 : !nested && other && (part < 4 ? other <= part : other == part))
+                    return true;
+            }
+            inside[t.id] += t.close ? -(inside[t.id] > 0) : 1;
+            p_ = e;
+            if (t.id == id && t.close)
+                open.pop_back();
+            else if (t.id == id)
+                open.push_back((size_t)p_);
+        }
+        if (!open.empty() && !part) {
+            // Each one that has no end, so this looks only once.
+            lost.swap(open);
+            p_ = from;
+            return false;
         }
     }
     if (id == Tag_video || id == Tag_audio || id == Tag_iframe || id == Tag_object || id == Tag_canvas || (id == Tag_svg && p_ - from > 4000))
         in_.note(L"Videos, drawings and pages inside of the page were left out");
+    else if ((words && id != Tag_annotation && id != Tag_noscript && id != Tag_template && id != Tag_progress && id != Tag_svg) || (id == Tag_textarea && p_ - from > 11))
+        in_.note(L"Menus, buttons, form fields and hidden parts of the page were left out");
+    return true;
 }
 
 static uint8_t align_of(const std::string& s, uint8_t otherwise)
@@ -651,19 +731,15 @@ void HtmlReader::open_tag()
     std::string style;
     if (tag_.find("style"))
         style = lower(tag_.get("style"));
-    if (kind & S) {
-        skip_content(id);
+    if (((kind & S) || (!(kind & V) && (tag_.find("hidden") || css(style, "display").compare(0, 4, "none") == 0 || (tag_.find("role") && tag_.get("role") == "navigation")))) && skip_content(id))
         return;
-    }
-    if (!(kind & V) && (tag_.find("hidden") || css(style, "display").compare(0, 4, "none") == 0 || (tag_.find("role") && tag_.get("role") == "navigation"))) {
-        skip_content(id);
-        return;
-    }
+    if (tag_.find("dir") && lower(tag_.get("dir")) == "rtl")
+        in_.note(L"The direction of the text from right to left was not kept");
     if (const HtmlTag::Attribute* anchor = tag_.find("id")) {
         if (anchor->value_size && !in_cell_) {
             if (kind & B)
                 boundary();
-            in_.anchors.emplace(tag_.get("id"), (int)doc_.blocks.size());
+            remember(in_.anchors, tag_.get("id"), (int)doc_.blocks.size());
         }
     }
     switch (id) {
@@ -678,11 +754,7 @@ void HtmlReader::open_tag()
         if ((w > 0 && w <= 1.5f) || (h > 0 && h <= 1.5f)) // it only counts visits
             return;
         const std::string alt = tag_.get("alt");
-        if (cell_break_ && !target().empty())
-            add_text(target(), "\n");
-        else if (space_ && !target().empty())
-            add_space();
-        space_ = cell_break_ = false;
+        gap();
         add_image(in_, target(), tag_.get("src"), alt, now_.style, now_.link < 0 ? "" : links_[(size_t)now_.link], w, h);
         return;
     }
@@ -771,7 +843,7 @@ void HtmlReader::open_tag()
     switch (id) {
     case Tag_a:
         if (tag_.find("name") && !in_cell_)
-            in_.anchors.emplace(tag_.get("name"), (int)doc_.blocks.size());
+            remember(in_.anchors, tag_.get("name"), (int)doc_.blocks.size());
         if (tag_.find("href")) {
             links_.push_back(tag_.get("href"));
             now_.link = links_.back().empty() ? -1 : (int)links_.size() - 1;
@@ -793,7 +865,10 @@ void HtmlReader::open_tag()
         now_.pre = true;
         break;
     }
-    case Tag_q: add("\xE2\x80\x9C"); break;
+    case Tag_q:
+        gap();
+        add("\xE2\x80\x9C");
+        break;
     case Tag_center: now_.align = 1; break;
     case Tag_blockquote:
         now_.quote = (uint8_t)std::min(now_.quote + 1, kMaxQuote);
@@ -871,7 +946,7 @@ uint8_t HtmlReader::run()
 {
     int steps = 0;
     while (p_ < end_) {
-        if (!(++steps & 4095) && in_.stopped())
+        if (!(++steps & 1023) && in_.stopped(parts_ + target().size()))
             return 0;
         const char* lt = (const char*)memchr(p_, '<', (size_t)(end_ - p_));
         if (lt != p_)
@@ -917,6 +992,7 @@ uint8_t read_html_piece(const std::string& html, DocInput& in, uint8_t align)
 
 void read_html(const std::string& page, DocInput& in)
 {
+    in.room += page.size();
     HtmlReader(page, in, 0).run();
     resolve_anchors(in);
     finish_doc(in.doc);
@@ -967,7 +1043,16 @@ namespace {
 struct HtmlInline final : InlineSink {
     std::string& out;
     const Doc& doc;
-    HtmlInline(std::string& o, const Doc& d) : out(o), doc(d) {}
+    std::vector<std::wstring>* notes;
+    bool after_space = true;
+    size_t images = 0; // bytes written
+    HtmlInline(std::string& o, const Doc& d, const Stop& s, std::vector<std::wstring>* n) : out(o), doc(d), notes(n) { stop = &s; }
+
+    void write(const std::vector<Span>& spans)
+    {
+        after_space = true;
+        walk_spans(spans, *this);
+    }
 
     void open(uint8_t style, const Span& s) override
     {
@@ -990,6 +1075,14 @@ struct HtmlInline final : InlineSink {
     {
         if (s.image >= 0 && (size_t)s.image < doc.images.size()) {
             const DocImage& i = doc.images[(size_t)s.image];
+            after_space = false;
+            images += i.data.size();
+            if (images > kMostImageText) {
+                add_note(notes, L"There are too many images for one page. The description of the last ones is in their place");
+                images -= i.data.size();
+                append_xml(out, "[" + s.text + "]");
+                return;
+            }
             out += "<img src=\"data:";
             append_xml(out, i.mime, true);
             out += ";base64,";
@@ -1004,15 +1097,19 @@ struct HtmlInline final : InlineSink {
             out += '>';
             return;
         }
-        size_t at = 0;
-        while (at < s.text.size()) {
-            const size_t nl = std::min(s.text.find('\n', at), s.text.size());
-            append_xml(out, s.text.data() + at, nl - at);
-            at = nl;
-            if (at < s.text.size()) {
-                out += "<br>\n";
-                at++;
+        // A browser shows several spaces as one, and a tab as a space.
+        size_t from = 0;
+        for (size_t i = 0; i <= s.text.size(); i++) {
+            const char c = i < s.text.size() ? s.text[i] : 0;
+            if (i < s.text.size() && c != '\n' && c != '\t' && !(c == ' ' && after_space)) {
+                after_space = c == ' ';
+                continue;
             }
+            append_xml(out, s.text.data() + from, i - from);
+            from = i + 1;
+            if (i < s.text.size())
+                out += c == '\n' ? "<br>\n" : c == '\t' ? "\u00A0\u00A0\u00A0 " : "\u00A0";
+            after_space = i < s.text.size() ? c != ' ' : after_space;
         }
     }
 };
@@ -1026,20 +1123,22 @@ static void align_attribute(std::string& out, uint8_t align)
         cat(out, {" style=\"text-align:", names[align], "\""});
 }
 
-std::string write_html(const Doc& doc)
+std::string write_html(const Doc& doc, const Stop& stop, std::vector<std::wstring>* notes)
 {
     std::string out = "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>";
     append_xml(out, doc.title);
     out += "</title>\n";
     out += kPage;
     out += "</head>\n<body>\n";
-    HtmlInline sink(out, doc);
+    HtmlInline sink(out, doc, stop, notes);
     const std::vector<std::string> names = heading_names(doc);
     Nesting nest;
     const auto opened = [&](const Nesting::Level& l) { out += l.quote ? "<blockquote>\n" : ""; };
     const auto closed = [&](const Nesting::Level& l) { out += l.quote ? "</blockquote>\n" : l.ordered ? "</li>\n</ol>\n" : "</li>\n</ul>\n"; };
     for (size_t n = 0; n < doc.blocks.size(); n++) {
         const Block& b = doc.blocks[n];
+        if (!(n & 255) && halt(stop, out.size()))
+            return "";
         const bool same = nest.move_to(b, opened, closed);
         switch (b.kind) {
         case BlockKind::ListItem:
@@ -1054,7 +1153,7 @@ std::string write_html(const Doc& doc)
                 nest.levels.push_back({false, b.ordered, b.level, b.number, 0, 0});
             }
             out += b.check < 0 ? "<li>" : b.check ? "<li class=\"t\"><input type=\"checkbox\" disabled checked> " : "<li class=\"t\"><input type=\"checkbox\" disabled> ";
-            walk_spans(b.spans, sink);
+            sink.write(b.spans);
             break;
         case BlockKind::Heading: {
             const std::string tag = "h" + std::to_string(std::max(1, std::min<int>(b.level, 6)));
@@ -1066,7 +1165,7 @@ std::string write_html(const Doc& doc)
             }
             align_attribute(out, b.align);
             out += '>';
-            walk_spans(b.spans, sink);
+            sink.write(b.spans);
             out += "</" + tag + ">\n";
             break;
         }
@@ -1085,10 +1184,14 @@ std::string write_html(const Doc& doc)
         case BlockKind::PageBreak: out += "<div class=\"p\" style=\"break-after:page\"></div>\n"; break;
         case BlockKind::Table: {
             out += "<table>\n";
-            size_t r = 0;
+            size_t r = 0, heads = b.header && !b.rows.empty(); // a cell cannot go from the header to the rest
+            for (size_t i = 0; heads && i < b.rows[0].size(); i++)
+                heads = std::max<size_t>(heads, b.rows[0][i].rowspan);
             for (const auto& row : b.rows) {
                 const bool head = b.header && r == 0;
-                out += head ? "<thead>\n<tr>" : r == (size_t)b.header ? "<tbody>\n<tr>" : "<tr>";
+                if (!(r & 255) && halt(stop, out.size()))
+                    return "";
+                out += head ? "<thead>\n<tr>" : r == heads ? "<tbody>\n<tr>" : "<tr>";
                 for (const TableCell& c : row) {
                     out += head ? "<th" : "<td";
                     if (c.colspan > 1)
@@ -1097,20 +1200,19 @@ std::string write_html(const Doc& doc)
                         cat(out, {" rowspan=\"", c.rowspan, "\""});
                     align_attribute(out, c.align);
                     out += '>';
-                    walk_spans(c.spans, sink);
+                    sink.write(c.spans);
                     out += head ? "</th>" : "</td>";
                 }
-                out += head ? "</tr>\n</thead>\n" : "</tr>\n";
-                r++;
+                out += ++r == heads ? "</tr>\n</thead>\n" : "</tr>\n";
             }
-            out += r > (size_t)b.header ? "</tbody>\n</table>\n" : "</table>\n";
+            out += r > heads ? "</tbody>\n</table>\n" : "</table>\n";
             break;
         }
         default:
             out += "<p";
             align_attribute(out, b.align);
             out += '>';
-            walk_spans(b.spans, sink);
+            sink.write(b.spans);
             out += "</p>\n";
         }
     }
