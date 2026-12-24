@@ -21,7 +21,7 @@ $flags = @('-Os', '-s', '-ffunction-sections', '-fdata-sections', '-DUNICODE', '
            '-D_WIN32_WINNT=0x0A00', '-DWINVER=0x0A00', '-DNTDDI_VERSION=0x0A00000B',
            '-Isrc', '-Isrc/core', '-Isrc/platform', '-Ithird_party')
 if ($env:LC_FLAGS) { $flags += $env:LC_FLAGS -split ' ' }
-$cxx = @('-std=c++17', '-Wall', '-Wextra', '-Wno-cast-function-type')
+$cxx = @('-std=c++17', '-fno-rtti', '-Wall', '-Wextra', '-Wno-cast-function-type')
 $libs = @('-lole32', '-loleaut32', '-luuid', '-lwindowscodecs', '-ldwrite', '-ldwmapi', '-luxtheme', '-lgdi32',
           '-luser32', '-lshell32', '-lshlwapi', '-lcomdlg32', '-lcomctl32', '-ladvapi32', '-limm32')
 

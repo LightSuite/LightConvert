@@ -1,9 +1,15 @@
 #include "win.h"
 
+#include <cstdlib>
 #include <shellapi.h>
 
 #include "cli.h"
 #include "ui/main_window.h"
+
+// The one of the library writes the name of the exception, and brings 87 KB to do it.
+namespace __gnu_cxx {
+void __verbose_terminate_handler() { abort(); }
+}
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
 {
