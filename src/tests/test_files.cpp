@@ -1,3 +1,4 @@
+#include "engines.h"
 #include "files.h"
 #include "test_util.h"
 
@@ -75,6 +76,22 @@ TEST_GROUP(output_set)
         CHECK(set.next(L"page 1", &path, &error) && put(path, "page"));
     }
     CHECK(count(dir) == 2);
+}
+
+TEST_GROUP(internet_mark)
+{
+    const std::wstring dir = test_folder(), mark = L":Zone.Identifier";
+    Job job;
+    job.input = dir + L"\\a.csv";
+    job.output_dir = dir;
+    job.from = Fmt::Csv;
+    job.to = Fmt::Json;
+    CHECK(put(job.input, "a,b\n1,2\n"));
+    Result r = convert(job);
+    CHECK(r.ok && r.files.size() == 1 && !file_exists(r.files[0] + mark));
+    CHECK(put(job.input + mark, "[ZoneTransfer]\r\nZoneId=3\r\n"));
+    r = convert(job);
+    CHECK(r.ok && r.files.size() == 1 && get(r.files[0] + mark) == "[ZoneTransfer]\r\nZoneId=3\r\n");
 }
 
 TEST_GROUP(place_results)
