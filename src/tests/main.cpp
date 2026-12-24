@@ -36,10 +36,18 @@ std::wstring test_folder()
     return folders.back();
 }
 
+int run_fuzz(int argc, char** argv);
+
 // With a name as argument it runs only the groups that contain it.
 int main(int argc, char** argv)
 {
     const ComThread com;
+    if (argc > 1 && !strcmp(argv[1], "--fuzz")) {
+        const int code = run_fuzz(argc, argv);
+        for (const std::wstring& f : folders)
+            remove_folder(f);
+        return code;
+    }
     for (const Group& g : groups())
         if (argc < 2 || strstr(g.name, argv[1]))
             g.run();
