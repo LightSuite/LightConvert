@@ -1,4 +1,3 @@
-// build: -O2
 /* Changes for LightConvert: these options, which leave out what is not used, and no assert():
  * a damaged file must not close the program. The rest is the original file. */
 #define STB_VORBIS_NO_STDIO

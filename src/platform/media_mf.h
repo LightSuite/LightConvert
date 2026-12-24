@@ -156,6 +156,7 @@ private:
     int64_t audio_frames_ = 0;
     int audio_rate_ = 0, audio_channels_ = 0, audio_bits_ = 16;
     // The MP3 and WMA encoders of Windows lose the end of the sound when it is not whole frames.
+    bool flac_ = false;
     size_t unit_ = 1, spare_ = 0;
     int64_t mp3_samples_ = 0; // without the silence of the end
     std::wstring path_;

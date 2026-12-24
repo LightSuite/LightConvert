@@ -1,4 +1,3 @@
-// build: -O2
 #include "pcm.h"
 
 #include <algorithm>

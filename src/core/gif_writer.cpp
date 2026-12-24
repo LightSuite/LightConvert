@@ -1,5 +1,3 @@
-// build: -O2
-// Choosing colors is most of the time of a GIF: 40% less than with -Os for 1 KB.
 #include "gif_writer.h"
 
 #include <algorithm>

@@ -1,5 +1,5 @@
-// build: -O3
-// Runs for every frame of a video. Against -Os it takes a third of the time and adds 5 KB.
+// build: -O2
+// Runs for every frame of a video. Against -Os it takes 70% of the time to make pixels, for 3 KB.
 #include "pixels.h"
 
 #include <emmintrin.h>
@@ -49,9 +49,9 @@ void PlaneScaler::Axis::prepare(int from_size, int to_size)
     }
 }
 
-template <int C> static void scale_row(const uint8_t* __restrict src, int16_t* __restrict to, int width, const int* start, const int16_t* weights, int taps)
+static void scale_row(const uint8_t* src, int16_t* to, int width, const int* start, const int16_t* weights, int taps, int channels)
 {
-    if (C == 1 && taps % 8 == 0) {
+    if (channels == 1 && taps % 8 == 0) {
         const __m128i zero = _mm_setzero_si128();
         for (int x = 0; x < width; x++, weights += taps) {
             const uint8_t* p = src + start[x];
@@ -64,15 +64,14 @@ template <int C> static void scale_row(const uint8_t* __restrict src, int16_t* _
         }
         return;
     }
-    for (int x = 0; x < width; x++, weights += taps) {
-        const uint8_t* p = src + start[x] * C;
-        int sum[C] = {};
-        for (int k = 0; k < taps; k++)
-            for (int c = 0; c < C; c++)
-                sum[c] += p[k * C + c] * weights[k];
-        for (int c = 0; c < C; c++)
-            to[x * C + c] = (int16_t)((sum[c] + 128) >> 8); // 6 bits more than the pixel
-    }
+    for (int x = 0; x < width; x++, weights += taps)
+        for (int c = 0; c < channels; c++) {
+            const uint8_t* p = src + start[x] * channels + c;
+            int sum = 128;
+            for (int k = 0; k < taps; k++)
+                sum += p[k * channels] * weights[k];
+            *to++ = (int16_t)(sum >> 8); // 6 bits more than the pixel
+        }
 }
 
 void PlaneScaler::scale(const uint8_t* src, int stride, int width, int height, int channels, uint8_t* to, int to_stride, int to_width, int to_height)
@@ -96,27 +95,20 @@ void PlaneScaler::scale(const uint8_t* src, int stride, int width, int height, i
         for (done = std::max(done, first); done < first + ring; done++) {
             int16_t* row = &rows_[(size_t)(done % ring) * line];
             const uint8_t* s = src + (ptrdiff_t)done * stride;
-            if (channels == 1)
-                scale_row<1>(s, row, to_width, x_.start.data(), x_.weights.data(), x_.taps);
-            else if (channels == 2 && x_.taps % 8 == 0) {
-                // Each color by itself goes 3 times faster than both together.
-                split_.resize((size_t)width * 2);
-                halves_.resize((size_t)to_width * 2);
-                uint8_t *u = split_.data(), *v = u + width;
-                for (int i = 0; i < width; i++) {
-                    u[i] = s[i * 2];
-                    v[i] = s[i * 2 + 1];
-                }
-                scale_row<1>(u, halves_.data(), to_width, x_.start.data(), x_.weights.data(), x_.taps);
-                scale_row<1>(v, halves_.data() + to_width, to_width, x_.start.data(), x_.weights.data(), x_.taps);
-                for (int i = 0; i < to_width; i++) {
-                    row[i * 2] = halves_[(size_t)i];
-                    row[i * 2 + 1] = halves_[(size_t)(to_width + i)];
-                }
-            } else if (channels == 2)
-                scale_row<2>(s, row, to_width, x_.start.data(), x_.weights.data(), x_.taps);
-            else
-                scale_row<4>(s, row, to_width, x_.start.data(), x_.weights.data(), x_.taps);
+            if (channels == 1 || x_.taps % 8) {
+                scale_row(s, row, to_width, x_.start.data(), x_.weights.data(), x_.taps, channels);
+                continue;
+            }
+            // Each color by itself goes 3 times faster than all together.
+            split_.resize((size_t)width);
+            halves_.resize((size_t)to_width);
+            for (int c = 0; c < channels; c++) {
+                for (int i = 0; i < width; i++)
+                    split_[(size_t)i] = s[i * channels + c];
+                scale_row(split_.data(), halves_.data(), to_width, x_.start.data(), x_.weights.data(), x_.taps, 1);
+                for (int i = 0; i < to_width; i++)
+                    row[i * channels + c] = halves_[(size_t)i];
+            }
         }
         const int16_t* weights = &y_.weights[(size_t)y * ring];
         std::fill(sums_.begin(), sums_.end(), 1 << 19);
@@ -139,7 +131,13 @@ void PlaneScaler::scale(const uint8_t* src, int stride, int width, int height, i
                 sums[x] += row[x] * w + row2[x] * w2;
         }
         uint8_t* out = to + (ptrdiff_t)y * to_stride;
-        for (int x = 0; x < line; x++) {
+        int x = 0;
+        for (; x + 16 <= line; x += 16) {
+            const __m128i* i = (const __m128i*)(sums + x);
+            const auto four = [&](int n) { return _mm_srai_epi32(_mm_loadu_si128(i + n), 20); };
+            _mm_storeu_si128((__m128i*)(out + x), _mm_packus_epi16(_mm_packs_epi32(four(0), four(1)), _mm_packs_epi32(four(2), four(3))));
+        }
+        for (; x < line; x++) {
             const int v = sums[x] >> 20;
             out[x] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
         }

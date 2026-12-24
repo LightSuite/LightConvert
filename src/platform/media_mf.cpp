@@ -43,13 +43,19 @@ std::wstring media_error(HRESULT hr)
     case MF_E_DRM_UNSUPPORTED: return L"The file is protected against copying";
     case MF_E_INVALIDMEDIATYPE:
     case MF_E_TOPO_CODEC_NOT_FOUND: return L"This Windows does not have the codec that the file needs";
-    default: return error_text(hr);
+    default: {
+        // The codes of Media Foundation say nothing to anybody.
+        char code[16];
+        snprintf(code, sizeof(code), " (0x%08lX)", (unsigned long)hr);
+        return HRESULT_FACILITY(hr) == 13 || hr == E_FAIL ? std::wstring(L"The file is damaged or has something that Windows does not support") + widen(code) : error_text(hr);
+    }
     }
 }
 
 std::wstring codec_error(const GUID& subtype, HRESULT hr)
 {
-    if (hr != MF_E_TOPO_CODEC_NOT_FOUND && hr != MF_E_INVALIDMEDIATYPE && hr != MF_E_UNSUPPORTED_BYTESTREAM_TYPE)
+    // E_FAIL is what the decoder says of a variant that it does not know, like H.264 of 10 bits.
+    if (hr != MF_E_TOPO_CODEC_NOT_FOUND && hr != MF_E_INVALIDMEDIATYPE && hr != MF_E_UNSUPPORTED_BYTESTREAM_TYPE && hr != E_FAIL)
         return media_error(hr);
     if (subtype == MFVideoFormat_HEVC || subtype == MFVideoFormat_HEVC_ES || subtype.Data1 == 0x31637668 || subtype.Data1 == 0x31766568)
         return need_text(Need::Hevc);
@@ -134,6 +140,9 @@ Com<IMFSample> new_sample(DWORD bytes, Com<IMFMediaBuffer>* buffer, BYTE** data)
 
 MediaWriter::~MediaWriter()
 {
+    // Leaving the FLAC encoder of Windows with work inside can block it for ever.
+    if (writer_ && flac_ && audio_frames_)
+        writer_->Finalize();
     // The file must be closed before its owner deletes it.
     writer_.reset();
     if (file_)
@@ -171,6 +180,7 @@ HRESULT MediaWriter::add_audio(const AudioPlan& p)
     audio_bits_ = p.bits;
     GUID sub{};
     p.type->GetGUID(MF_MT_SUBTYPE, &sub);
+    flac_ = sub == MFAudioFormat_FLAC;
     if (sub == MFAudioFormat_MP3) {
         unit_ = p.rate < 32000 ? 576 : 1152;
         spare_ = unit_ * 8; // it keeps from 0 to 3 frames, it depends on the bitrate
