@@ -206,12 +206,6 @@ std::string write_plain(const Doc& doc, const Stop& stop)
     std::string out;
     Nesting nest;
     const auto nothing = [](const Nesting::Level&) {};
-    const auto prefix = [&](size_t count) {
-        std::string s;
-        for (size_t i = 0; i < count; i++)
-            s += nest.levels[i].quote ? "> " : std::string((size_t)nest.levels[i].width, ' ');
-        return s;
-    };
     BlockKind last = BlockKind::PageBreak;
     int last_level = 0;
     for (const Block& b : doc.blocks) {
@@ -223,13 +217,13 @@ std::string write_plain(const Doc& doc, const Stop& stop)
             out += '\n';
         last = b.kind;
         last_level = b.level;
-        std::string first = prefix(nest.levels.size() - same), before = first;
+        std::string first = nest.prefix(nest.levels.size() - same), before = first;
         if (item) {
             std::string marker = b.ordered ? std::to_string(b.number) + ". " : "- ";
             if (same)
                 nest.levels.pop_back();
             nest.levels.push_back({false, b.ordered, b.level, b.number, (int)marker.size(), 0});
-            before = prefix(nest.levels.size());
+            before = nest.prefix(nest.levels.size());
             if (b.check >= 0)
                 marker += b.check ? "[x] " : "[ ] ";
             first += marker;

@@ -272,7 +272,7 @@ private:
     std::vector<Span> spans_;
     bool space_ = false;
     std::string run_, language_;
-    std::vector<const char*> no_end_[kHtmlTags]; // the ones to skip that are never closed
+    std::vector<size_t> no_end_[kHtmlTags]; // the ones to skip that are never closed
 
     Block table_;
     TableCell cell_;
@@ -331,8 +331,7 @@ void HtmlReader::add(const std::string& s)
         add_text(to, l.ordered ? std::to_string(l.number) + ". " : "\xE2\x80\xA2 ");
         lists_[now_.depth - 1].fresh = false;
     }
-    static const std::string none;
-    add_text(to, s, now_.style, now_.link < 0 ? none : in_.link(links_[(size_t)now_.link]));
+    add_text(to, s, now_.style, now_.link < 0 ? kNoLink : in_.link(links_[(size_t)now_.link]));
 }
 
 // The space between two texts. It has a style or a link only if both of them do, because "**a **b"
@@ -340,9 +339,8 @@ void HtmlReader::add(const std::string& s)
 void HtmlReader::add_space()
 {
     std::vector<Span>& to = target();
-    static const std::string none;
-    const std::string& link = now_.link < 0 ? none : links_[(size_t)now_.link];
-    add_text(to, " ", to.back().style & now_.style, to.back().link == link ? link : none);
+    const std::string& link = now_.link < 0 ? kNoLink : links_[(size_t)now_.link];
+    add_text(to, " ", to.back().style & now_.style, to.back().link == link ? link : kNoLink);
 }
 
 // What is still to be written before something that is not text.
@@ -635,8 +633,8 @@ bool HtmlReader::skip_content(int id)
 {
     const char* from = p_;
     bool words = false;
-    std::vector<const char*>& lost = no_end_[id];
-    if (!lost.empty() && (kKinds[id] == R || std::binary_search(lost.begin(), lost.end(), from)))
+    std::vector<size_t>& lost = no_end_[id];
+    if (!lost.empty() && (kKinds[id] == R || std::binary_search(lost.begin(), lost.end(), (size_t)from)))
         return false;
     if (kKinds[id] == R) {
         const std::string name = kNames[id];
@@ -649,7 +647,7 @@ bool HtmlReader::skip_content(int id)
                 break;
         }
         if (p_ == end_ && (id == Tag_title || id == Tag_textarea)) {
-            lost.push_back(from);
+            lost.push_back((size_t)from);
             p_ = from;
             return false;
         }
@@ -667,7 +665,8 @@ bool HtmlReader::skip_content(int id)
         p_ = gt ? gt + 1 : end_;
     } else {
         const int part = part_of(id);
-        std::vector<const char*> open(1, from);
+        std::vector<size_t> open;
+        open.push_back((size_t)from);
         int inside[kHtmlTags] = {}; // tags that are open since here
         HtmlTag t;
         size_t steps = 0;
@@ -701,7 +700,7 @@ bool HtmlReader::skip_content(int id)
             if (t.id == id && t.close)
                 open.pop_back();
             else if (t.id == id)
-                open.push_back(p_);
+                open.push_back((size_t)p_);
         }
         if (!open.empty() && !part) {
             // Each one that has no end, so this looks only once.
@@ -740,7 +739,7 @@ void HtmlReader::open_tag()
         if (anchor->value_size && !in_cell_) {
             if (kind & B)
                 boundary();
-            in_.anchors.emplace(tag_.get("id"), (int)doc_.blocks.size());
+            remember(in_.anchors, tag_.get("id"), (int)doc_.blocks.size());
         }
     }
     switch (id) {
@@ -844,7 +843,7 @@ void HtmlReader::open_tag()
     switch (id) {
     case Tag_a:
         if (tag_.find("name") && !in_cell_)
-            in_.anchors.emplace(tag_.get("name"), (int)doc_.blocks.size());
+            remember(in_.anchors, tag_.get("name"), (int)doc_.blocks.size());
         if (tag_.find("href")) {
             links_.push_back(tag_.get("href"));
             now_.link = links_.back().empty() ? -1 : (int)links_.size() - 1;
@@ -1079,9 +1078,7 @@ struct HtmlInline final : InlineSink {
             after_space = false;
             images += i.data.size();
             if (images > kMostImageText) {
-                static const wchar_t text[] = L"There are too many images for one page. The description of the last ones is in their place";
-                if (notes && (notes->empty() || notes->back() != text))
-                    notes->push_back(text);
+                add_note(notes, L"There are too many images for one page. The description of the last ones is in their place");
                 images -= i.data.size();
                 append_xml(out, "[" + s.text + "]");
                 return;

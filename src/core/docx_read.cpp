@@ -122,12 +122,14 @@ template <class T> struct Named {
     }
     T& add(const std::string& id)
     {
-        const auto i = index.emplace(id, (int)items.size());
-        if (i.second)
+        const size_t i = (size_t)remember(index, id, (int)items.size());
+        if (i == items.size())
             items.emplace_back();
-        return items[(size_t)i.first->second];
+        return items[i];
     }
 };
+
+void put_label(std::vector<Span>& spans, const std::string& label) { spans.insert(spans.begin(), Span{label + " ", 0, std::string(), -1}); }
 
 struct Relation {
     std::string target, type;
@@ -181,6 +183,7 @@ private:
     void page_break();
     void image(const std::string& id);
     void end_table();
+    void cut_blocks(size_t n) { doc_.blocks.erase(doc_.blocks.begin() + (ptrdiff_t)n, doc_.blocks.end()); }
     void put_boxes(); // after what they are in
     std::string number_of(const std::string& num, int level, const Level** found, int* value);
     std::string address(const std::string& instruction) const;
@@ -236,7 +239,7 @@ private:
     std::string alt_, ruby_;
     Names notes_; // "f2" or "e2" to its number
     int notes_kind_ = 0;
-    size_t note_start_ = 0;
+    size_t note_start_ = SIZE_MAX; // of the open note
     Named<std::vector<Block>> note_text_;
     std::string note_id_;
 };
@@ -723,7 +726,7 @@ void DocxReader::end_paragraph()
         else if (para_.align >= 0 || s.para.align >= 0)
             table_.rows.back().back().cell.align = (uint8_t)((para_.align >= 0 ? para_.align : s.para.align) % 3);
         if (item && !blank)
-            add_text(to, look->format == Bullet ? "\u2022 " : label + " ");
+            add_text(to, look->format == Bullet ? "\u2022 " : (label + " ").c_str());
         append_spans(to, std::move(spans));
         return;
     }
@@ -772,7 +775,7 @@ void DocxReader::end_paragraph()
             b.kind = BlockKind::Heading;
             b.level = (uint8_t)heading;
             if (look && look->format != Bullet && look->format != NoNumber && !label.empty())
-                spans.insert(spans.begin(), Span{label + " ", 0, std::string(), -1});
+                put_label(spans, label);
             bool bold = true;
             for (const Span& sp : spans)
                 bold = bold && (sp.style & kBold || sp.text.find_first_not_of(' ') == std::string::npos || (&sp == &spans[0] && look));
@@ -782,7 +785,7 @@ void DocxReader::end_paragraph()
                 doc_.title = plain_text(spans);
             items_ = 0;
         } else if (labeled) {
-            spans.insert(spans.begin(), Span{label + " ", 0, std::string(), -1});
+            put_label(spans, label);
             items_ = std::min(items_, level);
             b.level = (uint8_t)items_;
         } else if (item) {
@@ -877,7 +880,7 @@ void DocxReader::image(const std::string& id)
         if (part(path, &data, 128u << 20))
             index = add_image_data(in_, std::vector<uint8_t>(data.begin(), data.end()), width_, height_);
         std::swap(budget_, image_budget_);
-        in_.images[key] = index;
+        remember(in_.images, key, index);
     }
     if (index < 0) {
         in_.note(L"Some images are in a format of Windows drawings (EMF, WMF) or damaged, and were left out");
@@ -967,8 +970,8 @@ void DocxReader::end_table()
                 b.rows[r].push_back(std::move(c.cell));
                 continue;
             }
-            if (above.size() < end)
-                above.resize(end, {SIZE_MAX, 0});
+            while (above.size() < end)
+                above.push_back({SIZE_MAX, 0});
             if (c.goes_on && above[c.column].first != SIZE_MAX) {
                 b.rows[above[c.column].first][above[c.column].second].rowspan++;
                 if (!c.cell.spans.empty())
@@ -1089,8 +1092,8 @@ void DocxReader::open(XmlReader& x, int tag)
     }
     case Tag_bookmarkStart: {
         const std::string name = x.get("name");
-        if (boxes_.empty() && !table_.in_cell)
-            in_.anchors.emplace(name, (int)doc_.blocks.size());
+        if (boxes_.empty() && !table_.in_cell && note_id_.empty())
+            remember(in_.anchors, name, (int)doc_.blocks.size());
         return;
     }
     case Tag_fldSimple: link_ = address(x.get("instr")); return;
@@ -1118,7 +1121,7 @@ void DocxReader::open(XmlReader& x, int tag)
     case Tag_endnoteReference: {
         const std::string id = (tag == Tag_footnoteReference ? "f" : "e") + x.get("id");
         const int next = (int)notes_.size() + 1;
-        text("[" + std::to_string(notes_.emplace(id, next).first->second) + "]", kSuper);
+        text("[" + std::to_string(remember(notes_, id, next)) + "]", kSuper);
         return;
     }
     case Tag_footnote:
@@ -1329,8 +1332,9 @@ void DocxReader::close(int tag)
                 std::vector<Block>& to = note_text_.add(note_id_);
                 std::move(doc_.blocks.begin() + (ptrdiff_t)note_start_, doc_.blocks.end(), std::back_inserter(to));
             }
-            doc_.blocks.resize(note_start_);
+            cut_blocks(note_start_);
         }
+        note_start_ = SIZE_MAX; // a damaged file can close another one
         return;
     }
 }
@@ -1403,20 +1407,18 @@ bool DocxReader::run(const void* data, size_t size, std::wstring* error)
 
     if (!notes_.empty() && !in_.stopped()) {
         // The notes can have other notes only in damaged files.
-        const Names wanted = notes_;
+        std::vector<const std::string*> order(notes_.size());
+        for (const auto& n : notes_)
+            order[(size_t)n.second - 1] = &n.first;
         const size_t end = doc_.blocks.size();
-        const Names anchors = in_.anchors;
         for (const std::string& n : notes)
             if (part(n, &xml)) {
                 fix_text(xml);
                 relations(n);
                 content(xml);
             }
-        in_.anchors = anchors;
-        doc_.blocks.resize(end);
-        std::vector<const std::string*> order(wanted.size());
-        for (const auto& n : wanted)
-            order[(size_t)n.second - 1] = &n.first;
+        if (end < doc_.blocks.size())
+            cut_blocks(end);
         bool first = true;
         for (size_t i = 0; i < order.size(); i++) {
             std::vector<Block>* t = note_text_.find(*order[i]);
@@ -1431,7 +1433,7 @@ bool DocxReader::run(const void* data, size_t size, std::wstring* error)
             std::vector<Span>& spans = (*t)[0].spans;
             if (!spans.empty())
                 spans[0].text.erase(0, std::min(spans[0].text.find_first_not_of(' '), spans[0].text.size()));
-            spans.insert(spans.begin(), Span{"[" + std::to_string(i + 1) + "] ", 0, std::string(), -1});
+            put_label(spans, "[" + std::to_string(i + 1) + "]");
             std::move(t->begin(), t->end(), std::back_inserter(doc_.blocks));
         }
     }

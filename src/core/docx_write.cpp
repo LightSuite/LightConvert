@@ -103,12 +103,6 @@ struct DocxWriter final : InlineSink {
 
     DocxWriter(const Doc& d, ZipWriter& z, const Stop& s, std::vector<std::wstring>* n) : doc(d), zip(z), notes(n) { stop = &s; }
 
-    void note(const wchar_t* text)
-    {
-        if (notes && std::find(notes->begin(), notes->end(), text) == notes->end())
-            notes->push_back(text);
-    }
-
     bool flush(size_t limit)
     {
         failed = failed || (!(++steps & 63) && *stop && (*stop)());
@@ -133,16 +127,16 @@ struct DocxWriter final : InlineSink {
             // Word does not open a file with one of these in the name of a server.
             const size_t server = target.find("://");
             if (server != std::string::npos && target.substr(server + 3, target.find_first_of("/?#", server + 3) - server - 3).find('%') != std::string::npos) {
-                note(L"Some links have addresses that Word does not accept, and are plain text now");
+                add_note(notes, L"Some links have addresses that Word does not accept, and are plain text now");
                 return;
             }
-            const auto known = links.emplace(target, next_rel);
-            if (known.second) {
+            const int id = remember(links, target, next_rel);
+            if (id == next_rel) {
                 cat(rels, {"<Relationship Id=\"rId", next_rel++, "\" Type=\"" RELS "/hyperlink\" Target=\""});
                 append_xml(rels, target, true);
                 rels += "\" TargetMode=\"External\"/>";
             }
-            cat(out, {"<w:hyperlink r:id=\"rId", known.first->second, "\">"});
+            cat(out, {"<w:hyperlink r:id=\"rId", id, "\">"});
         }
         in_link = true;
     }
@@ -233,7 +227,7 @@ struct DocxWriter final : InlineSink {
         if (!ordered_num || count[level] + 1 != number) {
             if (next_num > 2040) {
                 ordered_num = 0;
-                note(L"Word has a limit of about 2000 numbered lists. The numbers of the last ones are plain text");
+                add_note(notes, L"Word has a limit of about 2000 numbered lists. The numbers of the last ones are plain text");
                 return 0;
             }
             const int id = next_num++;
@@ -294,7 +288,7 @@ struct DocxWriter final : InlineSink {
         const Grid g = make_grid(b);
         const std::string indent = std::to_string(360 * (std::min<int>(b.quote, kMaxQuote) + b.level));
         if (g.columns > kColumns || g.rows.size() > kRows)
-            note(L"Word has a limit of 63 columns and 32767 rows, so big tables are in several pieces");
+            add_note(notes, L"Word has a limit of 63 columns and 32767 rows, so big tables are in several pieces");
         for (size_t r0 = 0; r0 < g.rows.size(); r0 += kRows)
             for (size_t c0 = 0; c0 < g.columns; c0 += kColumns) {
                 const size_t c1 = std::min(c0 + kColumns, g.columns), r1 = std::min(r0 + kRows, g.rows.size());
@@ -367,7 +361,7 @@ struct DocxWriter final : InlineSink {
             if (e == std::string::npos)
                 e = t.size();
             part.spans.clear();
-            add_text(part.spans, t.data() + at, e - at);
+            add_text(part.spans, Piece(t.data() + at, e - at));
             paragraph(part, 0);
             if (!flush(1 << 18))
                 return false;
@@ -407,7 +401,7 @@ bool write_docx(const Doc& doc, bool letter, ZipWriter& zip, const Stop& stop, s
     const std::vector<std::string> names = heading_names(doc);
     for (size_t i = 0; i < names.size(); i++)
         if (!names[i].empty())
-            w.headings.emplace(names[i], (int)i);
+            remember(w.headings, names[i], (int)i);
     w.out = kXml;
     w.out += "<w:document " MAIN " xmlns:r=\"" RELS "\" xmlns:wp=\"" OFFICE "drawingml/2006/wordprocessingDrawing\" xmlns:a=\"" OFFICE "drawingml/2006/main\" xmlns:pic=\"" OFFICE "drawingml/2006/picture\"><w:body>";
     for (size_t i = 0; i < doc.blocks.size(); i++) {

@@ -12,6 +12,9 @@
 using Names = std::map<std::string, int>;
 using Stop = std::function<bool()>;
 
+int& remember(Names& names, const std::string& name, int value); // the value of a new name, or the one it had
+void add_note(std::vector<std::wstring>* notes, const wchar_t* text); // once
+
 static const int kMaxQuote = 16;    // deeper quotes and lists stay at this depth
 static const int kMaxListLevel = 8; // 0 to 8, as in Word
 
@@ -28,7 +31,7 @@ struct DocInput {
     bool too_big = false;           // the document has too many parts, so it is not complete
 
     explicit DocInput(Doc& d) : doc(d) {}
-    void note(const wchar_t* text);
+    void note(const wchar_t* text) { add_note(&doc.notes, text); }
     // True when the reader must end. parts are the ones that are not in the document yet.
     bool stopped(size_t parts = 0);
     // Each piece of text has a copy of its address, so a small file with a long one could use
@@ -37,9 +40,6 @@ struct DocInput {
     const std::string& link(const std::string& url);
 };
 
-// Appends text, to the last span if it looks the same.
-void add_text(std::vector<Span>& spans, const char* s, size_t n, uint8_t style = 0, const std::string& link = std::string());
-inline void add_text(std::vector<Span>& spans, const std::string& s, uint8_t style = 0, const std::string& link = std::string()) { add_text(spans, s.data(), s.size(), style, link); }
 void append_spans(std::vector<Span>& to, std::vector<Span>&& from);
 std::string plain_text(const std::vector<Span>& spans);
 
@@ -50,10 +50,15 @@ struct Piece {
     static const size_t kToEnd = (size_t)-1;
     Piece(const char* t) : s(t), n(kToEnd) {}
     Piece(const std::string& t) : s(t.data()), n(t.size()) {}
+    Piece(const char* t, size_t size) : s(t), n(size) {}
     Piece(int v) : s(nullptr), n((size_t)v) {}
     Piece(size_t v) : s(nullptr), n(v) {}
 };
 void cat(std::string& out, std::initializer_list<Piece> parts);
+
+// Appends text, to the last span if it looks the same.
+extern const std::string kNoLink;
+void add_text(std::vector<Span>& spans, Piece text, uint8_t style = 0, const std::string& link = kNoLink);
 
 // An image from a data: address or from a file next to the document. A remote one becomes a
 // link, and one that cannot be read becomes its description. Sizes in points, 0 if unknown.
@@ -130,6 +135,7 @@ struct Nesting {
     // means that it follows the item that is on top: same list.
     bool move_to(const Block& b, const std::function<void(const Level&)>& opened, const std::function<void(const Level&)>& closed);
     int quotes() const;
+    std::string prefix(size_t count) const; // what goes before a line that is inside of them, in text files
 };
 
 // Position of a name in a sorted list of names, or -1.

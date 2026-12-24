@@ -635,8 +635,7 @@ void Inline::parse(const std::string& s, std::vector<Span>& out)
 
     int depth[7] = {};
     static const int kStyleOf[3] = {0, 1, 3}; // bit number of bold, italic and strikethrough
-    const std::string none;
-    const std::string* link = &none;
+    const std::string* link = &kNoLink;
     const auto style = [&] {
         uint8_t bits = 0;
         for (int i = 0; i < 7; i++)
@@ -648,12 +647,12 @@ void Inline::parse(const std::string& s, std::vector<Span>& out)
         if (!(++steps & 255) && in_.stopped(out.size()))
             return;
         switch (t.kind) {
-        case Text: add_text(out, text_.data() + t.from, t.to - t.from, style() | t.style, in_.link(*link)); break;
-        case Address: add_text(out, text_.data() + t.from, t.to - t.from, style(), link->empty() ? url(t.link) : in_.link(*link)); break;
+        case Text: add_text(out, Piece(text_.data() + t.from, t.to - t.from), style() | t.style, in_.link(*link)); break;
+        case Address: add_text(out, Piece(text_.data() + t.from, t.to - t.from), style(), link->empty() ? url(t.link) : in_.link(*link)); break;
         case Run:
             for (int i = 0; i < 3; i++)
                 depth[kStyleOf[i]] -= t.closes[i];
-            add_text(out, std::string(t.to, t.mark), style(), t.to ? in_.link(*link) : none);
+            add_text(out, std::string(t.to, t.mark), style(), t.to ? in_.link(*link) : kNoLink);
             for (int i = 0; i < 3; i++)
                 depth[kStyleOf[i]] += t.opens[i];
             break;
@@ -663,7 +662,7 @@ void Inline::parse(const std::string& s, std::vector<Span>& out)
                     depth[i] = std::max(0, depth[i] + (t.from ? -1 : 1));
             break;
         case LinkOpen: link = &url(t.link); break;
-        case LinkClose: link = &none; break;
+        case LinkClose: link = &kNoLink; break;
         case Image: add_image(in_, out, url(t.link), text_.substr(t.from, t.to - t.from), style(), *link, (float)t.opens[0], (float)t.opens[1]); break;
         case Nothing: add_text(out, t.style ? "![" : "[", style(), in_.link(*link)); break;
         }
@@ -869,7 +868,7 @@ void Reader::definitions()
         }
         if (!done)
             break;
-        if (links_.names.emplace(name, (int)links_.url.size()).second)
+        if (remember(links_.names, name, (int)links_.url.size()) == (int)links_.url.size())
             links_.url.push_back(url);
         p = done < end ? done + 1 : end;
     }
@@ -1673,10 +1672,12 @@ std::string inline_markdown(const std::vector<Span>& from, bool one_line, const 
         used |= s.style;
         image = image || s.image >= 0;
     }
-    const std::vector<Span> spans = used ? tidy(from) : from;
-    MarkdownInline text(spans, one_line, false, stop, images);
-    walk_spans(spans, text);
-    if (!MarkdownInline::marked(used) || image)
+    // Reading the result of a paragraph like this would need too much memory.
+    const bool huge = from.size() > 100000;
+    const std::vector<Span> spans = huge ? std::vector<Span>() : tidy(from);
+    MarkdownInline text(huge ? from : spans, one_line, huge, stop, images);
+    walk_spans(huge ? from : spans, text);
+    if (huge || !MarkdownInline::marked(used) || image)
         return text.out;
     // The rules of emphasis are hard to guess, so this reads the result to be sure.
     Doc ignored;
@@ -1709,8 +1710,8 @@ std::string write_markdown(const Doc& doc, const Stop& stop, std::vector<std::ws
     size_t bytes = 0;
     for (const DocImage& i : doc.images)
         fits.push_back((bytes += i.data.size()) <= kMostImageText);
-    if (notes && bytes > kMostImageText)
-        notes->push_back(L"There are too many images for one text file. The description of the last ones is in their place");
+    if (bytes > kMostImageText)
+        add_note(notes, L"There are too many images for one text file. The description of the last ones is in their place");
     size_t steps = 0;
     int opened = 0;
     char closed_marker = 0;
@@ -1721,12 +1722,6 @@ std::string write_markdown(const Doc& doc, const Stop& stop, std::vector<std::ws
             closed_marker = l.marker;
             closed_level = l.level;
         }
-    };
-    const auto prefix = [&](size_t count) {
-        std::string s;
-        for (size_t i = 0; i < count; i++)
-            s += nest.levels[i].quote ? "> " : std::string((size_t)nest.levels[i].width, ' ');
-        return s;
     };
     const auto end_line = [&] {
         while (!out.empty() && out.back() == ' ')
@@ -1760,7 +1755,7 @@ std::string write_markdown(const Doc& doc, const Stop& stop, std::vector<std::ws
         closed_level = -1;
         const bool same = nest.move_to(b, on_open, on_close);
         const bool item = b.kind == BlockKind::ListItem;
-        const std::string outside = prefix(nest.levels.size() - (size_t)opened - same);
+        const std::string outside = nest.prefix(nest.levels.size() - (size_t)opened - same);
         const bool other = item && !same && (closed_level == b.level || (b.ordered && b.number != 1) || b.spans.empty());
         if (!out.empty() && !(item && last == BlockKind::ListItem && !opened && !other)) {
             out += outside;
@@ -1774,16 +1769,16 @@ std::string write_markdown(const Doc& doc, const Stop& stop, std::vector<std::ws
             else if (closed_level == b.level && closed_marker == marker)
                 marker = b.ordered ? ')' : '*';
             const std::string start = b.ordered ? std::to_string(b.number) + marker + " " : std::string(1, marker) + " ";
-            cat(out, {prefix(nest.levels.size() - same), start});
+            cat(out, {nest.prefix(nest.levels.size() - same), start});
             if (same)
                 nest.levels.pop_back();
             nest.levels.push_back({false, b.ordered, b.level, b.number, (int)start.size(), marker});
             if (b.check >= 0)
                 out += b.check ? "[x] " : "[ ] ";
-            put(inline_markdown(b.spans, false, stop, fits), prefix(nest.levels.size()));
+            put(inline_markdown(b.spans, false, stop, fits), nest.prefix(nest.levels.size()));
             continue;
         }
-        const std::string before = prefix(nest.levels.size());
+        const std::string before = nest.prefix(nest.levels.size());
         switch (b.kind) {
         case BlockKind::Heading:
             cat(out, {before, std::string((size_t)std::max(1, std::min<int>(b.level, 6)), '#'), " "});

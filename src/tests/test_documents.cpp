@@ -341,6 +341,8 @@ TEST_GROUP(word_details)
     d = read_word(word_file(para(run("a") + "<w:r><w:footnoteReference w:id='1'/></w:r>"), styles, numbers, "<Relationship Id='x' Type='http://x/footnotes' Target='./a/../other/notes2.xml'/>", "<w:footnote w:id='1'>" + para(run("note")) + "</w:footnote>"));
     CHECK(noted(d, L"Footnotes are at the end") && dump(d).find("[1] note") != std::string::npos);
     CHECK(!noted(read(para("<w:r><w:footnoteReference w:id='1'/></w:r>")), L"Footnotes are at the end"));
+    // The end of a note that never started does not take the document.
+    SAME(dump(read_word(word_file(para(run("a") + "<w:r><w:footnoteReference w:id='1'/></w:r>") + para(run("b")), styles, numbers, "<Relationship Id='x' Type='http://x/footnotes' Target='other/notes2.xml'/>", "<w:footnot w:id='1'>" + para(run("note")) + "</w:footnote></w:footnote>"))), "P a{^:[1]}\nP b\n");
 
     // A cell that others cut is written once.
     d = read_with(read_html, "<table><tr><td>a<td rowspan=3>b<td>c<tr><td colspan=3>d<tr><td>e<td>f</table>");
@@ -414,6 +416,13 @@ TEST_GROUP(limits_of_documents)
     d = read_word(word_file("<w:p>" + image + many("<w:hyperlink r:id='L'><w:r><w:t>a</w:t></w:r></w:hyperlink><w:r><w:t>b</w:t></w:r>", 3000) + "</w:p>", "", "",
                             "<Relationship Id='L' Type='x/hyperlink' Target='http://x/" + big + "' TargetMode='External'/><Relationship Id='I' Type='x/image' Target='" + many("a/../", 100000) + "x.png'/>"));
     CHECK(text_size(d) < 80000000 && noted(d, L"Long addresses"));
+    // Addresses that are not long, but are many.
+    d = read_with(read_html, "<a href='http://x/" + std::string(80, 'z') + "'>" + many("<b>x</b>y", 400000));
+    CHECK(text_size(d) < 90000000 && noted(d, L"Long addresses"));
+    // A paragraph with too many pieces to read the result again.
+    d = read_with(read_markdown, many("a **b** *c* ", 26000));
+    CHECK(write_markdown(d).find("a <strong>b</strong> <em>c</em> a ") == 0);
+    SAME(dump(read_with(read_markdown, write_markdown(d))), dump(d));
     // An image that is used many times is in the page only while it fits.
     d = Doc();
     d.images.resize(1);
@@ -434,6 +443,9 @@ TEST_GROUP(limits_of_documents)
     CHECK(d.blocks.size() == 5001 && write_markdown(d).size() < 100000);
     d = read_with(read_html, many("<table><tr><td colspan=1000>a<td rowspan=2>b" + many("<tr>", 900) + "<tr><td>c</table>", 20));
     CHECK(d.blocks.size() > 20 && write_plain(d).size() < 100000000);
+    // With no room left, each table with a merged cell is text, and they keep their order.
+    d = read_with(read_html, "<table><tr>" + many("<td colspan=999>a", 4) + many("<tr>", 999) + "<tr><td>b</table>" + many("<table><tr><td colspan=99>c<td rowspan=99>d<tr><td>e</table>f", 30000));
+    CHECK(d.blocks.size() > 60000 && plain_text(d.blocks.back().spans) == "f" && plain_text(d.blocks[d.blocks.size() - 2].spans) == "e");
 
     for (const std::string& s : {"a\n=" + std::string(400000, ' ') + "x", "a\n=" + std::string(400000, ' ') + "\nz", many("<a/b=", 100000), "<table>\n" + many("\n", 200000) + "<tr><td>x</table>", many("<button>", 50000), many("<p hidden>", 50000), many("&zzzz;", 200000), many("<b> </b>", 50000)})
         for (const Reader read : {(Reader)read_markdown, (Reader)read_html})

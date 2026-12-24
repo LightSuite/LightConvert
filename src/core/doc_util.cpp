@@ -11,13 +11,13 @@
 
 static bool alnum(char c) { return (c >= '0' && c <= '9') || ((c | 32) >= 'a' && (c | 32) <= 'z'); }
 
-void DocInput::note(const wchar_t* text)
+void add_note(std::vector<std::wstring>* notes, const wchar_t* text)
 {
-    for (const std::wstring& n : doc.notes)
-        if (n == text)
-            return;
-    doc.notes.push_back(text);
+    if (notes && std::find(notes->begin(), notes->end(), text) == notes->end())
+        notes->push_back(text);
 }
+
+int& remember(Names& names, const std::string& name, int value) { return names.emplace(name, value).first->second; }
 
 static const size_t kMostParts = 7000000; // each one uses 100 to 200 bytes
 static const size_t kMostAddress = 8192;
@@ -30,7 +30,7 @@ bool DocInput::stopped(size_t parts)
 
 bool DocInput::fits(size_t size)
 {
-    if (size < 100)
+    if (size < 16) // it is inside of the string
         return true;
     if (size > room) {
         note(L"Long addresses or descriptions that repeat too many times were left out");
@@ -42,8 +42,7 @@ bool DocInput::fits(size_t size)
 
 const std::string& DocInput::link(const std::string& url)
 {
-    static const std::string none;
-    return fits(url.size()) ? url : none;
+    return fits(url.size()) ? url : kNoLink;
 }
 
 bool halt(const Stop& stop, size_t made)
@@ -73,8 +72,11 @@ int find_name(const char* const* names, int count, const char* s, size_t n)
 
 // ---- Text ----
 
-void add_text(std::vector<Span>& spans, const char* s, size_t n, uint8_t style, const std::string& link)
+const std::string kNoLink;
+
+void add_text(std::vector<Span>& spans, Piece text, uint8_t style, const std::string& link)
 {
+    const size_t n = text.n == Piece::kToEnd ? strlen(text.s) : text.n;
     if (!n)
         return;
     if (spans.empty() || spans.back().image >= 0 || spans.back().style != style || spans.back().link != link) {
@@ -82,7 +84,7 @@ void add_text(std::vector<Span>& spans, const char* s, size_t n, uint8_t style, 
         spans.back().style = style;
         spans.back().link = link;
     }
-    spans.back().text.append(s, n);
+    spans.back().text.append(text.s, n);
 }
 
 void append_spans(std::vector<Span>& to, std::vector<Span>&& from)
@@ -182,7 +184,7 @@ size_t html_entity(const char* p, const char* end, std::string& out, bool strict
             const char* name = t;
             while (alnum(*t))
                 t++;
-            names.emplace(std::string(name, t), (int)(t - kEntities));
+            remember(names, std::string(name, t), (int)(t - kEntities));
             next_utf8(t, t + 4);
         }
         return names;
@@ -364,7 +366,7 @@ void add_image(DocInput& in, std::vector<Span>& spans, const std::string& src, c
                 const std::string raw = unescape_url(src.substr(comma + 1));
                 index = add_image_data(in, std::vector<uint8_t>(raw.begin(), raw.end()), width, height);
             }
-            in.images[key] = index;
+            remember(in.images, key, index);
         }
     } else if (starts(src, "http:") || starts(src, "https:") || !src.compare(0, 2, "//")) {
         in.note(L"Images from the internet were not downloaded. They are links now");
@@ -373,7 +375,7 @@ void add_image(DocInput& in, std::vector<Span>& spans, const std::string& src, c
             const std::string path = src.substr(0, src.find_first_of("?#"));
             name = path.substr(path.rfind('/') + 1);
         }
-        add_text(spans, name.empty() ? "image" : name, style, link.empty() ? in.link(src) : link);
+        add_text(spans, name.empty() ? Piece("image") : Piece(name), style, link.empty() ? in.link(src) : link);
         return;
     } else if (!src.empty()) {
         // The same file with another size is another image.
@@ -385,7 +387,7 @@ void add_image(DocInput& in, std::vector<Span>& spans, const std::string& src, c
             std::vector<uint8_t> data;
             if (in.load && in.load(src, &data))
                 index = add_image_data(in, std::move(data), width, height);
-            in.images[key] = index;
+            remember(in.images, key, index);
         }
     }
     if (index < 0) {
@@ -454,14 +456,14 @@ Grid make_grid(const Block& table, size_t most)
             if (g.too_big)
                 return g;
             g.rows[r][column].first = true;
-            if (g.align.size() < column + 1)
-                g.align.resize(column + 1, 0xFF);
+            while (g.align.size() < column + 1)
+                g.align.push_back(0xFF);
             if (g.align[column] == 0xFF && !c.spans.empty() && (r || !table.header || table.rows.size() == 1 || c.align))
                 g.align[column] = c.align;
             column += wide;
         }
     }
-    g.align.resize(g.columns, 0);
+    g.align.resize(g.columns);
     for (uint8_t& a : g.align)
         a = a == 0xFF ? 0 : a;
     return g;
@@ -536,37 +538,45 @@ void finish_doc(Doc& doc)
     if (dropped)
         in.note(L"Links that are not web or mail addresses, or that are too long, were removed");
     size_t spare = kMostEmptyCells;
+    std::vector<Block> blocks; // all of them again, only when a table changes
+    bool changed = false;
     for (size_t i = 0; i < doc.blocks.size(); i++) {
-        if (doc.blocks[i].kind != BlockKind::Table)
-            continue;
-        limit_spans(doc.blocks[i]);
-        size_t cells = 0;
-        for (const auto& row : doc.blocks[i].rows)
-            cells += row.size();
-        const Grid g = make_grid(doc.blocks[i], cells + spare);
-        if (!g.too_big) {
-            spare -= std::max(g.columns * g.rows.size(), cells) - cells;
+        Block& b = doc.blocks[i];
+        bool sparse = false;
+        if (b.kind == BlockKind::Table) {
+            limit_spans(b);
+            size_t cells = 0;
+            for (const auto& row : b.rows)
+                cells += row.size();
+            const Grid g = make_grid(b, cells + spare);
+            sparse = g.too_big;
+            if (!sparse)
+                spare -= std::max(g.columns * g.rows.size(), cells) - cells;
+        }
+        if (!sparse) {
+            if (changed)
+                blocks.push_back(std::move(b));
             continue;
         }
+        if (!changed)
+            blocks.assign(std::make_move_iterator(doc.blocks.begin()), std::make_move_iterator(doc.blocks.begin() + (ptrdiff_t)i));
+        changed = true;
         in.note(L"Tables with too many empty cells became text, with one paragraph for each row");
-        std::vector<Block> lines;
-        for (auto& row : doc.blocks[i].rows) {
+        for (auto& row : b.rows) {
             Block line;
-            line.quote = doc.blocks[i].quote;
-            line.level = doc.blocks[i].level;
+            line.quote = b.quote;
+            line.level = b.level;
             for (TableCell& c : row) {
                 if (!c.spans.empty() && !line.spans.empty())
                     add_text(line.spans, "  ");
                 append_spans(line.spans, std::move(c.spans));
             }
             if (!line.spans.empty())
-                lines.push_back(std::move(line));
+                blocks.push_back(std::move(line));
         }
-        const auto at = doc.blocks.erase(doc.blocks.begin() + (ptrdiff_t)i);
-        doc.blocks.insert(at, std::make_move_iterator(lines.begin()), std::make_move_iterator(lines.end()));
-        i += lines.size();
-        i--;
     }
+    if (changed)
+        doc.blocks.swap(blocks);
 }
 
 std::vector<std::string> heading_names(const Doc& doc)
@@ -584,7 +594,7 @@ std::vector<std::string> heading_names(const Doc& doc)
                 name += '-';
             else if (alnum(c) || c == '_' || (uint8_t)c >= 128)
                 name += c >= 'A' && c <= 'Z' ? (char)(c | 32) : c;
-        const int n = seen[name]++;
+        const int n = remember(seen, name, 0)++;
         out[i] = n ? name + "-" + std::to_string(n) : name;
     }
     return out;
@@ -671,6 +681,14 @@ int Nesting::quotes() const
     for (const Level& l : levels)
         n += l.quote;
     return n;
+}
+
+std::string Nesting::prefix(size_t count) const
+{
+    std::string s;
+    for (size_t i = 0; i < count; i++)
+        s += levels[i].quote ? std::string("> ") : std::string((size_t)levels[i].width, ' ');
+    return s;
 }
 
 bool Nesting::move_to(const Block& b, const std::function<void(const Level&)>& opened, const std::function<void(const Level&)>& closed)
