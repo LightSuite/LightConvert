@@ -403,10 +403,6 @@ void finish_doc(Doc& doc)
                 s.link.clear();
                 dropped = true;
             }
-            // XML does not accept U+FFFE and U+FFFF, not even escaped.
-            for (size_t at = 0; (at = s.text.find("\xEF\xBF", at)) != std::string::npos; at += 3)
-                if (at + 2 < s.text.size() && (uint8_t)s.text[at + 2] >= 0xBE)
-                    s.text[at + 2] = '\xBD';
         }
         if (code)
             return;

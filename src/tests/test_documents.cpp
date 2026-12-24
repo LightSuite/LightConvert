@@ -235,6 +235,10 @@ TEST_GROUP(word_documents)
     // Lists that Word must count again, tables that are too wide for it, and hard addresses.
     Doc d = read_with(read_markdown, "3. a\n4. b\n   - c\n   - d\n\n     7. e\n5. f\n\nx\n\n1. g\n\n[a](http://exa%mple.com/%zz) [b](<http://a.b/c d|e>)");
     SAME(dump(read_word(zip_doc(d))), "N0#3 a\nN0#4 b\nL1 c\nL1 d\nN2#7 e\nN0#5 f\nP x\nN0#1 g\nP a {:b>http://a.b/c%20d%7Ce}\n");
+    // Characters that XML does not accept, in every place of the file.
+    d = read_word(zip_doc(read_with(read_html, "<title>t&#xFFFE;</title><p>a&#1;b&#xFFFF;<a href='https://a.b/&#xFFFF;'>l</a>")));
+    CHECK(d.title == "t\uFFFD");
+    SAME(dump(d), "P ab\uFFFD{:l>https://a.b/\uFFFD}\n");
     std::string many;
     for (int i = 0; i < 2100; i++)
         many += "5. a\n\nx\n\n"; // Word would lose the numbers of the last lists

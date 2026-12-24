@@ -194,7 +194,14 @@ void append_xml(std::string& out, const char* s, size_t n, bool attribute)
     size_t from = 0;
     for (size_t i = 0; i < n; i++) {
         const char* to = nullptr;
+        size_t used = 1;
         switch (s[i]) {
+        case '\xEF': // U+FFFE and U+FFFF, that XML does not accept
+            if (n - i > 2 && s[i + 1] == '\xBF' && (uint8_t)s[i + 2] >= 0xBE) {
+                to = "\xEF\xBF\xBD";
+                used = 3;
+            }
+            break;
         case '&': to = "&amp;"; break;
         case '<': to = "&lt;"; break;
         case '>': to = "&gt;"; break;
@@ -207,7 +214,8 @@ void append_xml(std::string& out, const char* s, size_t n, bool attribute)
         if (to) {
             out.append(s + from, i - from);
             out += to;
-            from = i + 1;
+            from = i + used;
+            i = from - 1;
         }
     }
     out.append(s + from, n - from);
