@@ -13,8 +13,8 @@ bool read_xlsx(Table& table, const ZipReader& zip, bool as_shown, const TableSte
 
 // Text cells are read with the plan of their column; the rest have their own type. Text is
 // never a formula. notes gets what does not fit in Excel. A file with two sheets of the same name
-// does not open, so same must know at least what Excel does.
-bool write_xlsx(const Table& table, const std::vector<std::vector<Column>>& columns, const ByteSink& out, const ZipWriter::Patch& patch, SameName same, const TableStep& step, std::vector<std::wstring>* notes);
+// does not open, so fold must know at least what Excel does.
+bool write_xlsx(const Table& table, const std::vector<std::vector<Column>>& columns, const ByteSink& out, const ZipWriter::Patch& patch, FoldName fold, const TableStep& step, std::vector<std::wstring>* notes);
 
 // What the format of a number shows.
 enum class Shows : uint8_t { Number, Date, Time, DateTime, Elapsed };

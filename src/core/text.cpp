@@ -89,9 +89,9 @@ static Encoding guess_utf16(const uint8_t* d, size_t size)
         even += d[i] == 0;
         odd += d[i + 1] == 0;
     }
-    if (odd > n / 5 && even < n / 50)
+    if (odd > n / 5 && even <= n / 50)
         return Encoding::Utf16Le;
-    if (even > n / 5 && odd < n / 50)
+    if (even > n / 5 && odd <= n / 50)
         return Encoding::Utf16Be;
     return Encoding::Auto;
 }
@@ -148,12 +148,14 @@ Encoding detect_encoding(const uint8_t* d, size_t size, bool cut)
     return valid_utf8(d, size, cut) ? Encoding::Utf8 : Encoding::Windows1252;
 }
 
-std::string decode_text(const uint8_t* d, size_t size, Encoding encoding, Encoding* used, bool cut)
+std::string decode_text(const uint8_t* d, size_t size, Encoding encoding, Encoding* used, bool cut, bool* damaged)
 {
     if (encoding == Encoding::Auto)
         encoding = detect_encoding(d, size, cut);
     if (used)
         *used = encoding;
+    if (damaged)
+        *damaged = false;
     std::string out;
     if (encoding == Encoding::Utf8) {
         const size_t skip = size >= 3 && d[0] == 0xEF && d[1] == 0xBB && d[2] == 0xBF ? 3 : 0;
@@ -166,6 +168,8 @@ std::string decode_text(const uint8_t* d, size_t size, Encoding encoding, Encodi
         out.reserve(size);
         while (p < end)
             append_utf8(out, next_utf8(p, end));
+        if (damaged)
+            *damaged = true;
     } else if (encoding == Encoding::Windows1252) {
         out.reserve(size + size / 8);
         for (size_t i = 0; i < size; i++)
@@ -183,8 +187,12 @@ std::string decode_text(const uint8_t* d, size_t size, Encoding encoding, Encodi
                     i += 2;
                 }
             }
+            if (damaged && cp >= 0xD800 && cp < 0xE000)
+                *damaged = true;
             append_utf8(out, cp);
         }
+        if (damaged && i < size)
+            *damaged = true; // half of a character at the end
     }
     return out;
 }

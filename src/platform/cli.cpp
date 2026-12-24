@@ -24,7 +24,7 @@ static const wchar_t kHelp[] =
     L"  --password TEXT      PDF to image\n"
     L"  --delimiter CHAR     of CSV files: \",\" \";\" \"|\" or tab\n"
     L"  --encoding NAME      utf-8, utf-16le, utf-16be or windows-1252\n"
-    L"  --dates dmy|mdy      how to read 03/04/2025 (default dmy)\n"
+    L"  --dates dmy|mdy      how to read 03/04/2025 when no other date tells\n"
     L"  --text-only          do not turn text into numbers and dates\n"
     L"  --start S, --end S   seconds of audio and video\n"
     L"  --bitrate KBPS, --rate HZ, --channels 1|2\n"
@@ -139,8 +139,8 @@ int run_cli(const std::vector<std::wstring>& args)
             o.delimiter = v == L"tab" ? '\t' : (char)v[0];
         } else if (a == L"--encoding" && (v == L"utf-8" || v == L"utf-16le" || v == L"utf-16be" || v == L"windows-1252")) {
             o.encoding = v == L"utf-8" ? Encoding::Utf8 : v == L"utf-16le" ? Encoding::Utf16Le : v == L"utf-16be" ? Encoding::Utf16Be : Encoding::Windows1252;
-        } else if (a == L"--dates" && (v == L"dmy" || v == L"mdy")) {
-            o.date_order = v == L"dmy" ? DateOrder::Dmy : DateOrder::Mdy;
+        } else if (a == L"--dates" && (v == L"auto" || v == L"dmy" || v == L"mdy")) {
+            o.date_order = v == L"auto" ? DateOrder::Auto : v == L"dmy" ? DateOrder::Dmy : DateOrder::Mdy;
         } else if ((a == L"--start" || a == L"--end") && numeric && number >= 0) {
             (a == L"--start" ? o.start : o.end) = number;
         } else {

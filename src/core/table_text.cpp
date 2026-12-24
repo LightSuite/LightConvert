@@ -85,8 +85,10 @@ static void append_markdown(std::string& b, const Cell& c)
 {
     for (size_t i = 0; i < c.size; i++) {
         const char ch = c.data[i], next = i + 1 < c.size ? c.data[i + 1] : 0;
-        if (ch == '|')
-            b += "\\|";
+        if (strchr("|*_`[]~", ch) && ch)
+            (b += '\\') += ch;
+        else if (ch == '&' && (next == '#' || ((next | 0x20) >= 'a' && (next | 0x20) <= 'z')))
+            b += "&amp;"; // or it could be an entity
         else if (ch == '\n')
             b += "<br>";
         else if (ch == '\r')
