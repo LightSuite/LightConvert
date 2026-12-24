@@ -7,15 +7,45 @@
 
 std::string pdf_number(double v)
 {
-    char b[32];
-    if (!(std::fabs(v) < 1e9))
-        v = 0;
-    int n = snprintf(b, sizeof b, "%.4f", v);
-    while (n > 1 && b[n - 1] == '0')
-        n--;
-    if (b[n - 1] == '.')
-        n--;
-    return n == 2 && b[0] == '-' && b[1] == '0' ? "0" : std::string(b, n);
+    // By hand, because printf is slow for the hundreds of thousands of numbers of a big table.
+    long long n = std::fabs(v) < 1e9 ? std::llround(std::fabs(v) * 10000) : 0;
+    const bool minus = v < 0 && n;
+    char b[24];
+    char* p = b + sizeof b;
+    int places = 4;
+    while (places && n % 10 == 0) {
+        n /= 10;
+        places--;
+    }
+    if (places) {
+        for (; places; places--, n /= 10)
+            *--p = (char)('0' + n % 10);
+        *--p = '.';
+    }
+    do
+        *--p = (char)('0' + n % 10);
+    while (n /= 10);
+    if (minus)
+        *--p = '-';
+    return std::string(p, b + sizeof b);
+}
+
+PdfText& PdfText::operator<<(const char* text)
+{
+    s += text;
+    return *this;
+}
+
+PdfText& PdfText::operator<<(const std::string& text)
+{
+    s += text;
+    return *this;
+}
+
+PdfText& PdfText::operator<<(double v)
+{
+    s += pdf_number(v);
+    return *this;
 }
 
 std::string pdf_string(const std::string& utf8)
