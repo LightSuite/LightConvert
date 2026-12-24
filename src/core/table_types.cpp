@@ -132,13 +132,14 @@ bool scan_date(const char* s, size_t n, bool month_first, DateLook* look, Moment
 
 namespace {
 struct Guess {
-    bool dot = true, comma = true, logic = true, date = true;
+    bool dot = true, comma = true, logic = true;
+    bool date[2] = {};      // with the day first, and with the month first
     bool any = false;       // some text was read
     bool fraction = false;  // some number has decimals
     bool sure = false;      // they cannot be thousands
     bool number = false, other = false; // for the alignment
     int least = 99, most = 0;           // decimals
-    DateLook look;
+    DateLook look[2];
 };
 }
 
@@ -162,7 +163,7 @@ static bool same_look(DateLook* a, const DateLook& b, bool first)
     return true;
 }
 
-static void look_at(Guess* g, const Cell& c, bool month_first)
+static void look_at(Guess* g, const Cell& c)
 {
     const char* s = c.data;
     const size_t n = c.size;
@@ -180,21 +181,22 @@ static void look_at(Guess* g, const Cell& c, bool month_first)
         }
     }
     g->logic = g->logic && ((n == 4 && !memcmp(s, "TRUE", 4)) || (n == 5 && !memcmp(s, "FALSE", 5)));
-    if (g->date) {
+    for (int k = 0; k < 2; k++) {
         DateLook look;
         Moment m;
-        g->date = scan_date(s, n, month_first, &look, &m) && same_look(&g->look, look, !g->any);
+        g->date[k] = g->date[k] && scan_date(s, n, k == 1, &look, &m) && same_look(&g->look[k], look, !g->any);
     }
     g->any = true;
 }
 
-std::vector<Column> plan_columns(const Sheet& sheet, unsigned find, bool month_first, std::vector<std::wstring>* notes)
+std::vector<Column> plan_columns(const Sheet& sheet, unsigned find, std::vector<std::wstring>* notes)
 {
     const size_t count = sheet.columns();
     std::vector<Guess> guess(count);
     for (Guess& g : guess) {
         g.dot = g.comma = g.logic = find & kFindNumbers;
-        g.date = find & kFindDates;
+        g.date[0] = (find & kFindDates) && (find & kDayFirst);
+        g.date[1] = (find & kFindDates) && (find & kMonthFirst);
     }
     for (size_t r = sheet.header; r < sheet.rows(); r++) {
         const Cell* cells = sheet.row(r);
@@ -213,30 +215,32 @@ std::vector<Column> plan_columns(const Sheet& sheet, unsigned find, bool month_f
                 g.most = decimals > g.most ? decimals : g.most;
             } else if (c.type != CellType::Text) {
                 g.other = true;
-            } else if (g.dot || g.comma || g.logic || g.date) {
-                look_at(&g, c, month_first);
+            } else if (g.dot || g.comma || g.logic || g.date[0] || g.date[1]) {
+                look_at(&g, c);
             } else {
                 g.any = true;
             }
         }
     }
     std::vector<Column> out(count);
+    bool thousands = false, either = false;
     for (size_t i = 0; i < count; i++) {
         const Guess& g = guess[i];
         Column& c = out[i];
         if (g.any) {
             if ((g.dot || g.comma) && g.fraction && !g.sure) {
-                if (notes)
-                    notes->push_back(L"Some numbers like 1.234 or 1,234 can be thousands or decimals, so they stay as text");
+                thousands = true;
             } else if (g.dot) {
                 c.kind = ColumnKind::Number;
             } else if (g.comma) {
                 c.kind = ColumnKind::Comma;
             } else if (g.logic) {
                 c.kind = ColumnKind::Bool;
-            } else if (g.date) {
+            } else if (g.date[0] && g.date[1] && !g.look[0].year_first) {
+                either = true;
+            } else if (g.date[0] || g.date[1]) {
                 c.kind = ColumnKind::Date;
-                c.date = g.look;
+                c.date = g.look[!g.date[0]];
             }
         }
         const bool numbers = c.kind == ColumnKind::Number || c.kind == ColumnKind::Comma;
@@ -244,6 +248,10 @@ std::vector<Column> plan_columns(const Sheet& sheet, unsigned find, bool month_f
             c.decimals = g.least;
         c.right = !g.other && (g.any ? numbers : g.number);
     }
+    if (thousands && notes)
+        notes->push_back(L"Some numbers like 1.234 or 1,234 can be thousands or decimals, so they stay as text");
+    if (either && notes)
+        notes->push_back(L"Some dates like 03/04/2026 can have the day or the month first, so they stay as text. Choose the order in the options, or with --dates dmy or --dates mdy, to get real dates");
     return out;
 }
 
@@ -274,7 +282,7 @@ bool guess_header(const Sheet& sheet)
 
 size_t NameIndex::find(const char* name, size_t size)
 {
-    uint32_t h = 2166136261u;
+    uint32_t h = 2166136261u ^ seed_;
     for (size_t i = 0; i < size; i++)
         h = (h ^ (uint8_t)name[i]) * 16777619u;
     size_t at = h & (slots_.size() - 1);
@@ -374,25 +382,46 @@ std::string number_text(double v)
     return out + digits.substr(0, (size_t)e + 1) + "." + digits.substr((size_t)e + 1);
 }
 
-std::string unique_name(const std::string& name, size_t most, std::vector<std::string>* used, SameName same)
+size_t fitting(const char* s, size_t n, size_t units)
 {
-    for (size_t n = 1;; n++) {
-        std::string end;
-        if (n > 1)
-            add_format(end, " (%zu)", n);
-        const char *p = name.data(), *cut = p, *stop = p + name.size();
-        for (size_t units = end.size(); p < stop; cut = p) {
-            units += next_utf8(p, stop) >= 0x10000 ? 2 : 1;
-            if (units > most)
-                break;
-        }
-        const std::string out = std::string(name.data(), cut) + end;
-        bool free = true;
-        for (const std::string& u : *used)
-            free = free && !same(u, out);
-        if (free) {
-            used->push_back(out);
-            return out;
+    if (n <= units)
+        return n;
+    const char *p = s, *end = s + n;
+    for (size_t used = 0; p < end;) {
+        const char* before = p;
+        used += next_utf8(p, end) >= 0x10000 ? 2 : 1;
+        if (used > units)
+            return (size_t)(before - s);
+    }
+    return n;
+}
+
+bool UniqueNames::take(const std::string& name)
+{
+    const std::string key = fold_(name);
+    const size_t before = used_.names().size();
+    return used_.find(key.data(), key.size()) == before;
+}
+
+std::string UniqueNames::add(const std::string& name)
+{
+    std::string out = name.substr(0, fitting(name.data(), name.size(), most_));
+    if (take(out))
+        return out;
+    // " (2)" and what follows. Each start remembers its next number, so many equal names do not
+    // try the same ones again.
+    for (size_t digits = 1, first = 2, end = 10;; digits++, first = end, end *= 10) {
+        const std::string start = name.substr(0, fitting(name.data(), name.size(), most_ - 3 - digits));
+        std::string key = fold_(start);
+        key += (char)('0' + digits);
+        const size_t i = starts_.find(key.data(), key.size());
+        if (i == next_.size())
+            next_.push_back(first);
+        while (next_[i] < end) {
+            out = start;
+            add_format(out, " (%zu)", next_[i]++);
+            if (take(out))
+                return out;
         }
     }
 }

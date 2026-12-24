@@ -42,11 +42,13 @@ struct Column {
 };
 
 // What plan_columns looks for in the cells with text.
-enum : unsigned { kFindNumbers = 1, kFindDates = 2 };
+// For dates like 03/04/2026 it needs the
+// orders that they can have. With both, some date must be over 12 to tell which one it is.
+enum : unsigned { kFindNumbers = 1, kFindDates = 2, kDayFirst = 4, kMonthFirst = 8 };
 
 // A column has a type only if all its cells are of that type and can be written back exactly
 // as they were. Any doubt leaves it as text.
-std::vector<Column> plan_columns(const Sheet& sheet, unsigned find, bool month_first, std::vector<std::wstring>* notes);
+std::vector<Column> plan_columns(const Sheet& sheet, unsigned find, std::vector<std::wstring>* notes);
 
 // True when the first row looks like the names of the columns.
 bool guess_header(const Sheet& sheet);
@@ -54,6 +56,11 @@ bool guess_header(const Sheet& sheet);
 // True when the cells that only fill are too many for the ones that have something, so a small
 // file cannot take all the memory.
 inline bool too_sparse(size_t empty, size_t filled) { return empty > 10000000 && empty / 20 > filled; }
+
+const wchar_t* const kDamagedText = L"Some characters are damaged in the file, and they were replaced with \xFFFD";
+
+// Limits of a table in memory. A cell takes 16 bytes, and it can come from one byte of a file.
+const size_t kMostCells = 200000000, kMostTableColumns = 1000000, kMostSheets = 10000;
 
 // Gives a number to each different name, from 0.
 class NameIndex {
@@ -65,6 +72,7 @@ private:
     struct Slot { uint32_t hash = 0, name = 0; };
     std::vector<Slot> slots_{64};
     std::vector<std::string> names_;
+    uint32_t seed_ = (uint32_t)__builtin_ia32_rdtsc(); // so a file cannot be made to collide
 };
 
 // Names of the columns, never empty and never repeated.
@@ -86,11 +94,25 @@ void add_format(std::string& to, const char* format, ...) __attribute__((format(
 // A double with 15 digits, as Excel shows it: "0.1", "1234567890123450000", "1E+30".
 std::string number_text(double v);
 
-// True for names that Excel or Windows take as the same one ("Año" and "AÑO").
-using SameName = bool (*)(const std::string& a, const std::string& b);
+// Bytes of the longest start with no more than units UTF-16 units, as Excel and Windows count.
+size_t fitting(const char* s, size_t n, size_t units);
 
-// Makes a name that is not in used, with no more than most UTF-16 units, and adds it.
-std::string unique_name(const std::string& name, size_t most, std::vector<std::string>* used, SameName same);
+// Gives the same text for the names that Excel or Windows take as the same one ("Año" and "AÑO").
+using FoldName = std::string (*)(const std::string&);
+
+// Makes different names, with a number at the end of the repeated ones.
+class UniqueNames {
+public:
+    UniqueNames(size_t most, FoldName fold) : most_(most), fold_(fold) {} // most in UTF-16 units
+    std::string add(const std::string& name);
+
+private:
+    bool take(const std::string& name);
+    size_t most_;
+    FoldName fold_;
+    NameIndex used_, starts_;
+    std::vector<size_t> next_; // number to try for each start
+};
 
 // Moves p over the next code point and tells the columns that it takes in a fixed font: 0, 1 or 2.
 int next_width(const char*& p, const char* end);

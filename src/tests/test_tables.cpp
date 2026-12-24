@@ -12,7 +12,15 @@
 using Grid = std::vector<std::vector<std::string>>;
 
 static bool go(double) { return true; }
-static bool same(const std::string& a, const std::string& b) { return a == b; }
+static std::string fold(const std::string& s) { return s; }
+
+static bool has(const std::vector<std::wstring>& notes, const wchar_t* what)
+{
+    for (const std::wstring& n : notes)
+        if (n.find(what) != std::wstring::npos)
+            return true;
+    return false;
+}
 
 static Grid grid(const Sheet& s)
 {
@@ -36,7 +44,8 @@ static std::string show(const Grid& g)
 
 static Sheet& csv(Table& t, const std::string& text, char delimiter = 0, bool tabs = false)
 {
-    CHECK(read_csv(t, text, delimiter, tabs, go));
+    std::wstring error;
+    CHECK(read_csv(t, text, delimiter, tabs, go, &error));
     t.sheets.back().header = guess_header(t.sheets.back());
     return t.sheets.back();
 }
@@ -53,19 +62,19 @@ static ByteSink into(std::string& s)
     return [&s](const uint8_t* p, size_t n) { s.append((const char*)p, n); return true; };
 }
 
-static TablePlans plans(const Table& t, unsigned find = 0, bool month_first = false)
+static TablePlans plans(const Table& t, unsigned find = 0)
 {
     TablePlans p;
     for (const Sheet& s : t.sheets)
-        p.push_back(plan_columns(s, find, month_first, nullptr));
+        p.push_back(plan_columns(s, find, nullptr));
     return p;
 }
 
-static std::string xlsx(const Table& t, std::vector<std::wstring>* notes = nullptr, unsigned find = kFindNumbers | kFindDates)
+static std::string xlsx(const Table& t, std::vector<std::wstring>* notes = nullptr, unsigned find = kFindNumbers | kFindDates | kDayFirst)
 {
     std::string z;
     std::vector<std::wstring> none;
-    CHECK(write_xlsx(t, plans(t, find), into(z), [&](uint64_t at, const void* p, size_t n) { z.replace((size_t)at, n, (const char*)p, n); return true; }, same, go, notes ? notes : &none));
+    CHECK(write_xlsx(t, plans(t, find), into(z), [&](uint64_t at, const void* p, size_t n) { z.replace((size_t)at, n, (const char*)p, n); return true; }, fold, go, notes ? notes : &none));
     return z;
 }
 
@@ -119,13 +128,13 @@ TEST_GROUP(tables_csv)
 }
 
 // The kind of the first column.
-static Column column(const std::string& values, bool month_first = false)
+static Column column(const std::string& values, unsigned order = kDayFirst, std::vector<std::wstring>* notes = nullptr)
 {
     Table t;
     std::string text = "name\n" + values;
     for (char& c : text)
         c = c == ' ' ? '\n' : c == '_' ? ' ' : c;
-    return plan_columns(csv(t, text, ';'), kFindNumbers | kFindDates, month_first, nullptr)[0];
+    return plan_columns(csv(t, text, ';'), kFindNumbers | kFindDates | order, notes)[0];
 }
 
 TEST_GROUP(tables_types)
@@ -136,7 +145,7 @@ TEST_GROUP(tables_types)
         CHECK_MSG(column(s).kind == ColumnKind::Comma, s);
     for (const char* s : {"31/12/2026 01/02/2026", "1/2/2026 15/12/2026", "2026-12-31", "2026-12-31_23:59:58", "2026-12-31T10:00", "31.12.2026"})
         CHECK_MSG(column(s).kind == ColumnKind::Date, s);
-    CHECK(column("TRUE FALSE").kind == ColumnKind::Bool && column("12/31/2026", true).kind == ColumnKind::Date);
+    CHECK(column("TRUE FALSE").kind == ColumnKind::Bool && column("12/31/2026", kMonthFirst).kind == ColumnKind::Date);
     for (const char* s : {"007 8", "1234567890123456", "1e5", "-0", "+5", ",5", "5.", "1.000,50", "1,5 1.5", "1.234 5.678", "1,234", "NaN", "true", "1 x", "TRUE 1", "12/31/2026", "01/02/2026 1/2/2026", "2026-02-29",
                           "31/12/26", "1/2/2026 1-2-2026", "31/12/2026 2026-12-31", "1899-12-31", "2026-12-31T24:00", "2026-12-31T10:00Z", "10:30", "12.345.678-5", "-", "--5", "1.2.3"})
         CHECK_MSG(column(s).kind == ColumnKind::Text, s);
@@ -222,12 +231,12 @@ TEST_GROUP(tables_xlsx_limits)
     CHECK(back.sheets[0].name == "_x______" && back.sheets[1].name == "_x______ (2)" && back.sheets[2].name == std::string(31, 'n') && back.sheets[3].name == std::string(27, 'n') + " (2)");
 }
 
-static std::string book(const std::string& sheet, const std::string& strings, const std::string& styles, const std::string& properties = "")
+static std::string book(const std::string& sheet, const std::string& strings, const std::string& styles, const std::string& properties = "", const std::string& sheets = "")
 {
     std::string z;
     ZipWriter w(into(z), [&](uint64_t at, const void* p, size_t n) { z.replace((size_t)at, n, (const char*)p, n); return true; });
-    w.add("xl/workbook.xml", "<x:workbook xmlns:x='m' xmlns:r='r'>" + properties + "<x:sheets><x:sheet name='S &amp; 1' sheetId='1' r:id='rId1'/><x:sheet name='H' sheetId='2' state='hidden' r:id='rId1'/></x:sheets></x:workbook>");
-    w.add("xl/_rels/workbook.xml.rels", "<Relationships><Relationship Id='rId1' Type='http://x/worksheet' Target='/xl/s.xml'/><Relationship Id='a' Type='http://x/sharedStrings' Target='t.xml'/><Relationship Id='b' Type='http://x/styles' Target='../xl/y.xml'/></Relationships>");
+    w.add("xl/workbook.xml", "<x:workbook xmlns:x='m' xmlns:r='r'>" + properties + "<x:sheets>" + (sheets.empty() ? "<x:sheet name='S &amp; 1' sheetId='1' r:id='rId1'/><x:sheet name='H' sheetId='2' state='hidden' r:id='rId1'/>" : sheets) + "</x:sheets></x:workbook>");
+    w.add("xl/_rels/workbook.xml.rels", "<Relationships><Relationship Id='rId1' Type='http://x/worksheet' Target='/xl/s.xml'/><Relationship Id='a' Type='http://x/sharedStrings' Target='t.xml'/><Relationship Id='b' Type='http://x/styles' Target='../xl/y.xml'/><Relationship Id='c' Type='http://x/chartsheet' Target='c.xml'/></Relationships>");
     w.add("xl/s.xml", sheet);
     w.add("xl/t.xml", strings);
     w.add("xl/y.xml", styles);
@@ -257,7 +266,7 @@ TEST_GROUP(tables_xlsx_read)
                        {"TRUE", "#DIV/0!", "a&b", "", "0.1", "<in>", "1.50"}};
     const Grid got = grid(t.sheets[0]);
     CHECK_MSG(got == want, show(got));
-    CHECK(t.sheets[0].name == "S & 1" && t.notes.size() == 3); // hidden, merged, without result
+    CHECK(t.sheets[0].name == "S & 1" && t.notes.size() == 4 && has(t.notes, L"Hidden sheets") && has(t.notes, L"Merged") && has(t.notes, L"no saved result") && has(t.notes, L"symbol or a unit"));
     Table mac;
     CHECK(read(mac, book(sheet, strings, styles, "<x:workbookPr date1904='1'/>"), false, &error) && mac.sheets[0].row(3)[0].str() == "2031-01-01");
 
@@ -345,6 +354,187 @@ TEST_GROUP(tables_json)
     CHECK_MSG(read_json(back, two, false, go, &error) && back.sheets.size() == 2 && back.sheets[1].name == "B\"" && json_out(back) == two, two);
 }
 
+TEST_GROUP(tables_delimiters)
+{
+    check_csv("1,\"a;b\"\n2,\"c;d\"\n3,\"e;f\"\n", {{"1", "a;b"}, {"2", "c;d"}, {"3", "e;f"}});
+    check_csv("id,\"w;h\"\n1,\"3;4\"\n", {{"id", "w;h"}, {"1", "3;4"}});
+    check_csv("1,5;2,5\n3,5;4,5\n", {{"1,5", "2,5"}, {"3,5", "4,5"}});
+    check_csv("Price\n1,5\n2,5\n3,5\n", {{"Price"}, {"1,5"}, {"2,5"}, {"3,5"}});
+    check_csv("Title\na,b,c\n1,2,3\n", {{"Title", "", ""}, {"a", "b", "c"}, {"1", "2", "3"}});
+    // What we write is read again as it was, whatever it has.
+    for (const char* text : {"1;2", "a|b", "x\ty", "1,5"}) {
+        const Grid want = {{"1", text}, {"2", text}};
+        Table t;
+        csv(t, std::string("1~") + text + "\n2~" + text + "\n", '~');
+        for (const char d : {',', '\t'}) {
+            std::string out;
+            bool formulas = false;
+            CHECK(write_csv(t.sheets[0], d, into(out), go, &formulas));
+            check_csv(out.substr(3), want, 0, d == '\t');
+        }
+    }
+    Table t;
+    std::wstring error;
+    CHECK(!read_csv(t, std::string(1100000, ','), 0, false, go, &error) && error.find(L"columns") != std::wstring::npos);
+}
+
+TEST_GROUP(tables_date_order)
+{
+    const unsigned any = kDayFirst | kMonthFirst;
+    std::vector<std::wstring> notes;
+    CHECK(column("01/01/2026 02/01/2026 03/01/2026", any, &notes).kind == ColumnKind::Text && notes.size() == 1 && has(notes, L"--dates"));
+    notes.clear();
+    const Column us = column("01/02/2026 12/31/2026", any, &notes), other = column("01/02/2026 31/12/2026", any, &notes);
+    CHECK(us.kind == ColumnKind::Date && us.date.month_first && other.kind == ColumnKind::Date && !other.date.month_first);
+    CHECK(column("2026-01-02 2026-03-04", any, &notes).kind == ColumnKind::Date && column("31/12/2026 12/31/2026", any, &notes).kind == ColumnKind::Text && notes.empty());
+    CHECK(column("01/02/2026", kMonthFirst).date.month_first && !column("01/02/2026", kDayFirst).date.month_first);
+}
+
+TEST_GROUP(tables_names)
+{
+    UniqueNames names(10, fold);
+    CHECK(names.add("abcdefghijk") == "abcdefghij" && names.add("abcdefghijz") == "abcdef (2)" && names.add("abcdefghij") == "abcdef (3)" && names.add("abcdefg (4)") == "abcdefg (4" && names.add("x") == "x" && names.add("x") == "x (2)");
+    UniqueNames many(31, fold);
+    std::string last;
+    for (int i = 0; i < 100000; i++) // it was cubic
+        last = many.add("a name that is longer than what Excel has room for");
+    CHECK_MSG(last == "a name that is longer  (100000)" || last.size() == 31, last);
+
+    Table t;
+    csv(t, "a\nb\n").name = "a\xEF\xBF\xBE" "b\xEF\xBF\xBF" "c\xEF\xBF\xBD";
+    CHECK(part(xlsx(t), "xl/workbook.xml").find("name=\"a_b_c\xEF\xBF\xBD\"") != std::string::npos);
+    std::string lists = "{";
+    for (int i = 0; i <= 10000; i++)
+        lists += (i ? ",\"" : "\"") + std::to_string(i) + "\":[{\"a\":1}]";
+    Table b;
+    std::wstring error;
+    CHECK(!read_json(b, lists + "}", false, go, &error) && error.find(L"too many lists") != std::wstring::npos);
+    // It can be stopped while it makes the names.
+    std::vector<std::wstring> notes;
+    std::string z;
+    CHECK(!write_xlsx(t, plans(t), into(z), [](uint64_t, const void*, size_t) { return true; }, fold, [](double) { return false; }, &notes));
+}
+
+TEST_GROUP(tables_json_limits)
+{
+    const auto fails = [](const std::string& text, const wchar_t* why) {
+        Table t;
+        std::wstring error;
+        const bool ok = read_json(t, text, false, go, &error);
+        CHECK_MSG(!ok && error.find(why) != std::wstring::npos, narrow(error));
+    };
+    std::string leaves = "[{\"" + std::string(500000, 'k') + "\":{";
+    for (int i = 0; i < 5000; i++)
+        leaves += (i ? ",\"" : "\"") + std::to_string(i) + "\":1";
+    fails(leaves + "}}]", L"too long");
+    std::string names = "[{\"" + std::string(9000, 'k') + "\":{";
+    for (int i = 0; i < 5000; i++)
+        names += (i ? ",\"" : "\"") + std::to_string(i) + "\":1";
+    fails(names + "}}]", L"too many different names");
+    std::string keys = "[";
+    for (int i = 0; i < 5000; i++)
+        keys += (i ? ",{\"id" : "{\"id") + std::to_string(i) + "\":1}";
+    fails(keys + "]", L"too different");
+    fails("[\"\xC3\xB1\xF0\x9F\x98\x80\", x]", L"character 8");
+
+    Table t;
+    std::wstring error;
+    CHECK(read_json(t, "[{\"a\":1,\"a\":2,\"a\":3},{\"a\":4,\"a\":5}]", false, go, &error) && t.notes.size() == 1 && has(t.notes, L"repeat a name"));
+    Table lone;
+    CHECK(read_json(lone, "[\"\\ud800x\"]", false, go, &error) && has(lone.notes, L"damaged"));
+    Table fine;
+    CHECK(read_json(fine, "[\"\\ud83d\\ude00\\uffff\"]", false, go, &error) && fine.notes.empty());
+
+    // From JSON to NDJSON and back each value stays as it was.
+    const auto rewrite = [&](const std::string& text, bool lines, bool to_lines) {
+        std::string out;
+        CHECK_MSG(rewrite_json(text, lines, to_lines, into(out), go, &error), text);
+        return out;
+    };
+    const std::string rows = "{\"tags\":[\"a b\",{}],\"o\":{\"x\":1.50},\"z\":null,\"e\":\"\\\"\\\\\"}\n{\"q\":1e-400}\n[]\n7\n";
+    const std::string list = rewrite(rows, true, false);
+    CHECK_MSG(list == "[\n{\"tags\":[\"a b\",{}],\"o\":{\"x\":1.50},\"z\":null,\"e\":\"\\\"\\\\\"},\n{\"q\":1e-400},\n[],\n7\n]\n", list);
+    CHECK(rewrite(list, false, true) == rows);
+    CHECK(rewrite("{ \"a\" : [ 1 ,\r\n 2 ] }", false, true) == "{\"a\":[1,2]}\n" && rewrite("[\"a\nb\x1F\"]", false, true) == "\"a\\u000ab\\u001f\"\n");
+    std::string none;
+    CHECK(!rewrite_json("[ ]", false, true, into(none), go, &error) && !rewrite_json("[1,]", false, true, into(none), go, &error));
+}
+
+TEST_GROUP(tables_xlsx_values)
+{
+    // Numbers that Excel would change are text.
+    Table t;
+    std::wstring error;
+    CHECK(read_json(t, "[1e-400,0.0,0e9,3.141592653589793,0.30000000000000004,0.12345678901234568,0.12345678901234567,-1.5e-7,1e-310]", false, go, &error));
+    std::vector<std::wstring> notes;
+    Table back;
+    CHECK(read(back, xlsx(t, &notes, 0), false, &error) && has(notes, L"15 digits"));
+    const Grid got = grid(back.sheets[0]);
+    CHECK_MSG(got == (Grid{{"1e-400"}, {"0.0"}, {"0"}, {"3.14159265358979"}, {"0.3"}, {"0.123456789012346"}, {"0.12345678901234567"}, {"-0.00000015"}, {"1e-310"}}), show(got));
+    notes.clear();
+    Table normal;
+    CHECK(read_json(normal, "[3.141592653589793,0.1]", false, go, &error));
+    xlsx(normal, &notes, 0);
+    CHECK(notes.empty());
+
+    // Empty rows and columns at the end.
+    for (const char* text : {"a,b,\n1,2,\n,,\n,,\n", "a,b\n1,\n", "a,b,c\n1,,3\n,,\n"}) {
+        Table edge, again;
+        const Grid want = grid(csv(edge, text, ','));
+        CHECK(read(again, xlsx(edge), true, &error));
+        const Grid now = grid(again.sheets[0]);
+        CHECK_MSG(now == want, show(now));
+    }
+
+    const std::string styles = "<styleSheet><numFmts><numFmt numFmtId='170' formatCode='00000'/><numFmt numFmtId='171' formatCode='0.0%'/><numFmt numFmtId='175' formatCode='#,##0.00\\ %;[Red]\\-0.00\\ %'/><numFmt numFmtId='172' formatCode='dd-mmm-yy;dd-mmm-yy'/><numFmt numFmtId='173' formatCode='&quot;$&quot;0.00'/><numFmt numFmtId='174' formatCode='dd\\/mm\\/yyyy;dd\\/mm\\/yyyy'/></numFmts>"
+                               "<cellXfs><xf numFmtId='0'/><xf numFmtId='170'/><xf numFmtId='171'/><xf numFmtId='172'/><xf numFmtId='14'/><xf numFmtId='173'/><xf numFmtId='174'/><xf numFmtId='9'/><xf numFmtId='20'/><xf numFmtId='175'/></cellXfs></styleSheet>";
+    const auto cells = [&](const std::string& rows, bool as_shown, std::vector<std::wstring>* lost, const char* properties = "") {
+        Table b;
+        CHECK_MSG(read(b, book("<worksheet><cols><col min='1' max='1' hidden='1'/></cols><sheetData>" + rows + "</sheetData></worksheet>", "<sst/>", styles, properties), as_shown, &error), narrow(error));
+        if (lost)
+            *lost = b.notes;
+        return b.sheets.empty() ? Grid() : grid(b.sheets[0]);
+    };
+    const std::string row = "<row r='1'><c s='1'><v>1234</v></c><c s='1'><v>-7</v></c><c s='2'><v>0.255</v></c><c s='2'><v>1</v></c><c s='7'><v>0.5</v></c><c s='9'><v>-0.125</v></c><c s='3'><v>46387</v></c><c s='5'><v>2.5</v></c><c s='6'><v>46387</v></c><c s='4'><v>46387.0000058</v></c></row>";
+    std::vector<std::wstring> lost;
+    const Grid shown = cells(row, true, &lost), plain = cells(row, false, nullptr);
+    CHECK_MSG(shown == (Grid{{"01234", "-00007", "25.5%", "100.0%", "50%", "-12.50%", "2026-12-31", "2.5", "31/12/2026", "2026-12-31T00:00:01"}}), show(shown));
+    CHECK_MSG(plain == (Grid{{"01234", "-00007", "0.255", "1", "0.5", "-0.125", "2026-12-31", "2.5", "2026-12-31", "2026-12-31T00:00:01"}}), show(plain));
+    CHECK(has(lost, L"hidden rows and columns") && has(lost, L"symbol or a unit") && has(lost, L"fractions of a second"));
+    // The first day of the 1904 calendar is a date, and an hour alone is still an hour.
+    const Grid first = cells("<row><c s='4'><v>0</v></c><c s='4'><v>0.5</v></c><c s='8'><v>0.5</v></c></row>", true, nullptr, "<x:workbookPr date1904='1'/>");
+    CHECK_MSG(first == (Grid{{"1904-01-01", "1904-01-01T12:00:00", "12:00:00"}}), show(first));
+    // Rows without number take it from their cells.
+    const Grid refs = cells("<row><c r='A2'><v>1</v></c></row><row><c r='B4'><v>2</v></c></row><row><c><v>3</v></c></row>", true, nullptr);
+    CHECK_MSG(refs == (Grid{{"", ""}, {"1", ""}, {"", ""}, {"", "2"}, {"3", ""}}), show(refs));
+
+    // Only what is not visible has data.
+    const std::string sheet = "<worksheet><sheetData><row><c><v>1</v></c></row></sheetData></worksheet>";
+    Table chart;
+    CHECK(read(chart, book(sheet, "<sst/>", styles, "", "<x:sheet name='C' r:id='c'/><x:sheet name='H' state='hidden' r:id='rId1'/>"), true, &error) && chart.sheets.size() == 1 && has(chart.notes, L"hidden, and they were converted: H") && has(chart.notes, L"only a chart"));
+    Table only;
+    CHECK(!read(only, book(sheet, "<sst/>", styles, "", "<x:sheet name='C' r:id='c'/>"), true, &error) && error.find(L"only charts") != std::wstring::npos);
+
+    // Many formats, with many styles that use them.
+    std::string formats = "<styleSheet><numFmts>", uses = "</numFmts><cellXfs>";
+    for (int i = 0; i < 60000; i++) {
+        formats += "<numFmt numFmtId='" + std::to_string(200 + i) + "' formatCode='0'/>";
+        uses += "<xf numFmtId='" + std::to_string(60199 - i) + "'/>";
+    }
+    Table big;
+    CHECK(read(big, book(sheet, "<sst/>", formats + uses + "</cellXfs></styleSheet>"), true, &error));
+    for (int i = 0; i < 18; i++)
+        uses += "<xf numFmtId='1'/>";
+    std::string more;
+    for (int i = 0; i < 200000; i++)
+        more += "<xf/>";
+    Table over;
+    CHECK(!read(over, book(sheet, "<sst/>", formats + uses + more + "</cellXfs></styleSheet>"), true, &error) && error.find(L"too many styles") != std::wstring::npos);
+    // A tag without end is not read again for each piece.
+    Table tag;
+    CHECK(!read(tag, book("<worksheet><sheetData><row a='" + std::string(3000000, 'x') + "'/></sheetData></worksheet>", "<sst/>", styles), true, &error));
+}
+
 TEST_GROUP(tables_damaged)
 {
     const std::string json = "{\"a\":[{\"b\":\"x\\u00e9\\n\",\"c\":-1.5e3,\"d\":[1,[true]]},{\"b\":{\"e\":{}}}],\"z\":[null,\"\\ud83d\\ude00\"]}";
@@ -401,6 +591,11 @@ TEST_GROUP(tables_text)
     CHECK(write_table_html(t, p, "a<b", into(html), go) && write_table_markdown(t, p, into(md), go) && write_table_text(t, p, into(txt), go, &joined));
     CHECK(html.find("<title>a&lt;b</title>") != std::string::npos && html.find("<td>&lt;b&gt;|x</td><td>5</td>") != std::string::npos && html.find("nth-child(2)") != std::string::npos);
     CHECK_MSG(md == "| name | qty |\n| --- | ---: |\n| &lt;b>\\|x | 5 |\n| \xE6\xBC\xA2<br>2 | 10 |\n", md);
+    Table marks;
+    csv(marks, "*x* _y_ `z`~[l](u)~&lt;b & c\nx~y~z\n", '~');
+    md.clear();
+    CHECK(write_table_markdown(marks, plans(marks), into(md), go));
+    CHECK_MSG(md.find("\\*x\\* \\_y\\_ \\`z\\` | \\[l\\](u) | &amp;lt;b & c |") != std::string::npos, md);
     CHECK_MSG(txt == "name   qty\r\n-----  ---\r\n<b>|x    5\r\n\xE6\xBC\xA2 2    10\r\n" && joined, txt);
 }
 
@@ -444,6 +639,27 @@ TEST_GROUP(tables_files)
     CHECK(r.ok && r.files.size() == 2 && file_name(r.files[0]) == L"two - a_b.csv" && file_name(r.files[1]) == L"two - A_b (2).csv");
     CHECK(run(L"two.json", Fmt::Xlsx).ok);
 
+    // JSON is not flattened when the result is also JSON, and dates that can be read in two ways stay as text.
+    put(L"deep.json", "[{\"d\":\"01/02/2026\",\"o\":{\"x\":[1, 2]}},{\"d\":\"03/04/2026\"}]");
+    r = run(L"deep.json", Fmt::Ndjson);
+    CHECK(r.ok && r.notes.empty() && slurp(r.files[0]) == "{\"d\":\"01/02/2026\",\"o\":{\"x\":[1,2]}}\n{\"d\":\"03/04/2026\"}\n");
+    r = run(L"deep.json", Fmt::Xlsx);
+    CHECK(r.ok && has(r.notes, L"--dates"));
+    job.options.date_order = DateOrder::Mdy;
+    r = run(L"deep.json", Fmt::Xlsx);
+    CHECK(r.ok && r.notes.empty());
+    job.options.date_order = DateOrder::Auto;
+    put(L"broken.json", "[1,");
+    r = run(L"broken.json", Fmt::Ndjson);
+    CHECK(!r.ok && !r.error.empty() && !file_exists(folder + L"\\broken.ndjson"));
+    put(L"byte.csv", "a,b\ncaf\xC3\xA9,\xFF\n");
+    job.options.encoding = Encoding::Utf8;
+    CHECK(has(run(L"byte.csv", Fmt::Tsv).notes, L"damaged"));
+    job.options.encoding = Encoding::Auto;
+    put(L"short.csv", std::string("a\0,\0b\0\n\0" "1\0,\0" "2\0", 14));
+    r = run(L"short.csv", Fmt::Json);
+    CHECK_MSG(r.ok && slurp(r.files[0]) == "[\n{\"a\":1,\"b\":2}\n]\n", narrow(r.error));
+
     put(L"none.csv", "\r\n\r\n");
     CHECK(run(L"none.csv", Fmt::Xlsx).error == L"The file has no data");
     put(L"bad.xlsx", std::string("PK\3\4") + std::string(100, 'x'));
@@ -457,4 +673,8 @@ TEST_GROUP(tables_files)
         r = run(L"stop.csv", to);
         CHECK(!r.ok && r.cancelled && r.files.empty() && !file_exists(folder + L"\\stop." + format_info(to).ext));
     }
+    stop = false;
+    put(L"halt.json", "[1,2]");
+    r = run(L"halt.json", Fmt::Ndjson);
+    CHECK(!r.ok && r.cancelled && !file_exists(folder + L"\\halt.ndjson"));
 }
