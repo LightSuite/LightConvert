@@ -317,6 +317,7 @@ void App::set_format(uint32_t id, Fmt format)
     for (Card& c : s->cards)
         drop_temp(c);
     s->cards.clear();
+    s->failed.clear();
     s->format = format;
     s->suggested = false;
     detail_ = 0;
@@ -414,8 +415,9 @@ void App::finished(uint32_t source_id, uint32_t card_id, Result result, uint64_t
     if (c->state != Card::Failed || !c->automatic || detail_ == c->id)
         return;
     // Another suggestion takes its place, if there is any left.
+    s->failed.push_back(c->to);
     for (const Fmt to : route_targets(s->format)) {
-        bool used = false;
+        bool used = std::find(s->failed.begin(), s->failed.end(), to) != s->failed.end();
         for (const Card& k : s->cards)
             used = used || k.to == to;
         if (used)

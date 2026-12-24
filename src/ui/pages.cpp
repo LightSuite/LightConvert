@@ -332,8 +332,10 @@ void App::card_view(Ui& ui, const RECT& r, Source& s, Card& c)
     }
     const int small = ui.s(32);
     const RECT main{x, by, right - small - ui.s(8), by + h}, more{right - small, by, right, by + h};
+    // Only one accent at a time: the card below the mouse.
+    const Look look = st.hover || ui.hover == control_id("save", id) || ui.hover == control_id("start", id) ? Look::Accent : Look::Normal;
     if (c.state != Card::Done) {
-        ui.button(control_id("start", id), main, nullptr, c.state == Card::Failed ? L"Try again" : L"Convert", Look::Accent, [this, source_id, id] {
+        ui.button(control_id("start", id), main, nullptr, c.state == Card::Failed ? L"Try again" : L"Convert", look, [this, source_id, id] {
             Source* s = source(source_id);
             Card* c = card(source_id, id);
             if (c) {
@@ -345,7 +347,7 @@ void App::card_view(Ui& ui, const RECT& r, Source& s, Card& c)
         const std::wstring file = c.result.files[0];
         ui.button(control_id("show", id), main, icon::Check, L"Saved. Show", Look::Normal, [this, file] { show_in_folder(file); }, true, L"Saved. Show in its folder");
     } else {
-        ui.button(control_id("save", id), main, nullptr, c.saving ? L"Saving..." : L"Save", st.hover || ui.hover == control_id("save", id) ? Look::Accent : Look::Normal,
+        ui.button(control_id("save", id), main, nullptr, c.saving ? L"Saving..." : L"Save", look,
                   [this, source_id, id] { save(source_id, id, L"", L""); }, !c.saving, L"Save " + ext);
     }
     ui.button(control_id("options", id), more, icon::Options, L"", Look::Normal, [this, id] {

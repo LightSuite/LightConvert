@@ -32,6 +32,7 @@ struct Source {
     Fmt format = Fmt::None;
     uint64_t size = 0;
     bool suggested = false;
+    std::vector<Fmt> failed; // suggestions that did not work, so they are not tried again
     std::shared_ptr<Preview> thumb;
     std::vector<Card> cards;
 };
