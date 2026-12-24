@@ -1,0 +1,282 @@
+#include "media_mf.h"
+
+#include <algorithm>
+#include <cstring>
+#include <cmath>
+
+#include "pcm.h"
+#include "resample.h"
+
+const MfApi* mf()
+{
+    static const MfApi* api = []() -> const MfApi* {
+        static MfApi a;
+        const auto get = [](const wchar_t* dll, const char* name, auto& to) {
+            to = system_function_as<std::decay_t<decltype(to)>>(dll, name);
+            return to != nullptr;
+        };
+        const wchar_t *plat = L"mfplat.dll", *rw = L"mfreadwrite.dll";
+        const bool all = get(plat, "MFStartup", a.startup) && get(plat, "MFShutdown", a.shutdown) && get(plat, "MFCreateMediaType", a.create_type) &&
+                         get(plat, "MFCreateAttributes", a.create_attributes) && get(plat, "MFCreateMemoryBuffer", a.create_buffer) &&
+                         get(plat, "MFCreateSample", a.create_sample) && get(plat, "MFCreateFile", a.create_file) && get(plat, "MFTEnumEx", a.enum_transforms) &&
+                         get(L"mf.dll", "MFTranscodeGetAudioOutputAvailableTypes", a.audio_types) && get(rw, "MFCreateSourceReaderFromByteStream", a.create_reader) &&
+                         get(rw, "MFCreateSinkWriterFromURL", a.create_writer);
+        return all ? &a : nullptr;
+    }();
+    return api;
+}
+
+std::wstring media_error(HRESULT hr)
+{
+    switch (hr) {
+    case MF_E_UNSUPPORTED_BYTESTREAM_TYPE:
+    case MF_E_SOURCERESOLVER_MUTUALLY_EXCLUSIVE_FLAGS: return L"This Windows cannot open this kind of file, or it is damaged";
+    case MF_E_INVALID_FILE_FORMAT:
+    case MF_E_INVALID_STREAM_DATA:
+    case MF_E_BAD_STARTUP_VERSION:
+    case MF_E_ASF_PARSINGINCOMPLETE:
+    case MF_E_ASF_MISSINGDATA:
+    case MF_E_ASF_INVALIDDATA:
+    case MF_E_MP3_NOTFOUND:
+    case MF_E_MP3_OUTOFDATA:
+    case MF_E_MP3_NOTMP3: return L"The file is damaged or incomplete";
+    case MF_E_DRM_UNSUPPORTED: return L"The file is protected against copying";
+    case MF_E_INVALIDMEDIATYPE:
+    case MF_E_TOPO_CODEC_NOT_FOUND: return L"This Windows does not have the codec that the file needs";
+    default: return error_text(hr);
+    }
+}
+
+std::wstring codec_error(const GUID& subtype, HRESULT hr)
+{
+    if (hr != MF_E_TOPO_CODEC_NOT_FOUND && hr != MF_E_INVALIDMEDIATYPE && hr != MF_E_UNSUPPORTED_BYTESTREAM_TYPE)
+        return media_error(hr);
+    if (subtype == MFVideoFormat_HEVC || subtype == MFVideoFormat_HEVC_ES || subtype.Data1 == 0x31637668 || subtype.Data1 == 0x31766568)
+        return need_text(Need::Hevc);
+    if (subtype == MFVideoFormat_AV1)
+        return need_text(Need::Av1);
+    // Most subtypes are a code of four letters and a fixed tail.
+    std::wstring name;
+    for (int i = 0; i < 4; i++) {
+        const wchar_t c = (wchar_t)(subtype.Data1 >> (8 * i) & 255);
+        if (c > 32 && c < 127)
+            name += c;
+    }
+    return L"This Windows does not have the codec that the file needs" + (name.size() == 4 ? L" (" + name + L")" : L"");
+}
+
+Com<IMFMediaType> new_type(const GUID& major, const GUID& subtype)
+{
+    Com<IMFMediaType> t;
+    if (SUCCEEDED(mf()->create_type(t.put()))) {
+        t->SetGUID(MF_MT_MAJOR_TYPE, major);
+        t->SetGUID(MF_MT_SUBTYPE, subtype);
+    }
+    return t;
+}
+
+HRESULT open_reader(const std::wstring& path, Fmt format, bool video, Com<IMFSourceReader>* out)
+{
+    Com<IMFByteStream> file;
+    HRESULT hr = mf()->create_file(MF_ACCESSMODE_READ, MF_OPENMODE_FAIL_IF_NOT_EXIST, MF_FILEFLAGS_NONE, long_path(path).c_str(), file.put());
+    if (FAILED(hr))
+        return hr;
+    if (const auto a = file.as<IMFAttributes>())
+        a->SetString(MF_BYTESTREAM_ORIGIN_NAME, (std::wstring(L"file.") + format_info(format).ext).c_str());
+    Com<IMFAttributes> attr;
+    mf()->create_attributes(attr.put(), 2);
+    if (video)
+        attr->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
+    hr = mf()->create_reader(file.get(), attr.get(), out->put());
+    if (SUCCEEDED(hr))
+        (*out)->SetStreamSelection((DWORD)MF_SOURCE_READER_ALL_STREAMS, FALSE);
+    return hr;
+}
+
+double reader_seconds(IMFSourceReader* r)
+{
+    PROPVARIANT v;
+    PropVariantInit(&v);
+    r->GetPresentationAttribute((DWORD)MF_SOURCE_READER_MEDIASOURCE, MF_PD_DURATION, &v);
+    const double s = v.vt == VT_UI8 ? v.uhVal.QuadPart / 1e7 : 0;
+    PropVariantClear(&v);
+    return s;
+}
+
+bool reader_seek(IMFSourceReader* r, double seconds)
+{
+    PROPVARIANT v;
+    PropVariantInit(&v);
+    v.vt = VT_I8;
+    v.hVal.QuadPart = std::llround(seconds * 1e7);
+    return SUCCEEDED(r->SetCurrentPosition(GUID{}, v));
+}
+
+Mp4Edits edits_of(const Job& job)
+{
+    InputFile in;
+    if ((job.from != Fmt::Mp4 && job.from != Fmt::Mov && job.from != Fmt::ThreeGp && job.from != Fmt::M4a) || !in.open(job.input, nullptr))
+        return {};
+    return read_mp4_edits([&](uint64_t at, void* to, size_t n) { return in.read_at(at, to, n); }, in.size());
+}
+
+Com<IMFSample> new_sample(DWORD bytes, Com<IMFMediaBuffer>* buffer, BYTE** data)
+{
+    Com<IMFSample> s;
+    if (FAILED(mf()->create_buffer(bytes, buffer->put())) || FAILED(mf()->create_sample(s.put())) || FAILED((*buffer)->Lock(data, nullptr, nullptr)))
+        return {};
+    (*buffer)->SetCurrentLength(bytes);
+    s->AddBuffer(buffer->get());
+    return s;
+}
+
+// ---- Writing ----
+
+MediaWriter::~MediaWriter()
+{
+    // The file must be closed before its owner deletes it.
+    writer_.reset();
+    if (file_)
+        file_->Close();
+}
+
+HRESULT MediaWriter::open(const std::wstring& path, REFGUID container, bool hardware)
+{
+    path_ = path;
+    Com<IMFAttributes> attr;
+    mf()->create_attributes(attr.put(), 2);
+    attr->SetGUID(MF_TRANSCODE_CONTAINERTYPE, container);
+    if (hardware)
+        attr->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+    const HRESULT hr = mf()->create_file(MF_ACCESSMODE_READWRITE, MF_OPENMODE_DELETE_IF_EXIST, MF_FILEFLAGS_NONE, long_path(path).c_str(), file_.put());
+    return FAILED(hr) ? hr : mf()->create_writer(nullptr, file_.get(), attr.get(), writer_.put());
+}
+
+HRESULT MediaWriter::add_audio(const AudioPlan& p)
+{
+    HRESULT hr = writer_->AddStream(p.type.get(), &audio_);
+    if (FAILED(hr))
+        return hr;
+    const Com<IMFMediaType> in = new_type(MFMediaType_Audio, MFAudioFormat_PCM);
+    const UINT32 align = (UINT32)(p.channels * p.bits / 8);
+    in->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, (UINT32)p.bits);
+    in->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, (UINT32)p.rate);
+    in->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, (UINT32)p.channels);
+    in->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, align);
+    in->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, align * (UINT32)p.rate);
+    if (p.channels > 2)
+        in->SetUINT32(MF_MT_AUDIO_CHANNEL_MASK, get_u32(p.type.get(), MF_MT_AUDIO_CHANNEL_MASK, speaker_mask(p.channels)));
+    audio_rate_ = p.rate;
+    audio_channels_ = p.channels;
+    audio_bits_ = p.bits;
+    GUID sub{};
+    p.type->GetGUID(MF_MT_SUBTYPE, &sub);
+    if (sub == MFAudioFormat_MP3) {
+        unit_ = p.rate < 32000 ? 576 : 1152;
+        spare_ = unit_ * 8; // it keeps from 0 to 3 frames, it depends on the bitrate
+    } else if (sub == MFAudioFormat_WMAudioV8) {
+        unit_ = p.rate <= 16000 ? 512 : p.rate <= 22050 ? 1024 : 2048;
+        spare_ = unit_ / 2;
+    }
+    return writer_->SetInputMediaType(audio_, in.get(), nullptr);
+}
+
+HRESULT MediaWriter::write_audio(const std::vector<float>& block)
+{
+    if (unit_ == 1)
+        return send_audio(block);
+    waiting_.insert(waiting_.end(), block.begin(), block.end());
+    const size_t whole = waiting_.size() / (unit_ * audio_channels_) * (unit_ * audio_channels_);
+    std::vector<float> rest(waiting_.begin() + (ptrdiff_t)whole, waiting_.end());
+    waiting_.resize(whole);
+    const HRESULT hr = send_audio(waiting_);
+    waiting_.swap(rest);
+    return hr;
+}
+
+HRESULT MediaWriter::end_audio()
+{
+    HRESULT hr = S_OK;
+    if (unit_ > 1 && (audio_frames_ || !waiting_.empty())) {
+        if (spare_ == unit_ * 8)
+            mp3_frames_ = (audio_frames_ + (int64_t)(waiting_.size() / audio_channels_) + 1201 + (int64_t)unit_ - 1) / (int64_t)unit_;
+        waiting_.resize((waiting_.size() / audio_channels_ + spare_ + unit_ - 1) / unit_ * unit_ * audio_channels_);
+        hr = send_audio(waiting_);
+    }
+    writer_->NotifyEndOfSegment(audio_);
+    return hr;
+}
+
+HRESULT MediaWriter::send_audio(const std::vector<float>& block)
+{
+    const size_t total = block.size() / audio_channels_;
+    for (size_t at = 0; at < total;) {
+        const size_t n = std::min<size_t>(total - at, unit_ > 1 ? unit_ : 16384), samples = n * audio_channels_;
+        Com<IMFMediaBuffer> buffer;
+        BYTE* data = nullptr;
+        const Com<IMFSample> s = new_sample((DWORD)(samples * audio_bits_ / 8), &buffer, &data);
+        if (!s)
+            return E_OUTOFMEMORY;
+        float_to_pcm(block.data() + at * audio_channels_, samples, audio_bits_, data);
+        buffer->Unlock();
+        const int64_t t = audio_time();
+        audio_frames_ += (int64_t)n;
+        s->SetSampleTime(t);
+        s->SetSampleDuration(audio_time() - t);
+        const HRESULT hr = writer_->WriteSample(audio_, s.get());
+        if (FAILED(hr))
+            return hr;
+        at += n;
+    }
+    return S_OK;
+}
+
+// Cuts an MP3 after a number of frames.
+static void cut_mp3(const std::wstring& path, int64_t frames)
+{
+    static const uint16_t kbps[2][16] = {{0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0}, {0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0}};
+    static const int rates[4] = {44100, 48000, 32000, 0};
+    uint64_t at = 0;
+    {
+        InputFile in;
+        std::vector<uint8_t> b(1 << 20);
+        if (!in.open(path, nullptr) || !in.read_at(0, b.data(), 10))
+            return;
+        if (!memcmp(b.data(), "ID3", 3))
+            at = 10 + ((uint64_t)b[6] << 21 | b[7] << 14 | b[8] << 7 | b[9]);
+        for (uint64_t from = 0, have = 0; frames > 0; frames--) {
+            if (at + 4 > from + have) {
+                from = at;
+                have = std::min<uint64_t>(b.size(), in.size() - at);
+                if (have < 4 || !in.read_at(from, b.data(), (size_t)have))
+                    return;
+            }
+            const uint8_t* h = &b[(size_t)(at - from)];
+            const int version = h[1] >> 3 & 3, rate = rates[h[2] >> 2 & 3] >> (version == 3 ? 0 : version == 2 ? 1 : 2), rows = version == 3 ? 0 : 1;
+            if (h[0] != 0xFF || (h[1] & 0xE0) != 0xE0 || !rate || !kbps[rows][h[2] >> 4])
+                return;
+            at += (rows ? 72000 : 144000) * kbps[rows][h[2] >> 4] / rate + (h[2] >> 1 & 1);
+            if (at > in.size())
+                return;
+        }
+    }
+    const HANDLE h = CreateFileW(long_path(path).c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    LARGE_INTEGER to;
+    to.QuadPart = (LONGLONG)at;
+    if (h != INVALID_HANDLE_VALUE) {
+        if (SetFilePointerEx(h, to, nullptr, FILE_BEGIN))
+            SetEndOfFile(h);
+        CloseHandle(h);
+    }
+}
+
+HRESULT MediaWriter::finish()
+{
+    const HRESULT hr = writer_->Finalize();
+    writer_.reset();
+    file_->Close(); // most sinks have closed it, and then it gives an error
+    file_.reset();
+    if (SUCCEEDED(hr) && mp3_frames_)
+        cut_mp3(path_, mp3_frames_);
+    return hr;
+}

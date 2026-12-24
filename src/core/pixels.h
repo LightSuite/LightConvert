@@ -1,0 +1,46 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+// Work on the planes of a video frame. NV12 is a plane of brightness and one of color with two
+// numbers together and half the width and height.
+
+// Bicubic, with a wider filter when the picture gets smaller so no detail flickers.
+// It keeps its tables: use the same object for every frame.
+class PlaneScaler {
+public:
+    void scale(const uint8_t* src, int stride, int width, int height, int channels, uint8_t* to, int to_stride, int to_width, int to_height);
+
+private:
+    struct Axis {
+        int from = 0, to = 0, taps = 0;
+        std::vector<int> start;       // for each output pixel
+        std::vector<int16_t> weights; // taps numbers for each one; they add up to 1 << 14
+        void prepare(int from_size, int to_size);
+    };
+    Axis x_, y_;
+    std::vector<int16_t> rows_;
+    std::vector<int32_t> sums_;
+    std::vector<uint8_t> split_;
+    std::vector<int16_t> halves_;
+};
+
+// Turns a plane clockwise by 0, 90, 180 or 270 degrees. width and height are those of the source.
+void rotate_plane(const uint8_t* src, int stride, int width, int height, int channels, uint8_t* to, int to_stride, int degrees);
+
+struct YuvColor {
+    bool bt709 = true;
+    bool full = false; // 0 to 255 instead of 16 to 235
+};
+
+// Brightness and color planes of the same size to 32 bits, blue first.
+void yuv_to_bgra(const uint8_t* y, int y_stride, const uint8_t* uv, int uv_stride, int width, int height, YuvColor color, uint8_t* to, int to_stride);
+
+// Opaque pixels to NV12 with the usual range. width and height are even.
+void bgra_to_nv12(const uint8_t* src, int stride, int width, int height, bool bt709, uint8_t* y, uint8_t* uv, int to_stride);
+
+// Full range to the usual one, in place.
+void limit_range(uint8_t* y, uint8_t* uv, int stride, int width, int height);
