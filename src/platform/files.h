@@ -77,6 +77,7 @@ public:
 
 private:
     bool flush();
+    bool keep(bool yes);
     HANDLE h_ = INVALID_HANDLE_VALUE;
     std::wstring folder_, stem_, ext_, temp_;
     std::unique_ptr<uint8_t[]> buf_;
@@ -88,6 +89,10 @@ private:
 // Moves the files of a result to a folder of the user, with the first free name. Several files
 // move with their own folder. files gets the new paths. It also works between disks.
 bool place_result(std::vector<std::wstring>* files, const std::wstring& folder, const std::wstring& stem, std::wstring* error);
+
+// Windows marks what comes from the internet, so Office opens it in Protected View. A file made
+// from it keeps the mark.
+void copy_internet_mark(const std::wstring& from, const std::vector<std::wstring>& files);
 
 // One file with all the data.
 bool save_file(const Job& job, const void* data, size_t size, Result* result);

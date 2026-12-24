@@ -11,6 +11,20 @@ namespace __gnu_cxx {
 void __verbose_terminate_handler() { abort(); }
 }
 
+// The library fills this value with rand_s, that loads cryptbase.dll before wWinMain can say from
+// where, so one in the folder of the program would run.
+extern "C" {
+uintptr_t __stack_chk_guard;
+[[noreturn]] void __stack_chk_fail() { abort(); }
+}
+
+__attribute__((constructor(101), no_stack_protector)) static void fill_guard()
+{
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    __stack_chk_guard = ((uintptr_t)t.QuadPart * 0x9E3779B97F4A7C15 ^ reinterpret_cast<uintptr_t>(&t) ^ (uintptr_t)GetCurrentThreadId() << 32) & ~(uintptr_t)0xFF;
+}
+
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
 {
     // DLLs only from the Windows folder, never from the folder of the program. The ones that are

@@ -197,7 +197,8 @@ static std::wstring temp_name()
 {
     static volatile LONG counter = 0;
     wchar_t b[48];
-    wsprintfW(b, L"~lc%x-%x.tmp", GetCurrentProcessId(), (unsigned)InterlockedIncrement(&counter));
+    // With the time, because the number of a process that did not end well can come back.
+    wsprintfW(b, L"~lc%x-%x-%x.tmp", GetCurrentProcessId(), (unsigned)GetTickCount(), (unsigned)InterlockedIncrement(&counter));
     return b;
 }
 
@@ -334,12 +335,13 @@ bool OutputFile::open(const std::wstring& folder, const std::wstring& stem, cons
         temp_ += L"." + ext;
         return true;
     }
-    h_ = CreateFileW(long_path(temp_).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    h_ = CreateFileW(long_path(temp_).c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h_ == INVALID_HANDLE_VALUE) {
         *error = last_error_text();
         temp_.clear();
         return false;
     }
+    keep(false);
     buf_.reset(new uint8_t[kWriteBuffer]);
     return true;
 }
@@ -398,10 +400,17 @@ bool OutputFile::write_at(uint64_t at, const void* data, size_t size)
     return flush() && write_all(h_, at, (const uint8_t*)data, size);
 }
 
+// Until it is complete, Windows deletes the file if the program ends in any way.
+bool OutputFile::keep(bool yes)
+{
+    FILE_DISPOSITION_INFO d{!yes};
+    return SetFileInformationByHandle(h_, FileDispositionInfo, &d, sizeof d);
+}
+
 bool OutputFile::commit(Result* result)
 {
     if (h_ != INVALID_HANDLE_VALUE) {
-        const bool ok = flush();
+        const bool ok = flush() && keep(true);
         const DWORD e = GetLastError();
         CloseHandle(h_);
         h_ = INVALID_HANDLE_VALUE;
@@ -433,6 +442,21 @@ void OutputFile::discard()
     temp_.clear();
 }
 
+void copy_internet_mark(const std::wstring& from, const std::vector<std::wstring>& files)
+{
+    static const wchar_t name[] = L":Zone.Identifier";
+    Buffer mark;
+    if (!read_start(from + name, &mark, 4096) || !mark.size)
+        return;
+    for (const std::wstring& to : files) {
+        const HANDLE h = CreateFileW(long_path(to + name).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            write_all(h, 0, mark.data.get(), mark.size);
+            CloseHandle(h);
+        }
+    }
+}
+
 bool save_file(const Job& job, const void* data, size_t size, Result* result)
 {
     OutputFile f;
@@ -452,7 +476,8 @@ bool OutputSet::next(const std::wstring& suffix, std::wstring* path, std::wstrin
 {
     if (folder_.empty()) {
         const std::wstring folder = join(job_.output_dir, temp_name());
-        if (!make_folder(folder)) {
+        // One that exists is not ours, and could be a link to another place.
+        if (!make_folder(job_.output_dir) || !CreateDirectoryW(long_path(folder).c_str(), nullptr)) {
             *error = last_error_text();
             return false;
         }

@@ -37,7 +37,9 @@ Result convert(const Job& job)
     }
     if (!r.ok && job.cancelled())
         return stopped();
-    if (!r.ok && r.error.empty())
+    if (r.ok)
+        copy_internet_mark(job.input, r.files);
+    else if (r.error.empty())
         r.error = L"The conversion failed";
     return r;
 }
