@@ -8,9 +8,9 @@ How many conversions of each kind run together, and the measurements behind it. 
 | Images, data, documents, PDF, audio, archives | One for each logical processor |
 | Video | One for each 4 logical processors, from 1 to 4 |
 
-All kinds together never use more threads than logical processors. Two things also wait for memory:
-big pictures and video encoders use at most a quarter of the memory of the computer together, and
-one alone always goes on.
+All kinds together never use more threads than logical processors. Three things also wait for memory:
+big pictures, video encoders, and the processes that draw PDF pages. Each of these groups uses at
+most a quarter of the memory of the computer, and one alone always goes on.
 
 ## Measurements
 
