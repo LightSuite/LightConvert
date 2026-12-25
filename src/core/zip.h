@@ -39,6 +39,10 @@ public:
     const std::vector<ZipEntry>& entries() const { return entries_; }
     const ZipEntry* find(const std::string& name) const; // ignores case, as Office does
 
+    // True if the header before the data has the same name as the list at the end. Another reader
+    // could take the data for something else. Old programs do it in archives that are good.
+    bool same_name(const ZipEntry& e) const;
+
     // Checks the size and the checksum. limit is the most bytes it can give.
     ZipStatus extract(const ZipEntry& e, const ByteSink& out, uint64_t limit) const;
     ZipStatus extract(const ZipEntry& e, std::string* out, uint64_t limit) const;

@@ -42,8 +42,8 @@ struct Column {
 };
 
 // What plan_columns looks for in the cells with text.
-// For dates like 03/04/2026 it needs the
-// orders that they can have. With both, some date must be over 12 to tell which one it is.
+// For dates like 03/04/2026 it needs the orders that they can have. With both, some date must be
+// over 12 to tell which one it is.
 enum : unsigned { kFindNumbers = 1, kFindDates = 2, kDayFirst = 4, kMonthFirst = 8 };
 
 // A column has a type only if all its cells are of that type and can be written back exactly
@@ -61,6 +61,16 @@ const wchar_t* const kDamagedText = L"Some characters are damaged in the file, a
 
 // Limits of a table in memory. A cell takes 16 bytes, and it can come from one byte of a file.
 const size_t kMostCells = 200000000, kMostTableColumns = 1000000, kMostSheets = 10000;
+
+// What a table takes in memory, for all its sheets together.
+struct TableSize {
+    size_t filled = 0;     // cells
+    size_t empty = 0;      // cells that only fill
+    size_t empty_rows = 0; // some programs leave something in the last row of a sheet
+
+    bool sparse() const { return too_sparse(empty + empty_rows / 4, filled); }
+    bool too_big() const { return filled + empty + empty_rows / 2 > kMostCells; }
+};
 
 // Gives a number to each different name, from 0.
 class NameIndex {
@@ -113,6 +123,12 @@ private:
     NameIndex used_, starts_;
     std::vector<size_t> next_; // number to try for each start
 };
+
+// A name of the file, in one line and without control characters.
+std::string one_line(const std::string& name);
+
+// Adds a name of the file to the list of a note: only the first ones, and only how they start.
+void add_name(std::wstring* list, const std::string& name);
 
 // Moves p over the next code point and tells the columns that it takes in a fixed font: 0, 1 or 2.
 int next_width(const char*& p, const char* end);

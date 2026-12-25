@@ -1,6 +1,7 @@
 #include "table.h"
 
 #include <cstring>
+#include <new>
 
 size_t Sheet::columns() const
 {
@@ -16,11 +17,15 @@ Cell Table::make(CellType type, const char* s, size_t n)
     c.type = type;
     if (!n)
         return c;
+    if (n > UINT32_MAX)
+        throw std::bad_alloc();
     char* to;
     if (n > 16384) {
-        // Big texts get their own block and leave the current one as it is.
-        blocks_.insert(blocks_.begin(), std::unique_ptr<char[]>(new char[n]));
-        to = blocks_.front().get();
+        // Big texts get their own block, and the current one stays at the end.
+        blocks_.emplace_back(new char[n]);
+        to = blocks_.back().get();
+        if (blocks_.size() > 1)
+            blocks_.back().swap(blocks_[blocks_.size() - 2]);
     } else {
         if (used_ + n > room_) {
             room_ = 1 << 20;

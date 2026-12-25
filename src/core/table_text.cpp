@@ -20,11 +20,13 @@ struct Lines {
     }
     bool flush()
     {
-        const bool ok = out((const uint8_t*)b.data(), b.size());
+        const bool ok = out((const uint8_t*)b.data(), b.size()) && step((double)done / total);
         b.clear();
         return ok;
     }
-    bool row() { return ((++done & 0x3FF) || step((double)done / total)) && (b.size() < 200000 || flush()); }
+    // After each cell, because a row of long texts can be very big.
+    bool cell() { return b.size() < 200000 || flush(); }
+    bool row() { return ((++done & 0x3FF) || step((double)done / total)) && cell(); }
 };
 }
 
@@ -58,7 +60,7 @@ bool write_table_html(const Table& table, const TablePlans& columns, const std::
         const size_t n = columns[t].size();
         if (table.sheets.size() > 1) {
             b += "<h2>";
-            append_xml(b, s.name);
+            append_xml(b, one_line(s.name));
             b += "</h2>\n";
         }
         add_format(b, "<table id=\"t%zu\">\n", t + 1);
@@ -70,6 +72,8 @@ bool write_table_html(const Table& table, const TablePlans& columns, const std::
                 b += head ? "<th>" : "<td>";
                 append_xml(b, c.data, c.size);
                 b += head ? "</th>" : "</td>";
+                if (!l.cell())
+                    return false;
             }
             b += head ? "</tr>\n</thead>\n" : "</tr>\n";
             if (!l.row())
@@ -81,11 +85,12 @@ bool write_table_html(const Table& table, const TablePlans& columns, const std::
     return l.flush();
 }
 
-static void append_markdown(std::string& b, const Cell& c)
+// special are the characters that mean something in that place.
+static void append_markdown(std::string& b, const char* s, size_t n, const char* special = "|*_`[]~")
 {
-    for (size_t i = 0; i < c.size; i++) {
-        const char ch = c.data[i], next = i + 1 < c.size ? c.data[i + 1] : 0;
-        if (strchr("|*_`[]~", ch) && ch)
+    for (size_t i = 0; i < n; i++) {
+        const char ch = s[i], next = i + 1 < n ? s[i + 1] : 0;
+        if (strchr(special, ch) && ch)
             (b += '\\') += ch;
         else if (ch == '&' && (next == '#' || ((next | 0x20) >= 'a' && (next | 0x20) <= 'z')))
             b += "&amp;"; // or it could be an entity
@@ -111,16 +116,22 @@ bool write_table_markdown(const Table& table, const TablePlans& columns, const B
         const size_t n = columns[t].size();
         if (t)
             b += '\n';
-        if (table.sheets.size() > 1)
-            b += "## " + s.name + "\n\n";
+        if (table.sheets.size() > 1) {
+            const std::string name = one_line(s.name);
+            b += "## ";
+            append_markdown(b, name.data(), name.size(), "|*_`[]~#");
+            b += "\n\n";
+        }
         // A table of Markdown always has a header, so without one it is empty.
         for (size_t r = s.header ? 0 : (size_t)-1; r + 1 < s.rows() + 1; r++) {
             b += '|';
             for (size_t i = 0; i < n; i++) {
                 b += ' ';
                 if (r != (size_t)-1)
-                    append_markdown(b, cell_at(s, r, i));
+                    append_markdown(b, cell_at(s, r, i).data, cell_at(s, r, i).size);
                 b += " |";
+                if (!l.cell())
+                    return false;
             }
             b += '\n';
             if (r + 1 == s.header) {
@@ -136,17 +147,21 @@ bool write_table_markdown(const Table& table, const TablePlans& columns, const B
     return l.flush();
 }
 
+static const size_t kMost = 60; // a longer text goes over its column instead of making all the lines long
+
+// Up to kMost, or a bit more. It does not read all of a long text.
 static size_t text_width(const Cell& c)
 {
+    if (c.size > 1000)
+        return kMost;
     size_t w = 0;
-    for (const char *p = c.data, *end = p + c.size; p < end;)
+    for (const char *p = c.data, *end = p + c.size; p < end && w < kMost;)
         w += (size_t)next_width(p, end);
     return w;
 }
 
 bool write_table_text(const Table& table, const TablePlans& columns, const ByteSink& out, const TableStep& step, bool* joined)
 {
-    static const size_t kMost = 60; // a longer text goes over its column instead of making all the lines long
     Lines l(table, out, step);
     l.total *= 2;
     std::string& b = l.b;
@@ -156,7 +171,7 @@ bool write_table_text(const Table& table, const TablePlans& columns, const ByteS
         if (t)
             b += "\r\n";
         if (table.sheets.size() > 1)
-            b += s.name + "\r\n\r\n";
+            b += one_line(s.name) + "\r\n\r\n";
         std::vector<size_t> width(n, 1);
         for (size_t r = 0; r < s.rows(); r++) {
             for (size_t i = 0; i < s.row_size(r); i++) {
@@ -186,6 +201,8 @@ bool write_table_text(const Table& table, const TablePlans& columns, const ByteS
                             b[k] = ' ';
                             *joined = true;
                         }
+                    if (!l.cell())
+                        return false;
                 }
                 if (!columns[t][i].right)
                     pending += pad;
