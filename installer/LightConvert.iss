@@ -36,6 +36,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "..\build\LightConvert.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\THIRD-PARTY.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\LightConvert"; Filename: "{app}\LightConvert.exe"; Comment: "Convert files on this PC"

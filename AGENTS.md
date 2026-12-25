@@ -31,6 +31,7 @@ Native Windows file converter of the LightSuite. One portable exe, no DLLs of it
 | `src/core/table*`, `csv`, `json`, `xlsx` | Tables: reading, types and writing |
 | `src/core/doc*`, `markdown`, `html`, `plain` | Documents: every reader makes a `Doc`, every writer takes one |
 | `src/platform/doc_pdf`, `pdf_fonts`, `pdf_render` | `Doc` to PDF, and pages of a PDF to images |
+| `src/platform/webp` | WebP with the encoder of libwebp, without the parts that are not used |
 | `src/platform/pdf_process` | The process without rights that draws PDF pages and slow SVG |
 | `src/platform/crt` | Number functions of Windows instead of the ones of MinGW, that make threads wait |
 | `src/platform/media*`, `src/core/pcm`, `ogg`, `gif_writer` | Sound and video |

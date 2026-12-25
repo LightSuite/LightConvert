@@ -9,6 +9,7 @@
 #include "pdf_process.h"
 #include "pdf_writer.h"
 #include "svg_prepare.h"
+#include "webp.h"
 #include "xml.h"
 
 static const size_t kMostOutline = 64 << 20; // bytes of one piece of text, that has up to 1000 letters
@@ -327,7 +328,7 @@ Result engine_svg(const Job& job)
     p.dpi_x = p.dpi_y = job.to == Fmt::Pdf ? 96 * k : 0;
     if (want > 16384)
         r.note(L"A drawing can have up to 16384 pixels on its longest side");
-    const PixelMemory memory(job, (uint64_t)p.width * p.height * 8 + (uint64_t)(svg.image_pixels * 4.5));
+    const PixelMemory memory(job, (uint64_t)p.width * p.height * 8 * webp_memory(job) + (uint64_t)(svg.image_pixels * 4.5));
     if (job.cancelled())
         return stopped();
     if (!wic())

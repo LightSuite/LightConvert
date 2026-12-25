@@ -17,7 +17,7 @@ enum class DateOrder : uint8_t { Auto, Dmy, Mdy };
 // Zero means "keep what the original has" unless it says something else.
 struct Options {
     // Images
-    int quality = 90;              // 30 to 100. JPEG, and video as a share of the usual bitrate
+    int quality = 90;              // 30 to 100. JPEG, WebP (100 loses nothing), and video as a share of the usual bitrate
     int max_side = 0;              // longest side in pixels
     bool black_background = false; // behind transparent pixels; white by default
     bool strip_metadata = false;

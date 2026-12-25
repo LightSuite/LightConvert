@@ -14,7 +14,7 @@ static const FormatInfo kFormats[] = {
     {Fmt::Bmp, Family::Image, true, true, Need::None, L"bmp", L"bmp dib rle", L"Windows bitmap"},
     {Fmt::Tiff, Family::Image, true, true, Need::None, L"tiff", L"tiff tif", L"TIFF image"},
     {Fmt::Ico, Family::Image, true, true, Need::None, L"ico", L"ico", L"Windows icon"},
-    {Fmt::Webp, Family::Image, true, false, Need::Webp, L"webp", L"webp", L"WebP image"},
+    {Fmt::Webp, Family::Image, true, true, Need::Webp, L"webp", L"webp", L"WebP image"},
     {Fmt::Svg, Family::Image, true, false, Need::None, L"svg", L"svg", L"SVG drawing"},
     {Fmt::Avif, Family::Image, true, false, Need::Av1, L"avif", L"avif", L"AVIF image"},
     {Fmt::Heic, Family::Image, true, false, Need::Hevc, L"heic", L"heic heif hif", L"HEIC photo"},

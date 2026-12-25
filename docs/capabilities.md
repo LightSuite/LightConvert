@@ -1,6 +1,6 @@
 # What Windows can do
 
-LightConvert brings no codecs of its own. This is what a probe (`src/probe/probe.cpp`) found on
+LightConvert brings only two codecs: a reader of Ogg Vorbis and a writer of WebP. This is what a probe (`src/probe/probe.cpp`) found on
 Windows 11, by writing and reading real files, and what the app does with it. Codecs change with
 the edition of Windows and with extensions from the Microsoft Store, so the app asks again when
 it needs one.
@@ -12,7 +12,7 @@ it needs one.
 | PNG, JPEG, GIF, BMP, TIFF, DDS | yes | yes | |
 | ICO | yes | own writer | WIC only reads it |
 | DNG | yes | no | |
-| WebP | with Webp Image Extensions | no | WIC has no encoder for it |
+| WebP | with Webp Image Extensions | with libwebp | WIC has no encoder for it |
 | HEIC | with HEIF and HEVC Video Extensions | no | HEIF alone opens the container and fails with `0xC00D5212` |
 | AVIF | with HEIF and AV1 Video Extensions | no | see below |
 | JPEG XR, JPEG XL | yes | yes | not in the app |

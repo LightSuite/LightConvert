@@ -21,7 +21,7 @@
   <a href="#building">Building</a>
 </p>
 
-LightConvert turns a file into another format with what Windows already has, plus a little code of its own: the exe has 1.2 MB, opens in the blink of an eye and uses 3 MB of memory while it waits. Open a file, choose the format and save. Your original file is never changed or replaced: if the name exists, the new file gets a number.
+LightConvert turns a file into another format with what Windows already has, plus a little code of its own: the exe has 1.5 MB, opens in the blink of an eye and uses 3 MB of memory while it waits. Open a file, choose the format and save. Your original file is never changed or replaced: if the name exists, the new file gets a number.
 
 <p align="center">
   <img src="docs/screenshots/main-window.png" alt="A photo in the list, with a preview, the size and a Save button for each format" width="900">
@@ -34,8 +34,8 @@ LightConvert turns a file into another format with what Windows already has, plu
 
 | From | To |
 |---|---|
-| PNG, JPG, GIF, BMP, TIFF, ICO, DDS, DNG, WebP\*, AVIF\*, HEIC\* | PNG, JPG, GIF, BMP, TIFF, ICO, DDS, PDF. Animated GIF also to MP4 and WMV |
-| SVG | PNG, JPG, BMP, ICO, PDF |
+| PNG, JPG, GIF, BMP, TIFF, ICO, DDS, DNG, WebP\*, AVIF\*, HEIC\* | PNG, JPG, WebP, GIF, BMP, TIFF, ICO, DDS, PDF. Animated GIF also to MP4 and WMV |
+| SVG | PNG, JPG, WebP, BMP, ICO, PDF |
 | PDF | PNG, JPG (each page is an image) |
 | HTML, Markdown, TXT, DOCX | PDF, HTML, Markdown, TXT, DOCX, PNG, JPG. The tables of HTML also to XLSX, CSV, TSV and JSON |
 | XLSX, CSV, TSV, JSON, NDJSON | XLSX, CSV, TSV, JSON, NDJSON, HTML, Markdown, TXT, PDF, DOCX |
@@ -43,7 +43,7 @@ LightConvert turns a file into another format with what Windows already has, plu
 | MP4, MOV, MKV (and WebM), AVI, WMV, 3GP | MP4, WMV, GIF, PNG, JPG (one picture), or only the sound: MP3, WAV, FLAC, M4A, WMA |
 | ZIP, TAR, TAR.GZ, 7Z | ZIP, TAR, TAR.GZ, 7Z, or a list of the files: TXT, CSV, JSON |
 
-\* Windows opens these with free or paid extensions of Microsoft Store:
+\* Windows opens these with free or paid extensions of Microsoft Store. To write WebP nothing is needed:
 
 | Format | Needs |
 |---|---|
@@ -106,7 +106,7 @@ No network, no telemetry, no account. Files are converted on your PC and stay th
 
 ## Building
 
-Needs MinGW-w64 UCRT64 (`g++` and `windres`) in the `PATH`, for example the package `mingw-w64-ucrt-x86_64-gcc` of [MSYS2](https://www.msys2.org).
+Needs MinGW-w64 UCRT64 (`g++` and `windres`) in the `PATH`, and libwebp: for example the packages `mingw-w64-ucrt-x86_64-gcc` and `mingw-w64-ucrt-x86_64-libwebp` of [MSYS2](https://www.msys2.org).
 
 ```powershell
 .\scripts\build.bat
@@ -119,4 +119,4 @@ Needs MinGW-w64 UCRT64 (`g++` and `windres`) in the `PATH`, for example the pack
 
 MIT. See [LICENSE](LICENSE). Part of [LightSuite](https://github.com/LightSuite).
 
-The only code of others inside is [stb_vorbis](http://nothings.org/stb_vorbis/), by Sean Barrett and others (MIT or public domain), to read OGG. The rest uses the image, media, PDF and drawing components of Windows, and its `tar.exe` ([libarchive](https://www.libarchive.org)) to compress and decompress 7Z.
+The code of others inside is [stb_vorbis](http://nothings.org/stb_vorbis/), by Sean Barrett and others (MIT or public domain), to read OGG, and the encoder of [libwebp](https://chromium.googlesource.com/webm/libwebp), of Google (BSD), to write WebP. See [THIRD-PARTY.txt](THIRD-PARTY.txt). The rest uses the image, media, PDF and drawing components of Windows, and its `tar.exe` ([libarchive](https://www.libarchive.org)) to compress and decompress 7Z.

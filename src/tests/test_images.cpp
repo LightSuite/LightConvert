@@ -9,6 +9,7 @@
 #include "image.h"
 #include "jpeg_info.h"
 #include "test_util.h"
+#include "webp.h"
 
 // ---- Memory that runs out ----
 
@@ -82,9 +83,10 @@ static std::string png(uint32_t w, uint32_t h, int bits, int kind, bool noise, c
     return "\x89PNG\r\n\x1A\n" + chunk("IHDR", head) + extra + chunk("IDAT", z + be32(sum)) + chunk("IEND", "");
 }
 
-static Result run(const std::wstring& input, Fmt from, Fmt to, uint64_t most = 0, const std::atomic<bool>* cancel = nullptr)
+static Result run(const std::wstring& input, Fmt from, Fmt to, uint64_t most = 0, const std::atomic<bool>* cancel = nullptr, int quality = 90)
 {
     Job job;
+    job.options.quality = quality;
     job.input = input;
     job.from = from;
     job.to = to;
@@ -100,7 +102,7 @@ static bool noted(const Result& r, const wchar_t* text)
 }
 
 // Milliseconds between Stop and the end, or -1 when it ended before.
-static int stop_time(const std::wstring& input, Fmt from, Fmt to, int after)
+static int stop_time(const std::wstring& input, Fmt from, Fmt to, int after, int quality = 90)
 {
     struct Stop {
         std::atomic<bool> stop{false};
@@ -115,7 +117,7 @@ static int stop_time(const std::wstring& input, Fmt from, Fmt to, int after)
         s.stop = true;
         return 0;
     }, &s, 0, nullptr);
-    const Result r = run(input, from, to, 0, &s.stop);
+    const Result r = run(input, from, to, 0, &s.stop, quality);
     const ULONGLONG end = GetTickCount64();
     WaitForSingleObject(h, INFINITE);
     CloseHandle(h);
@@ -288,4 +290,82 @@ TEST_GROUP(plain_dds)
     const auto error = [&](const std::string& data) { return put(dir + L"\\b.dds", data) ? run(dir + L"\\b.dds", Fmt::Dds, Fmt::Png).error : L""; };
     const std::wstring gray = error(dds(0x20000, 0, 8, 0xFF, 0, 0, 0, "123456")), cut = error(dds(0x40, 0, 24, 0xFF0000, 0xFF00, 0xFF, 0, "123")), bc7 = error(dds(4, 0x30315844, 0, 0, 0, 0, 0, le32(98) + std::string(100, '\0')));
     CHECK(gray.find(L"This kind of DDS is not supported") == 0 && bc7 == gray && cut.find(L"damaged") != std::wstring::npos);
+}
+
+// Circles of soft colors. With alpha, one side fades and a corner is empty.
+static Picture painted(int w, int h, bool alpha)
+{
+    std::vector<uint8_t> px((size_t)w * h * 4);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            uint8_t* p = &px[((size_t)y * w + x) * 4];
+            const int d = (x - w / 2) * (x - w / 2) + (y - h / 2) * (y - h / 2);
+            p[0] = (uint8_t)(d / 40 % 200);
+            p[1] = (uint8_t)(x * 255 / w);
+            p[2] = (uint8_t)(255 - y * 255 / h);
+            p[3] = !alpha ? 255 : x + y < w / 4 ? 0 : (uint8_t)(255 - x * 200 / w);
+        }
+    Picture p;
+    p.width = w;
+    p.height = h;
+    p.alpha = alpha;
+    wic()->CreateBitmapFromMemory((UINT)w, (UINT)h, GUID_WICPixelFormat32bppBGRA, (UINT)w * 4, (UINT)px.size(), px.data(), reinterpret_cast<IWICBitmap**>(p.pixels.put()));
+    return p;
+}
+
+TEST_GROUP(webp_pictures)
+{
+    const std::wstring dir = test_folder();
+    std::wstring error;
+    int n = 0;
+    for (const bool alpha : {false, true})
+        for (const int w : {1, 2, 17, 301})
+            for (const int quality : {30, 90, 100}) {
+                const int h = w == 301 ? 200 : w + 1;
+                const Picture p = painted(w, h, alpha);
+                const std::wstring file = dir + L"\\" + std::to_wstring(n++) + L".webp";
+                Job job;
+                job.output_dir = dir;
+                job.to = Fmt::Webp;
+                job.options.quality = quality;
+                CHECK_MSG(encode_picture(p, job, file, &error), narrow(error));
+                const std::string data = get(file);
+                CHECK(data.size() > 20 && data.compare(0, 4, "RIFF") == 0 && data.compare(8, 7, "WEBPVP8") == 0 && data.compare(4, 4, le32((uint32_t)data.size() - 8)) == 0);
+                CHECK(detect_format((const uint8_t*)data.data(), data.size(), data.size(), L"a") == Fmt::Webp);
+                ImageFile in;
+                Picture q;
+                if (!in.open(file, Fmt::Webp, &error)) // this Windows does not have the extension
+                    continue;
+                CHECK_MSG(in.load(0, 0, false, &q, &error) && q.width == w && q.height == h, narrow(error));
+                std::vector<uint8_t> a((size_t)w * h * 4), b(a.size());
+                const Com<IWICBitmapSource> s = q.pixels ? to_format(q.pixels.get(), GUID_WICPixelFormat32bppBGRA) : Com<IWICBitmapSource>();
+                CHECK(s && SUCCEEDED(s->CopyPixels(nullptr, (UINT)w * 4, (UINT)b.size(), b.data())) && SUCCEEDED(p.pixels->CopyPixels(nullptr, (UINT)w * 4, (UINT)a.size(), a.data())));
+                double sum = 0;
+                bool same_alpha = true;
+                for (size_t i = 0; i < a.size(); i += 4) {
+                    same_alpha = same_alpha && a[i + 3] == b[i + 3];
+                    for (int c = 0; c < 3 && a[i + 3]; c++) // the color of what is empty does not matter
+                        sum += (a[i + c] - b[i + c]) * (a[i + c] - b[i + c]);
+                }
+                // The whole libwebp gives 61 with quality 90: this picture has lines of one pixel.
+                const double error2 = sum / (double)(a.size() / 4 * 3);
+                CHECK_MSG(same_alpha && (quality == 100 ? sum == 0 : w < 301 || error2 < (quality == 90 ? 65 : 115)), std::to_string(w) + " " + std::to_string(quality) + " " + std::to_string(error2));
+            }
+
+    const std::wstring wide = dir + L"\\wide.png";
+    CHECK(put(wide, png(16384, 2, 8, 0, false)));
+    Result r = run(wide, Fmt::Png, Fmt::Webp);
+    CHECK_MSG(!r.ok && r.error.find(L"16383") != std::wstring::npos && r.files.empty(), narrow(r.error));
+    CHECK(put(wide, png(16383, 2, 8, 0, false)));
+    r = run(wide, Fmt::Png, Fmt::Webp);
+    CHECK_MSG(r.ok && r.files.size() == 1, narrow(r.error));
+
+    const std::wstring noise = dir + L"\\noise.png";
+    CHECK(put(noise, png(5000, 5000, 8, 2, true)));
+    r = run(noise, Fmt::Png, Fmt::Webp, 1 << 20);
+    CHECK(!r.ok && r.too_big && r.files.empty());
+    for (const int quality : {90, 100}) {
+        const int stopped = stop_time(noise, Fmt::Png, Fmt::Webp, 700, quality);
+        CHECK_MSG(stopped >= 0 && stopped < 500, std::to_string(quality) + " " + std::to_string(stopped));
+    }
 }

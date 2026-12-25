@@ -52,7 +52,7 @@ function Write-Hash([string]$file) {
 }
 
 $zip = Join-Path $OutDir "$name.zip"
-Compress-Archive -Path $exe, (Join-Path $root 'README.md'), (Join-Path $root 'LICENSE'), (Join-Path $root 'SECURITY.md') -DestinationPath $zip -CompressionLevel Optimal -Force
+Compress-Archive -Path $exe, (Join-Path $root 'README.md'), (Join-Path $root 'LICENSE'), (Join-Path $root 'SECURITY.md'), (Join-Path $root 'THIRD-PARTY.txt') -DestinationPath $zip -CompressionLevel Optimal -Force
 Write-Hash $zip
 
 if ($Iscc -and -not (Test-Path $Iscc)) { throw "There is no $Iscc" }

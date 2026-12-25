@@ -15,7 +15,7 @@ static const wchar_t kHelp[] =
     L"  --from FORMAT        when the file is not recognized\n"
     L"  --out FOLDER         default: next to each file\n"
     L"  --jobs N             conversions at the same time\n"
-    L"  --quality 30-100     JPEG and video (default 90)\n"
+    L"  --quality 30-100     JPEG, WebP (100 loses nothing) and video (default 90)\n"
     L"  --max-side N         longest side of images, in pixels\n"
     L"  --background COLOR   white or black, behind transparent pixels\n"
     L"  --strip              remove the camera data of photos\n"

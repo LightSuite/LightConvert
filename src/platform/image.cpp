@@ -8,6 +8,7 @@
 #include "engines.h"
 #include "jpeg_info.h"
 #include "png_writer.h"
+#include "webp.h"
 
 // Missing in the headers of MinGW. Interfaces must not go in an unnamed namespace: GCC would
 // believe that nobody implements them and make calls that crash.
@@ -1126,7 +1127,11 @@ static bool encode_to(const Picture& p, Fmt format, const Options& o, IStream* t
             *error = error_text(hr);
         return SUCCEEDED(hr);
     }
-    const HRESULT hr = encode(p, format, o, to, meta, index, job);
+    if (format == Fmt::Webp && std::max(p.width, p.height) > kMostWebpSide) {
+        *error = L"WebP images have up to 16383 pixels on each side. Choose a smaller size in the options";
+        return false;
+    }
+    const HRESULT hr = format == Fmt::Webp ? encode_webp(p, o.quality, to, job) : encode(p, format, o, to, meta, index, job);
     if (FAILED(hr))
         *error = error_text(hr);
     return SUCCEEDED(hr);
@@ -1455,7 +1460,7 @@ Result engine_image(const Job& job)
         const bool keeps = job.to == Fmt::Png || job.to == Fmt::Tiff || (job.to == Fmt::Gif && job.from != Fmt::Tiff);
         // No icon is bigger than 256.
         const int most = job.to == Fmt::Ico ? (job.options.max_side ? std::min(256, job.options.max_side) : 256) : job.options.max_side;
-        const PixelMemory memory(job, in.memory(i, most)); // turning it already needs all of it
+        const PixelMemory memory(job, in.memory(i, most) * webp_memory(job)); // turning it already needs all of it
         if (job.cancelled())
             return stopped();
         if (!in.load(i, most, keeps, &p, &r.error))

@@ -24,7 +24,7 @@ $flags = @('-Os', '-s', '-fstack-protector', '-ffunction-sections', '-fdata-sect
 if ($env:LC_FLAGS) { $flags += $env:LC_FLAGS -split ' ' }
 $cxx = @('-std=c++17', '-fno-rtti', '-Wall', '-Wextra', '-Wno-cast-function-type')
 $libs = @('-lole32', '-loleaut32', '-luuid', '-lwindowscodecs', '-luxtheme', '-lgdi32',
-          '-luser32', '-lshell32', '-lshlwapi', '-lcomdlg32', '-lcomctl32', '-ladvapi32', '-limm32')
+          '-luser32', '-lshell32', '-lshlwapi', '-lcomdlg32', '-lcomctl32', '-ladvapi32', '-limm32', '-lwebp')
 
 New-Item -ItemType Directory -Force -Path "$out\obj" | Out-Null
 

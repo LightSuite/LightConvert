@@ -138,7 +138,8 @@ TEST_GROUP(detection_and_routes)
         for (const Fmt t : to)
             CHECK(find_route((Fmt)i, t).engine != Engine::None && format_info(t).write);
     }
-    CHECK(common_targets({Fmt::Png, Fmt::Svg}) == std::vector<Fmt>({Fmt::Jpg, Fmt::Pdf, Fmt::Ico, Fmt::Bmp, Fmt::Png}));
+    CHECK(common_targets({Fmt::Png, Fmt::Svg}) == std::vector<Fmt>({Fmt::Jpg, Fmt::Webp, Fmt::Pdf, Fmt::Ico, Fmt::Bmp, Fmt::Png}));
+    CHECK(suggested_targets(Fmt::Jpg) == std::vector<Fmt>({Fmt::Png, Fmt::Webp, Fmt::Pdf, Fmt::Gif, Fmt::Ico, Fmt::Tiff, Fmt::Bmp, Fmt::Jpg}) && route_targets(Fmt::Jpg).back() == Fmt::Dds);
 }
 
 TEST_GROUP(pdf_values)

@@ -6,7 +6,7 @@
 // same family to the others.
 static const Fmt kDocumentOrder[] = {Fmt::Pdf, Fmt::Html, Fmt::Docx, Fmt::Md, Fmt::Txt, Fmt::Png, Fmt::Xlsx, Fmt::Csv, Fmt::Tsv, Fmt::Json, Fmt::Jpg};
 static const Fmt kSheetOrder[] = {Fmt::Xlsx, Fmt::Csv, Fmt::Json, Fmt::Html, Fmt::Pdf, Fmt::Md, Fmt::Tsv, Fmt::Ndjson, Fmt::Txt, Fmt::Docx};
-static const Fmt kImageOrder[] = {Fmt::Jpg, Fmt::Png, Fmt::Pdf, Fmt::Gif, Fmt::Ico, Fmt::Tiff, Fmt::Bmp, Fmt::Dds, Fmt::Mp4, Fmt::Wmv};
+static const Fmt kImageOrder[] = {Fmt::Jpg, Fmt::Png, Fmt::Webp, Fmt::Pdf, Fmt::Gif, Fmt::Ico, Fmt::Tiff, Fmt::Bmp, Fmt::Dds, Fmt::Mp4, Fmt::Wmv};
 static const Fmt kAudioOrder[] = {Fmt::Mp3, Fmt::M4a, Fmt::Wav, Fmt::Flac, Fmt::Wma};
 static const Fmt kVideoOrder[] = {Fmt::Mp4, Fmt::Mp3, Fmt::Gif, Fmt::Jpg, Fmt::M4a, Fmt::Wav, Fmt::Wmv, Fmt::Png, Fmt::Flac, Fmt::Wma};
 static const Fmt kArchiveOrder[] = {Fmt::Zip, Fmt::Tgz, Fmt::SevenZ, Fmt::Tar, Fmt::Txt, Fmt::Csv, Fmt::Json};
@@ -24,7 +24,7 @@ static Engine engine_for(Fmt from, Fmt to)
     switch (a.family) {
     case Family::Image:
         if (from == Fmt::Svg)
-            return one_of(to, {Fmt::Png, Fmt::Jpg, Fmt::Bmp, Fmt::Ico, Fmt::Pdf}) ? Engine::Svg : Engine::None;
+            return one_of(to, {Fmt::Png, Fmt::Jpg, Fmt::Webp, Fmt::Bmp, Fmt::Ico, Fmt::Pdf}) ? Engine::Svg : Engine::None;
         if (to == Fmt::Pdf)
             return Engine::ImagePdf;
         if (from == Fmt::Gif && b.family == Family::Video)
@@ -72,6 +72,10 @@ template <size_t N> static std::vector<Fmt> pick(Fmt from, const Fmt (&order)[N]
     const auto same = std::find(out.begin(), out.end(), from);
     if (same != out.end())
         std::rotate(same, same + 1, out.end());
+    // Only games use it.
+    const auto rare = std::find(out.begin(), out.end(), Fmt::Dds);
+    if (rare != out.end())
+        std::rotate(rare, rare + 1, out.end());
     return out;
 }
 

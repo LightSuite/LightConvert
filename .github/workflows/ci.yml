@@ -35,7 +35,7 @@ jobs:
           release: false
           update: false
           cache: true
-          install: mingw-w64-ucrt-x86_64-gcc
+          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-libwebp
       - name: Build and test
         shell: pwsh
         run: |
