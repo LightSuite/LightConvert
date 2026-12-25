@@ -227,6 +227,14 @@ TEST_GROUP(jpeg_parts)
     CHECK(jpeg_end(bytes(full + "a video"), full.size() + 7) == full.size());
     CHECK(!jpeg_end(bytes(full), full.size() - 1) && !jpeg_end(bytes(full), 60) && !jpeg_end(nullptr, 0));
     CHECK(read_exif(bytes(exif) + 6, exif.size() - 6, &info));
+    JpegInfo plain;
+    CHECK(info.camera && read_jpeg_info(bytes(clean), clean.size(), &plain) && !plain.camera);
+    // The thumbnail of JFIF shows what the picture was before cutting it.
+    const std::string small = start + part(0xE0, std::string("JFIF\0\x01\x01\x01\0\x48\0\x48\x02\x01", 14) + "pixels") + icc + adobe + frame + scan + end;
+    CHECK(strip_jpeg(bytes(small), small.size()) == clean);
+    bool whole = false;
+    const std::string junk = start + jfif + "abc" + icc + adobe + frame + scan + end;
+    CHECK(strip_jpeg(bytes(junk), junk.size(), &whole) == clean && whole && !strip_jpeg(bytes(junk), junk.size() - 1, &whole).empty() && !whole);
 }
 
 TEST_GROUP(svg_limits)
@@ -246,19 +254,54 @@ TEST_GROUP(svg_limits)
     for (int i = 0; i < 2000; i++)
         chain += "<g id='a" + std::to_string(i) + "'><use href='#a" + std::to_string(i + 1) + "'/></g>";
     for (const std::string& s : {bomb + "</svg>", clips + "</svg>", chain + "</svg>"})
-        CHECK(prepare_svg(s, none).too_complex);
-    CHECK(!prepare_svg(circle, none).too_complex && !prepare_svg(circle, none).xml.empty());
+        CHECK(prepare_svg(s, none).why == SvgPrepared::TooComplex);
+    CHECK(prepare_svg(circle, none).why == SvgPrepared::Fine && !prepare_svg(circle, none).xml.empty());
 
     std::string many = "<svg>"; // each name is new, so the list of parts grows with each one
     for (int i = 0; i < 3000; i++)
         many += "<use href='#n" + std::to_string(i) + "'/>";
-    CHECK(!prepare_svg(many + "</svg>", none).too_complex);
+    CHECK(prepare_svg(many + "</svg>", none).why == SvgPrepared::Fine);
 
     std::string rules = "<svg><style>";
     for (int i = 0; i < 40000; i++)
         rules += ".a,";
     rules += ".a{fill:" + std::string(50000, 'x') + "}</style>";
-    CHECK(prepare_svg(rules + "<g class='a'/><g class='a'/><g class='a'/></svg>", none).too_complex);
+    CHECK(prepare_svg(rules + "<g class='a'/><g class='a'/><g class='a'/></svg>", none).why == SvgPrepared::TooComplex);
+
+    // Sizes that are not numbers, or that no picture can have.
+    for (const char* size : {"nan", "inf", "-inf", "1e999", "-5", "0", "1e300"}) {
+        const SvgPrepared p = prepare_svg(std::string("<svg width='") + size + "' height='" + size + "' viewBox='0 0 " + size + " 10'><path d='M0 0'/></svg>", none);
+        CHECK_MSG(p.width > 0 && p.width < 1e9 && p.height > 0 && p.height < 1e9, size);
+    }
+
+    // Work that grew with the square of the file, and that did not look at the job.
+    std::string styles = "<svg><style>", items;
+    for (int i = 0; i < 19000; i++) {
+        styles += ".c" + std::to_string(i) + "{fill:red}";
+        items += "<g class='c" + std::to_string(i) + "'/>";
+    }
+    int looks = 0;
+    const SvgPrepared fast = prepare_svg(styles + "</style>" + items + "</svg>", none, [&] { looks++; return false; });
+    CHECK(fast.why == SvgPrepared::Fine && looks > 19000);
+    looks = 0;
+    CHECK(prepare_svg(styles + "</style>" + items + "</svg>", none, [&] { return ++looks > 10; }).xml.empty() && looks < 20);
+
+    // The pictures of a drawing count, each time that it repeats them.
+    const auto big = [](const std::string& data) { return data == "abc" ? 1e8 : 0; };
+    const std::string pic = "<image id='i' href='data:image/png;base64,YWJj'/>";
+    CHECK(prepare_svg("<svg>" + pic + "</svg>", none, nullptr, big).image_pixels == 1e8);
+    CHECK(prepare_svg("<svg>" + pic + "<use href='#i'/><use href='#i'/><use href='#i'/><use href='#i'/><use href='#i'/></svg>", none, nullptr, big).why == SvgPrepared::BigImages);
+
+    // Letters become paths some 1000 times bigger.
+    const SvgOutline letters = [](const std::string& t, const SvgFont&, double* w) { *w = 1; return std::string(t.size() * 1000, 'M'); };
+    CHECK(prepare_svg("<svg><text>some text</text></svg>", letters).why == SvgPrepared::Fine);
+    CHECK(prepare_svg("<svg><text>" + std::string(600000, 'a') + "</text></svg>", letters).why == SvgPrepared::TooComplex);
+
+    // Only what takes little for sure is drawn where nothing can stop it.
+    const auto quick = [&](const std::string& what, int side = 500) { return prepare_svg("<svg>" + what + "</svg>", none).quick(side, side); };
+    const std::string line = "M0 0" + [] { std::string s; for (int i = 0; i < 5000; i++) s += "L" + std::to_string(i * 7919 % 500) + " " + std::to_string(i * 104729 % 500); return s; }();
+    CHECK(quick("<path d='M0 0L9 9' stroke='red'/><circle r='5'/>") && quick("<path d='" + line.substr(0, 10000) + "'/>"));
+    CHECK(!quick("<path d='M0 0L9 9'/>", 16000) && !quick("<path d='" + line + "' stroke='red'/>") && !quick("<g id='a'/><g id='a'/><use href='#a'/>"));
 
     const auto lost = [&](const std::string& what) { return !prepare_svg("<svg>" + what + "</svg>", none).notes.empty(); };
     CHECK(lost("<path filter='url(#a)'/>") && lost("<path style='mask:url(#a)'/>") && lost("<pattern id='p'/>") && lost("<text letter-spacing='2'>a</text>"));

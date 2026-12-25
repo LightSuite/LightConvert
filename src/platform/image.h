@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+
 #include <wincodec.h>
 
 #include "files.h"
@@ -33,11 +35,13 @@ struct Picture {
 // The whole file: usually one picture, several in TIFF and GIF.
 class ImageFile {
 public:
-    bool open(const std::wstring& path, Fmt format, std::wstring* error);
+    // With a job, a long decode stops when the job does.
+    bool open(const std::wstring& path, Fmt format, std::wstring* error, const Job* job = nullptr);
     int count() const { return (int)count_; }
 
     // Size after turning it, without decoding.
     bool size(int index, int* width, int* height) const;
+    uint64_t memory(int index, int max_side) const; // bytes that it can need with this size
 
     // max_side 0 keeps the size. It never makes a picture bigger. keep_deep allows more than
     // 8 bits per channel and palettes in the result.
@@ -49,20 +53,41 @@ public:
     bool has_labels(int index) const; // XMP or IPTC, that photo programs add and nobody copies
 
 private:
-    struct CloseFile {
-        void operator()(void* h) const { CloseHandle(h); }
-    };
-    std::unique_ptr<void, CloseFile> file_; // outlives the decoder
+    const Job* job_ = nullptr;
     Com<IWICBitmapDecoder> decoder_;
     Fmt format_ = Fmt::None;
     int png_turn_ = 1;       // WIC does not read the EXIF data of a PNG
     bool png_exif_ = false;
+    bool lace_ = false;      // interlaced PNG
     UINT count_ = 0;
 };
 
-// Decoders do not complain about a file that is missing its end: they leave that part blank.
-bool is_cut(const std::wstring& path, Fmt format);
+// Decoders do not complain about a file that is missing its end or has damaged pixels: they leave
+// that part blank. This reads PNG, JPEG and GIF files while the picture converts.
+class DamageCheck {
+public:
+    DamageCheck(const std::wstring& path, Fmt format);
+    ~DamageCheck(); // stops it
+    DamageCheck(const DamageCheck&) = delete;
+    DamageCheck& operator=(const DamageCheck&) = delete;
+    bool damaged(const Job& job); // waits for the answer
+
+private:
+    static void CALLBACK run(PTP_CALLBACK_INSTANCE, void* self, PTP_WORK);
+    std::wstring path_;
+    Fmt format_;
+    std::atomic<bool> stop_{false}, damaged_{false};
+    HANDLE done_ = nullptr;
+    PTP_WORK work_ = nullptr;
+};
 extern const wchar_t kCutPicture[];
+
+// More pages than any real TIFF: the longest scans of books have some 2000.
+static const int kMostPages = 10000;
+bool too_many_pages(int count, std::wstring* error);
+
+// The same pixels, but asking for them fails when the job stops. The job must outlive it.
+Com<IWICBitmapSource> stoppable(IWICBitmapSource* from, const Job& job);
 
 // Waits until there is memory for a picture of this size. Together, the big ones use at most
 // a quarter of the memory of the computer; one alone always goes on.
@@ -90,6 +115,7 @@ Com<IWICBitmapSource> from_bitmap(const Bitmap& b); // copies
 
 // Writes one picture. The options say quality and background.
 bool encode_picture(const Picture& p, Fmt format, const Options& o, IStream* to, std::wstring* error, const ImageFile* metadata_from = nullptr, int index = 0);
+// This one also counts what it writes for the limit of the job, and stops with it.
 bool encode_picture(const Picture& p, const Job& job, const std::wstring& path, std::wstring* error, const ImageFile* metadata_from = nullptr, int index = 0);
 
 // Icon with every usual size up to the size of the picture.
@@ -101,8 +127,9 @@ class PdfWriter;
 struct JpegInfo;
 
 // Both give the number of an image object, to use as "/Im0 5 0 R". 0 when it fails.
-// A JPEG goes in as it is, without losing quality.
-int add_jpeg(PdfWriter& pdf, const uint8_t* data, size_t size, const JpegInfo& info);
+// A JPEG goes in without losing quality, and without what a PDF would hide: camera, place,
+// thumbnails and whatever is after its end.
+int add_jpeg(PdfWriter& pdf, const uint8_t* data, size_t size, const JpegInfo& info, bool* whole = nullptr);
 // photo stores it as JPEG with the quality of the options; the rest is stored without loss.
 int add_picture(PdfWriter& pdf, const Picture& p, const Job& job, bool photo, std::wstring* error);
 

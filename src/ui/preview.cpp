@@ -14,7 +14,7 @@ try {
     Picture p;
     std::wstring ignored;
     int w, h;
-    if (!f.open(path, format, &ignored) || !f.size(0, &w, &h))
+    if (!f.open(path, format, &ignored, &job) || !f.size(0, &w, &h))
         return false;
     out->full_width = w;
     out->full_height = h;

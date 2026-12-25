@@ -331,15 +331,6 @@ bool PdfView::draw(int index, const Options& o, Picture* out, bool* smaller, std
 
 // ---- The process that draws ----
 
-bool get(HANDLE pipe, void* to, size_t size)
-{
-    char* p = static_cast<char*>(to);
-    for (DWORD n = 0; size; p += n, size -= n)
-        if (!ReadFile(pipe, p, (DWORD)std::min<size_t>(size, 1 << 20), &n, nullptr) || !n)
-            return false;
-    return true;
-}
-
 const wchar_t kNoMemory[] = L"There is not enough memory for these pages. Try a lower resolution";
 
 // Pages that several threads take one by one.
@@ -352,13 +343,7 @@ struct PdfPages {
 
     void say(uint32_t kind, uint32_t number, uint32_t dpi = 0, const std::wstring& text = L"")
     {
-        PdfReply r{};
-        DWORD n = 0;
-        r.kind = kind;
-        r.number = number;
-        r.dpi = dpi;
-        lstrcpynW(r.text, text.c_str(), sizeof r.text / sizeof(wchar_t));
-        WriteFile(pipe, &r, sizeof r, &n, nullptr); // a whole message each time
+        pipe_reply(pipe, kind, number, dpi, text);
     }
     void fail(const std::wstring& error)
     {
@@ -423,7 +408,11 @@ struct PdfFirst {
 bool draw_for_parent(HANDLE pipe)
 {
     PdfAsk ask;
-    if (!get(pipe, &ask, sizeof ask) || memcmp(ask.magic, kPdfMagic, sizeof ask.magic) || ask.path > 32767 || ask.password > 65536)
+    if (!pipe_read(pipe, ask.magic, sizeof ask.magic))
+        return false;
+    if (!memcmp(ask.magic, kSvgMagic, sizeof ask.magic))
+        return draw_svg_for_parent(pipe);
+    if (memcmp(ask.magic, kPdfMagic, sizeof ask.magic) || !pipe_read(pipe, &ask.to, sizeof ask - sizeof ask.magic) || ask.path > 32767 || ask.password > 65536)
         return false;
     Job job;
     job.from = Fmt::Pdf;
@@ -433,7 +422,7 @@ bool draw_for_parent(HANDLE pipe)
     job.options.quality = ask.quality;
     job.input.resize(ask.path);
     job.options.password.resize(ask.password);
-    if (!get(pipe, &job.input[0], ask.path * sizeof(wchar_t)) || !get(pipe, &job.options.password[0], ask.password * sizeof(wchar_t)))
+    if (!pipe_read(pipe, &job.input[0], ask.path * sizeof(wchar_t)) || !pipe_read(pipe, &job.options.password[0], ask.password * sizeof(wchar_t)))
         return false;
 
     PdfPages all{job, pipe, {}, {}, {}};
@@ -454,10 +443,10 @@ bool draw_for_parent(HANDLE pipe)
     }
 
     PdfList head;
-    if (!get(pipe, &head, sizeof head) || head.size > 1u << 30)
+    if (!pipe_read(pipe, &head, sizeof head) || head.size > 1u << 30)
         return false;
     std::vector<uint32_t> data(head.size / 4 + 1);
-    if (!get(pipe, data.data(), head.size))
+    if (!pipe_read(pipe, data.data(), head.size))
         return false;
     const char* at = reinterpret_cast<const char*>(data.data());
     size_t left = head.size;
@@ -486,7 +475,7 @@ bool draw_for_parent(HANDLE pipe)
     all.say(PdfReply::Measured, (uint32_t)biggest);
 
     uint32_t threads = 0;
-    if (!get(pipe, &threads, sizeof threads))
+    if (!pipe_read(pipe, &threads, sizeof threads))
         return false;
     std::vector<HANDLE> helpers;
     while (helpers.size() + 1 < std::min(threads, 16u)) {
@@ -692,10 +681,12 @@ void render_pdf(const Job& job, const std::wstring& pdf, Result* result)
             continue;
         PdfPart& p = *parts[which];
         PdfReply r{};
-        // Each page once, and its file must be there.
+        // Each page once, and its file must be there. The child does not know the limit of the job.
         if (!p.process.take(&r) || r.kind != PdfReply::Drawn || r.number >= p.pages.size() || p.drawn[r.number] || file_size(paths[p.pages[r.number]]) <= 0 || p.process.too_big())
             return failed(p, r);
         p.drawn[r.number] = 1;
+        if (!reserve_output(job, (uint64_t)file_size(paths[p.pages[r.number]])))
+            return; // convert() says why
         if (r.dpi)
             result->note(L"Page " + std::to_wstring(pages[p.pages[r.number]] + 1) + L" is too big for this resolution, so it is at " + std::to_wstring(r.dpi) + L" dpi");
         if (--p.left)

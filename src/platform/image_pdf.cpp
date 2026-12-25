@@ -41,8 +41,9 @@ static void filter_row(const uint8_t* row, const uint8_t* above, size_t n, size_
     out->append((const char*)work + (size_t)best * n, n);
 }
 
-int add_jpeg(PdfWriter& pdf, const uint8_t* data, size_t size, const JpegInfo& j)
+int add_jpeg(PdfWriter& pdf, const uint8_t* data, size_t size, const JpegInfo& j, bool* whole)
 {
+    const std::string clean = strip_jpeg(data, size, whole);
     const char* space = j.components == 1 ? "/DeviceGray" : j.components == 4 ? "/DeviceCMYK" : "/DeviceRGB";
     std::string color = space;
     // The bytes 16 to 19 of a profile say its kind of color.
@@ -51,7 +52,7 @@ int add_jpeg(PdfWriter& pdf, const uint8_t* data, size_t size, const JpegInfo& j
         color = "[/ICCBased " + std::to_string(pdf.stream("/N " + std::to_string(j.components) + "/Alternate" + space, j.icc.data(), j.icc.size(), true)) + " 0 R]";
     return pdf.stream("/Type/XObject/Subtype/Image/Width " + std::to_string(j.width) + "/Height " + std::to_string(j.height) + "/BitsPerComponent 8/ColorSpace" + color +
                           (j.components == 4 && j.adobe ? "/Decode[1 0 1 0 1 0 1 0]" : "") + "/Filter/DCTDecode",
-                      data, size, false);
+                      clean.data(), clean.size(), false);
 }
 
 int add_picture(PdfWriter& pdf, const Picture& p, const Job& job, bool photo, std::wstring* error)
@@ -64,7 +65,7 @@ int add_picture(PdfWriter& pdf, const Picture& p, const Job& job, bool photo, st
     }
     if (photo) {
         Picture flat = p;
-        flat.pixels = s;
+        flat.pixels = stoppable(s.get(), job);
         flat.alpha = flat.indexed = flat.deep = false;
         Com<IStream> mem;
         HGLOBAL g = nullptr;
@@ -79,14 +80,15 @@ int add_picture(PdfWriter& pdf, const Picture& p, const Job& job, bool photo, st
         return id;
     }
 
-    const UINT w = (UINT)p.width, h = (UINT)p.height, bpp = p.gray && !p.alpha ? 1 : 3, row = w * bpp, strip = 64;
+    const UINT w = (UINT)p.width, h = (UINT)p.height, bpp = p.gray && !p.alpha ? 1 : 3, row = w * bpp, strip = std::max(1u, std::min(64u, (16u << 20) / row));
     std::unique_ptr<uint8_t[]> px(new uint8_t[(size_t)row * (strip + 1)]()), work(new uint8_t[(size_t)row * 5]);
     std::string packed = "\x78\x9C", rows;
     uint32_t sum = 1;
     Deflater d(
         [&](const uint8_t* at, size_t n) {
             packed.append((const char*)at, n);
-            return true;
+            // It is not in the file yet, but it already has to fit.
+            return !job.most_output || packed.size() <= job.most_output || reserve_output(job, packed.size());
         },
         5);
     for (UINT y = 0; y < h; y += strip) {
@@ -109,7 +111,8 @@ int add_picture(PdfWriter& pdf, const Picture& p, const Job& job, bool photo, st
         for (UINT k = 1; k <= n; k++)
             filter_row(px.get() + (size_t)row * k, px.get() + (size_t)row * (k - 1), row, bpp, &rows, work.get());
         sum = adler32(sum, rows.data(), rows.size());
-        d.write(rows.data(), rows.size());
+        if (!d.write(rows.data(), rows.size()))
+            return 0;
     }
     d.finish();
     for (int i = 24; i >= 0; i -= 8)
@@ -152,6 +155,8 @@ static void add_page(PdfWriter& pdf, int image, int turn, int width, int height,
     pdf.page(w, h, placement(turn, w, h), "/XObject<</Im0 " + std::to_string(image) + " 0 R>>");
 }
 
+static const wchar_t kNoCamera[] = L"The camera data of the photo is not kept in PDF";
+
 Result engine_image_pdf(const Job& job)
 {
     Result r;
@@ -167,11 +172,14 @@ Result engine_image_pdf(const Job& job)
         if (!read_file(job.input, &file, &r.error))
             return r;
         if (read_jpeg_info(file.data.get(), file.size, &info) && info.bits == 8 && (info.components == 1 || info.components == 3 || info.components == 4)) {
-            const std::string clean = job.options.strip_metadata ? strip_jpeg(file.data.get(), file.size) : "";
-            const int id = clean.empty() ? add_jpeg(pdf, file.data.get(), file.size, info) : add_jpeg(pdf, (const uint8_t*)clean.data(), clean.size(), info);
+            bool whole = false;
+            const int id = add_jpeg(pdf, file.data.get(), file.size, info, &whole);
             add_page(pdf, id, info.orientation, info.width, info.height, info.dpi_x, info.dpi_y);
-            if (!jpeg_end(file.data.get(), file.size))
+            // Only the end: looking at all the pixels takes as long as everything else here.
+            if (!whole)
                 r.note(kCutPicture);
+            if (info.camera && !job.options.strip_metadata)
+                r.note(kNoCamera);
             pdf.finish(narrow(file_stem(job.input)));
             out.commit(&r);
             return r;
@@ -179,27 +187,34 @@ Result engine_image_pdf(const Job& job)
     }
 
     ImageFile in;
-    if (!in.open(job.input, job.from, &r.error))
+    if (!in.open(job.input, job.from, &r.error, &job))
         return r;
-    if (is_cut(job.input, job.from))
-        r.note(kCutPicture);
+    DamageCheck check(job.input, job.from);
     const int count = job.from == Fmt::Tiff ? in.count() : 1;
+    if (too_many_pages(count, &r.error))
+        return r;
     const bool photo = job.from == Fmt::Jpg || job.from == Fmt::Heic || job.from == Fmt::Dng || job.from == Fmt::Avif || job.from == Fmt::Webp;
     for (int i = 0; i < count; i++) {
         if (job.cancelled())
             return stopped();
         Picture p;
+        const PixelMemory memory(job, in.memory(i, job.options.max_side));
+        if (job.cancelled())
+            return stopped();
         if (!in.load(i, job.options.max_side, false, &p, &r.error))
             return r;
-        const PixelMemory memory(job, p.width, p.height);
         const int id = add_picture(pdf, p, job, photo && !p.alpha, &r.error);
         if (!id)
             return r;
         add_page(pdf, id, 1, p.width, p.height, p.dpi_x, p.dpi_y);
         if (p.alpha)
             r.note(std::wstring(L"Transparent areas are now ") + (job.options.black_background ? L"black" : L"white"));
+        if (!job.options.strip_metadata && in.has_metadata(i))
+            r.note(kNoCamera);
         job.report((i + 1.0) / count);
     }
+    if (check.damaged(job))
+        r.note(kCutPicture);
     if (in.count() > count)
         r.note(L"Only the first of " + std::to_wstring(in.count()) + L" frames was used");
     pdf.finish(narrow(file_stem(job.input)));

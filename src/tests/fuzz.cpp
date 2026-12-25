@@ -49,11 +49,13 @@ static LONG WINAPI on_crash(EXCEPTION_POINTERS* e)
 
 static DWORD WINAPI watch(void*)
 {
-    for (;; Sleep(500))
-        if (s_since && GetTickCount64() - s_since > 20000) {
+    for (;; Sleep(500)) {
+        const ULONGLONG since = s_since; // once, because the other thread can clear it in between
+        if (since && GetTickCount64() - since > 20000) {
             keep("hang");
             TerminateProcess(GetCurrentProcess(), 4);
         }
+    }
 }
 
 static void damage(std::string& d, Random& r, const std::string& other)
