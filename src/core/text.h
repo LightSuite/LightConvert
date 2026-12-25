@@ -16,6 +16,8 @@ void append_utf8(std::string& out, uint32_t cp);
 // Reads one code point and moves p. Invalid bytes give U+FFFD and move one byte.
 uint32_t next_utf8(const char*& p, const char* end);
 
+bool valid_utf8(const char* data, size_t size);
+
 // False for binary data.
 bool looks_like_text(const uint8_t* data, size_t size);
 

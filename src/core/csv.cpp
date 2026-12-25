@@ -238,6 +238,11 @@ bool write_csv(const Sheet& sheet, char delimiter, const ByteSink& out, const Ta
         const Cell* row = sheet.row(r);
         const size_t n = sheet.row_size(r);
         for (size_t i = 0; i < columns; i++) {
+            if (b.size() > 200000) { // also inside of a row, because its texts can be long
+                if (!out((const uint8_t*)b.data(), b.size()) || !step((double)r / (double)sheet.rows()))
+                    return false;
+                b.clear();
+            }
             if (i)
                 b += delimiter;
             if (i >= n || !row[i].size) {
@@ -268,11 +273,6 @@ bool write_csv(const Sheet& sheet, char delimiter, const ByteSink& out, const Ta
             b += '"';
         }
         b += "\r\n";
-        if (b.size() > 200000) {
-            if (!out((const uint8_t*)b.data(), b.size()))
-                return false;
-            b.clear();
-        }
     }
     return out((const uint8_t*)b.data(), b.size());
 }

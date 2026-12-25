@@ -143,24 +143,33 @@ ZipStatus ZipReader::open(ReadAt read, uint64_t size)
     return ZipStatus::Ok;
 }
 
-const ZipEntry* ZipReader::find(const std::string& name) const
+static bool same_ignoring_case(const std::string& x, const std::string& y)
 {
-    for (const ZipEntry& e : entries_) {
-        if (e.name.size() != name.size())
-            continue;
-        size_t i = 0;
-        while (i < name.size()) {
-            char a = e.name[i], b = name[i];
-            a = a >= 'A' && a <= 'Z' ? (char)(a + 32) : a;
-            b = b >= 'A' && b <= 'Z' ? (char)(b + 32) : b;
-            if (a != b)
-                break;
-            i++;
-        }
-        if (i == name.size())
-            return &e;
+    if (x.size() != y.size())
+        return false;
+    for (size_t i = 0; i < x.size(); i++) {
+        char a = x[i], b = y[i];
+        a = a >= 'A' && a <= 'Z' ? (char)(a + 32) : a;
+        b = b >= 'A' && b <= 'Z' ? (char)(b + 32) : b;
+        if (a != b)
+            return false;
     }
-    return nullptr;
+    return true;
+}
+
+const ZipEntry* ZipReader::find(const std::string& name, bool* again) const
+{
+    const ZipEntry* first = nullptr;
+    for (const ZipEntry& e : entries_)
+        if (same_ignoring_case(e.name, name)) {
+            if (first)
+                *again = true;
+            else
+                first = &e;
+            if (!again || *again)
+                break;
+        }
+    return first;
 }
 
 bool ZipReader::agrees(const ZipEntry& e) const
@@ -178,7 +187,7 @@ bool ZipReader::agrees(const ZipEntry& e) const
         if (!read_(e.offset + 30, &h[30], n))
             return false;
     }
-    return entry_name((const uint8_t*)h.data() + 30, n, utf8) == e.name;
+    return same_ignoring_case(entry_name((const uint8_t*)h.data() + 30, n, utf8), e.name);
 }
 
 ZipStatus ZipReader::extract(const ZipEntry& e, const ByteSink& out, uint64_t limit) const

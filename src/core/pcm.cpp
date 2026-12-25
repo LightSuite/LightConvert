@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <vector>
 
 static uint32_t be16(const uint8_t* p) { return (uint32_t)p[0] << 8 | p[1]; }
 static uint32_t be32(const uint8_t* p) { return be16(p) << 16 | be16(p + 2); }
@@ -219,6 +220,7 @@ Mp3Gaps read_mp3_gaps(const ReadAt& read, uint64_t size)
     if (memcmp(x, "Xing", 4) && memcmp(x, "Info", 4))
         return {};
     const uint32_t frames = (x[7] & 1) ? (uint32_t)x[8] << 24 | x[9] << 16 | x[10] << 8 | x[11] : 0;
+    const uint64_t bytes = (x[7] & 3) == 3 ? be32(x + 12) : 0;
     const uint8_t* encoder = x + 8 + (x[7] & 1 ? 4 : 0) + (x[7] & 2 ? 4 : 0) + (x[7] & 4 ? 100 : 0) + (x[7] & 8 ? 4 : 0);
     Mp3Gaps g;
     if (!frames || (memcmp(encoder, "LAME", 4) && memcmp(encoder, "Lav", 3)))
@@ -227,5 +229,20 @@ Mp3Gaps read_mp3_gaps(const ReadAt& read, uint64_t size)
     g.after = (encoder[22] & 15) << 8 | encoder[23];
     g.frame = v1 ? 1152 : 576;
     g.samples = (int64_t)frames * g.frame - g.before - g.after;
-    return g.samples > 0 ? g : Mp3Gaps();
+    if (g.samples <= 0)
+        return {};
+    // Files put one after another: past the sound that the table counts there is another start,
+    // or frames like the first one.
+    std::vector<uint8_t> more((size_t)std::min<uint64_t>(8192, size - std::min(size, at + bytes)));
+    if (bytes && !more.empty() && read(at + bytes, more.data(), more.size())) {
+        int frames_after = 0;
+        for (size_t i = 0; i + 4 <= more.size(); i++) {
+            g.joined = g.joined || !memcmp(&more[i], "ID3", 3);
+            frames_after += i > 3000 && more[i] == 0xFF && (more[i + 1] & 0xFE) == (b[1] & 0xFE) && (more[i + 2] & 0x0C) == (b[2] & 0x0C);
+        }
+        g.joined = g.joined || frames_after > 1;
+        if (g.joined)
+            g.samples = (int64_t)((double)g.samples * (double)(size - at) / (double)bytes);
+    }
+    return g;
 }

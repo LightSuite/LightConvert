@@ -5,7 +5,9 @@
 #include <vector>
 
 // Reads XML one piece at a time, for XLSX, DOCX and SVG. It never fails: damaged XML gives
-// what can be understood and then ends. There are no DTD entities, so none can expand.
+// what can be understood and then ends, maybe before the depth is 0 again. There are no DTD
+// entities, so none can expand, and a tag with more than 4096 attributes, that no real file has,
+// ends the reading.
 class XmlReader {
 public:
     enum Token { End, Open, Close, Text };

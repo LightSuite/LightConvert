@@ -166,9 +166,11 @@ private:
     void close(int tag);
     XmlReader::Token next(XmlReader& x)
     {
-        ended_ = ended_ || (!(++steps_ & 4095) && in_.stopped(parts_ + spans_.size()));
+        ended_ = ended_ || (!(++steps_ & 1023) && full());
         return ended_ ? XmlReader::End : x.next();
     }
+    // The text boxes and the paragraphs around them are not in the document yet.
+    bool full() { return in_.stopped(spans_.size() + outside_ + 2 * later_.size()); }
     bool inside(XmlReader& x, int level);
     void skip(XmlReader& x) { for (const int level = x.depth(); inside(x, level);) {} }
     void read_para(XmlReader& x, Para& p);
@@ -192,9 +194,9 @@ private:
     DocInput& in_;
     Doc& doc_;
     ZipReader zip_;
-    uint64_t budget_ = 384u << 20; // what the XML of the file can expand to
-    size_t steps_ = 0, parts_ = 0; // parts: pieces of text, cells and rows
-    size_t letters_ = 0;
+    uint64_t budget_ = 256u << 20; // what the XML of the file can expand to
+    size_t steps_ = 0;
+    size_t outside_ = 0; // pieces of text of boxes_
     bool ended_ = false; // cancelled, or too big
     uint64_t image_budget_ = in_.image_room; // the same for the images
     std::string folder_;
@@ -251,6 +253,7 @@ bool DocxReader::part(const std::string& name, std::string* out, uint64_t limit)
         return false;
     out->clear();
     if (zip_.extract(*e, out, std::min(limit, budget_)) != ZipStatus::Ok) {
+        budget_ -= std::min(budget_, std::min<uint64_t>(limit, std::max<uint64_t>(e->size, 1u << 20))); // the work was done
         in_.note(L"Some parts of the document are damaged or too big, and were left out");
         return false;
     }
@@ -280,6 +283,7 @@ void DocxReader::relations(const std::string& name)
     XmlReader x(xml);
     while (inside(x, 0))
         if (x.is("Relationship")) {
+            in_.used += 200;
             const std::string type = x.get("Type");
             relations_.add(x.get("Id")) = {x.get("Target").substr(0, kMostTarget), type.substr(type.rfind('/') + 1), x.get("TargetMode") == "External"};
         }
@@ -432,6 +436,7 @@ void DocxReader::styles(const std::string& xml)
         case Tag_style: {
             const std::string id = x.get("styleId");
             s = &styles_.add(id);
+            in_.used += 4 * sizeof(Style);
             *s = Style();
             s->paragraph = x.get("type") == "paragraph";
             const std::string d = x.get("default");
@@ -517,11 +522,13 @@ void DocxReader::numbering(const std::string& xml)
         switch (tag_of(x)) {
         case Tag_abstractNum:
             a = &abstracts_.add(x.get("abstractNumId"));
+            in_.used += 3 * sizeof(Abstract); // while the vector grows
             n = nullptr;
             l = nullptr;
             break;
         case Tag_num:
             n = &nums_.add(x.get("numId"));
+            in_.used += 3 * sizeof(Num);
             for (int& s : n->start)
                 s = -1;
             a = nullptr;
@@ -537,9 +544,13 @@ void DocxReader::numbering(const std::string& xml)
             break;
         case Tag_lvl: {
             const int i = std::max(0, std::min(number(x, "ilvl"), 8));
-            if (n)
+            l = a ? &a->levels[i] : nullptr;
+            // The first one of each level is the good one, so there are nine at most.
+            if (n && std::none_of(n->levels.begin(), n->levels.end(), [i](const std::pair<int, Level>& o) { return o.first == i; })) {
                 n->levels.push_back({i, Level()});
-            l = a ? &a->levels[i] : n ? &n->levels.back().second : nullptr;
+                in_.used += 3 * sizeof(Level);
+                l = &n->levels.back().second;
+            }
             break;
         }
         case Tag_lvlOverride: override_level = std::max(0, std::min(number(x, "ilvl"), 8)); break;
@@ -631,10 +642,12 @@ std::string DocxReader::number_of(const std::string& num, int level, const Level
     for (size_t i = 0; i < t.size(); i++)
         if (t[i] == '%' && i + 1 < t.size() && t[i + 1] >= '1' && t[i + 1] <= '9') {
             const int k = t[++i] - '1';
-            out += in_format(list.used[k] ? list.count[k] : look(k).start, look(k).format);
+            if (out.size() < 100) // a text can repeat a number, and each paragraph has a copy
+                out += in_format(list.used[k] ? list.count[k] : look(k).start, look(k).format);
         } else {
             out += t[i];
         }
+    in_.used += out.size();
     return out;
 }
 
@@ -654,8 +667,11 @@ void DocxReader::text(const std::string& s, uint8_t extra)
         in_.note(kHiddenNote);
         return;
     }
-    letters_ += s.size();
-    in_.too_big = in_.too_big || letters_ > 192u << 20;
+    in_.used += s.size();
+    if (s.size() > 4095 && full()) { // the rest is seen every 1024 steps
+        ended_ = true;
+        return;
+    }
     for (Field& f : fields_)
         if (!f.result) {
             f.lost += s;
@@ -680,7 +696,7 @@ void DocxReader::end_paragraph()
         add_text(spans_, f.lost);
         f.lost.clear();
     }
-    parts_ += spans_.size();
+    in_.used += spans_.size() * kSpanBytes;
     std::vector<Span> spans;
     spans.swap(spans_);
     const Style& s = style(para_.style);
@@ -881,6 +897,7 @@ void DocxReader::image(const std::string& id)
             index = add_image_data(in_, std::vector<uint8_t>(data.begin(), data.end()), width_, height_);
         std::swap(budget_, image_budget_);
         remember(in_.images, key, index);
+        in_.used += 100 + key.size();
     }
     if (index < 0) {
         in_.note(L"Some images are in a format of Windows drawings (EMF, WMF) or damaged, and were left out");
@@ -973,7 +990,8 @@ void DocxReader::end_table()
             while (above.size() < end)
                 above.push_back({SIZE_MAX, 0});
             if (c.goes_on && above[c.column].first != SIZE_MAX) {
-                b.rows[above[c.column].first][above[c.column].second].rowspan++;
+                uint16_t& tall = b.rows[above[c.column].first][above[c.column].second].rowspan;
+                tall = (uint16_t)std::min(tall + 1, 65535);
                 if (!c.cell.spans.empty())
                     in_.note(kHiddenNote);
                 continue;
@@ -1000,7 +1018,7 @@ void DocxReader::open(XmlReader& x, int tag)
     switch (tag) {
     case Tag_Fallback:
     case Tag_sdtPr: skip(x); return;
-    case Tag_rt: ruby_ = x.inner_text(); return;
+    case Tag_rt: ruby_ = "(" + x.inner_text() + ")"; return;
     case Tag_del:
     case Tag_moveFrom:
         in_.note(L"Tracked changes were accepted");
@@ -1093,7 +1111,7 @@ void DocxReader::open(XmlReader& x, int tag)
     case Tag_bookmarkStart: {
         const std::string name = x.get("name");
         if (boxes_.empty() && !table_.in_cell && note_id_.empty())
-            remember(in_.anchors, name, (int)doc_.blocks.size());
+            in_.anchor(name);
         return;
     }
     case Tag_fldSimple: link_ = address(x.get("instr")); return;
@@ -1102,7 +1120,7 @@ void DocxReader::open(XmlReader& x, int tag)
         if (type == "begin") {
             if (fields_.size() < 64)
                 fields_.push_back({"", link_, false, ""});
-        } else if (!fields_.empty() && type == "separate") {
+        } else if (!fields_.empty() && type == "separate" && !fields_.back().result) {
             fields_.back().result = true;
             const std::string to = address(fields_.back().text);
             if (!to.empty())
@@ -1115,12 +1133,13 @@ void DocxReader::open(XmlReader& x, int tag)
     }
     case Tag_instrText:
         if (!fields_.empty() && !fields_.back().result && fields_.back().text.size() < 65536)
-            fields_.back().text += x.inner_text();
+            fields_.back().text += x.inner_text().substr(0, 65536);
         return;
     case Tag_footnoteReference:
     case Tag_endnoteReference: {
         const std::string id = (tag == Tag_footnoteReference ? "f" : "e") + x.get("id");
         const int next = (int)notes_.size() + 1;
+        in_.used += 100;
         text("[" + std::to_string(remember(notes_, id, next)) + "]", kSuper);
         return;
     }
@@ -1176,6 +1195,7 @@ void DocxReader::open(XmlReader& x, int tag)
             return;
         }
         Box b;
+        outside_ += spans_.size();
         b.spans.swap(spans_);
         b.para = para_;
         b.run = run_;
@@ -1215,7 +1235,7 @@ void DocxReader::open(XmlReader& x, int tag)
     case Tag_tr:
         if (table_.depth == 1) {
             table_.rows.emplace_back();
-            parts_++;
+            in_.used += kCellBytes;
             table_.column = 0;
             table_.in_cell = table_.drop_row = false;
         }
@@ -1242,7 +1262,7 @@ void DocxReader::open(XmlReader& x, int tag)
     case Tag_tc:
         if (table_.depth == 1 && !table_.rows.empty()) {
             table_.rows.back().push_back({TableCell(), table_.column, false});
-            parts_++;
+            in_.used += 3 * kCellBytes;
             table_.in_cell = true;
         }
         return;
@@ -1285,7 +1305,8 @@ void DocxReader::close(int tag)
         return;
     case Tag_r: in_run_ = false; return;
     case Tag_rubyBase: // how it is read
-        text("(" + ruby_ + ")");
+        text(ruby_);
+        ruby_.clear();
         return;
     case Tag_hyperlink:
     case Tag_fldSimple: link_.clear(); return;
@@ -1296,6 +1317,7 @@ void DocxReader::close(int tag)
             end_table();
         Box& b = boxes_.back();
         spans_.swap(b.spans);
+        outside_ -= spans_.size();
         para_ = b.para;
         run_ = b.run;
         base_ = b.base;
@@ -1330,6 +1352,7 @@ void DocxReader::close(int tag)
         if (note_start_ < doc_.blocks.size()) {
             if (!note_id_.empty()) {
                 std::vector<Block>& to = note_text_.add(note_id_);
+                in_.used += (doc_.blocks.size() - note_start_) * 200;
                 std::move(doc_.blocks.begin() + (ptrdiff_t)note_start_, doc_.blocks.end(), std::back_inserter(to));
             }
             cut_blocks(note_start_);
@@ -1353,6 +1376,8 @@ void DocxReader::content(const std::string& xml)
         else
             close(tag);
     }
+    if (!ended_ && x.depth() > 0)
+        in_.note(L"The document is incomplete: its file ends in the middle, so the last part is missing");
     // The end of a damaged file.
     while (!boxes_.empty())
         close(Tag_txbxContent);
@@ -1395,15 +1420,19 @@ bool DocxReader::run(const void* data, size_t size, std::wstring* error)
         fix_text(xml);
         numbering(xml);
     }
-    const ZipEntry* e = zip_.find(name);
-    const ZipStatus got = e ? zip_.extract(*e, &xml, budget_) : ZipStatus::Damaged;
+    // Two parts with the name, or two names for the part: another program would read another text.
+    bool again = false;
+    const ZipEntry* e = zip_.find(name, &again);
+    const ZipStatus got = e && !again && zip_.agrees(*e) ? zip_.extract(*e, &xml, budget_) : ZipStatus::Damaged;
     if (got != ZipStatus::Ok) {
         *error = zip_error(got);
         return false;
     }
     budget_ -= xml.size();
+    in_.used += xml.size();
     fix_text(xml);
     content(xml);
+    std::string().swap(xml);
 
     if (!notes_.empty() && !in_.stopped()) {
         // The notes can have other notes only in damaged files.

@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
-#include <new>
 
 #include "deflate.h"
 #include "jpeg_info.h"
@@ -19,13 +18,23 @@ void add_note(std::vector<std::wstring>* notes, const wchar_t* text)
 
 int& remember(Names& names, const std::string& name, int value) { return names.emplace(name, value).first->second; }
 
-static const size_t kMostParts = 7000000; // each one uses 100 to 200 bytes
+// A document of 1000 pages uses about 20 MB. A vector that grows needs three times its size for
+// a moment, so the blocks and the text that is still open count more, and have their own limit.
+static const size_t kMostMemory = 440u << 20;
+static const size_t kMostBlocks = 2000000;
+static const size_t kBlockBytes = 168, kOpenSpanBytes = 160;
 static const size_t kMostAddress = 8192;
 
-bool DocInput::stopped(size_t parts)
+bool DocInput::stopped(size_t open)
 {
-    too_big = too_big || doc.blocks.size() + parts > kMostParts;
+    too_big = too_big || doc.blocks.size() > kMostBlocks || used + doc.blocks.size() * kBlockBytes + open * kOpenSpanBytes > kMostMemory;
     return too_big || (stop && stop());
+}
+
+void DocInput::anchor(const std::string& name)
+{
+    used += 100 + name.size();
+    remember(anchors, name, (int)doc.blocks.size());
 }
 
 bool DocInput::fits(size_t size)
@@ -37,6 +46,7 @@ bool DocInput::fits(size_t size)
         return false;
     }
     room -= size;
+    used += size;
     return true;
 }
 
@@ -45,11 +55,31 @@ const std::string& DocInput::link(const std::string& url)
     return fits(url.size()) ? url : kNoLink;
 }
 
-bool halt(const Stop& stop, size_t made)
+bool halt(const Stop& stop, std::string& out, const TextSink& sink)
 {
-    if (made > 768u << 20)
-        throw std::bad_alloc();
+    if (sink && out.size() > kMuchText) {
+        const char last = out.back();
+        out.pop_back();
+        const bool ok = sink(out);
+        out.assign(1, last);
+        if (!ok)
+            return true;
+    }
     return stop && stop();
+}
+
+void append_long(std::string& out, const char* s, size_t n, const Stop* flush)
+{
+    while (n) {
+        size_t k = std::min<size_t>(n, 65536);
+        while (k < n && ((uint8_t)s[k] & 0xC0) == 0x80)
+            k++;
+        append_xml(out, s, k);
+        s += k;
+        n -= k;
+        if (out.size() > kMuchText && flush && *flush && (*flush)())
+            return;
+    }
 }
 
 int find_name(const char* const* names, int count, const char* s, size_t n)
@@ -89,8 +119,21 @@ void add_text(std::vector<Span>& spans, Piece text, uint8_t style, const std::st
 
 void append_spans(std::vector<Span>& to, std::vector<Span>&& from)
 {
+    if (to.empty()) { // almost always, so without a second vector
+        size_t n = 0;
+        for (Span& s : from) {
+            Span* last = n ? &from[n - 1] : nullptr;
+            if (last && s.image < 0 && last->image < 0 && last->style == s.style && last->link == s.link)
+                last->text += s.text;
+            else if ((s.image >= 0 || !s.text.empty()) && &from[n++] != &s)
+                from[n - 1] = std::move(s);
+        }
+        from.erase(from.begin() + (ptrdiff_t)n, from.end());
+        to.swap(from);
+        return;
+    }
     for (Span& s : from)
-        if (s.image >= 0 || (to.empty() && !s.text.empty()))
+        if (s.image >= 0)
             to.push_back(std::move(s));
         else
             add_text(to, s.text, s.style, s.link);
@@ -201,6 +244,57 @@ size_t html_entity(const char* p, const char* end, std::string& out, bool strict
 
 // ---- Images ----
 
+// The first element of the file, and not only one that is somewhere in it.
+static bool root_is_svg(const char* p, const char* end)
+{
+    const auto next = [&](char c) { return (const char*)memchr(p, c, (size_t)(end - p)); };
+    p += end - p > 2 && !memcmp(p, "\xEF\xBB\xBF", 3) ? 3 : 0;
+    for (;;) {
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
+            p++;
+        if (end - p < 5 || *p != '<')
+            return false;
+        if (p[1] != '?' && p[1] != '!')
+            break;
+        if (memcmp(p, "<!--", 4)) { // the declaration of a type can have others inside
+            const char *close = next('>'), *open = next('[');
+            if (open && close && open < close) {
+                while ((p = next(']')) && (size_t)(end - p) > 1 && p[1] != '>')
+                    p++;
+                close = p ? p + 1 : nullptr;
+            }
+            p = close;
+        } else {
+            p += 4;
+            while ((p = next('>')) && (p[-1] != '-' || p[-2] != '-'))
+                p++;
+        }
+        if (!p)
+            return false;
+        p++;
+    }
+    const char* name = ++p;
+    while (p < end && !strchr(" \t\r\n/>", *p)) {
+        if (*p++ == ':')
+            name = p;
+    }
+    return p - name == 3 && !memcmp(name, "svg", 3);
+}
+
+// Text can start with "BM" too.
+static bool is_bmp(const uint8_t* d, size_t size)
+{
+    if (size < 26 || d[0] != 'B' || d[1] != 'M')
+        return false;
+    const auto u32 = [&](size_t at) { return (uint32_t)d[at] | (uint32_t)d[at + 1] << 8 | (uint32_t)d[at + 2] << 16 | (uint32_t)d[at + 3] << 24; };
+    const uint32_t pixels = u32(10), header = u32(14);
+    if (header < 12 || header > 124 || pixels < 14 + header || pixels > size)
+        return false;
+    const size_t planes = header == 12 ? 22 : 26;
+    const int bits = size > planes + 3 ? d[planes + 2] : 0;
+    return size > planes + 3 && d[planes] == 1 && !d[planes + 1] && !d[planes + 3] && (bits == 1 || bits == 2 || bits == 4 || bits == 8 || bits == 16 || bits == 24 || bits == 32);
+}
+
 const char* image_mime(const uint8_t* d, size_t size)
 {
     const auto has = [&](size_t at, const char* s, size_t n) { return size >= at + n && !memcmp(d + at, s, n); };
@@ -210,7 +304,7 @@ const char* image_mime(const uint8_t* d, size_t size)
         return "image/jpeg";
     if (has(0, "GIF8", 4))
         return "image/gif";
-    if (has(0, "BM", 2) && size > 26)
+    if (is_bmp(d, size))
         return "image/bmp";
     if (has(0, "RIFF", 4) && has(8, "WEBP", 4))
         return "image/webp";
@@ -218,11 +312,7 @@ const char* image_mime(const uint8_t* d, size_t size)
         return "image/tiff";
     if (has(4, "ftypavif", 8))
         return "image/avif";
-    const std::string head((const char*)d, size < 2048 ? size : 2048);
-    const size_t at = head.find_first_not_of(" \t\r\n\xEF\xBB\xBF");
-    if (at != std::string::npos && head[at] == '<' && head.find("<svg") != std::string::npos)
-        return "image/svg+xml";
-    return nullptr;
+    return root_is_svg((const char*)d, (const char*)d + std::min<size_t>(size, 65536)) ? "image/svg+xml" : nullptr;
 }
 
 bool image_points(const DocImage& image, float* width, float* height)
@@ -304,6 +394,16 @@ static std::vector<uint8_t> decode_base64(const char* s, size_t n)
     return out;
 }
 
+std::string code_language(const std::string& s)
+{
+    size_t n = 0;
+    while (n < s.size() && n < 100 && (uint8_t)s[n] > 32 && s[n] != '`' && s[n] != '~')
+        n++;
+    while (n && n < s.size() && ((uint8_t)s[n] & 0xC0) == 0x80) // it ends in a whole character
+        n--;
+    return s.substr(0, n);
+}
+
 std::string unescape_url(const std::string& s)
 {
     std::string out;
@@ -325,7 +425,7 @@ int add_image_data(DocInput& in, std::vector<uint8_t>&& data, float width, float
     if (!mime)
         return -1;
     if (data.size() > in.image_room) {
-        in.note(L"The document has more than 512 MB of images. The last ones were left out");
+        in.note(L"The document has too many big images. The last ones were left out");
         return -1;
     }
     in.image_room -= data.size();
@@ -347,12 +447,14 @@ static bool starts(const std::string& s, const char* with)
     return true;
 }
 
-void add_image(DocInput& in, std::vector<Span>& spans, const std::string& src, const std::string& text, uint8_t style, const std::string& url, float width, float height)
+void add_image(DocInput& in, std::vector<Span>& spans, const std::string& src, const std::string& text, uint8_t style, const std::string& url, float width, float height, int* known)
 {
-    int index = -1;
+    int index = known && *known != kNotRead ? *known : -1;
     const std::string& alt = in.link(text);
     const std::string& link = in.link(url);
-    if (starts(src, "data:")) {
+    if (known && *known != kNotRead) {
+        // The same definition again, that can be long and have thousands of uses.
+    } else if (starts(src, "data:")) {
         const size_t comma = src.find(',');
         // The same picture again, which Markdown can do.
         const std::string key = "data " + std::to_string(src.size()) + " " + std::to_string(crc32(0, src.data(), src.size()));
@@ -368,6 +470,8 @@ void add_image(DocInput& in, std::vector<Span>& spans, const std::string& src, c
             }
             remember(in.images, key, index);
         }
+        if (known)
+            *known = index;
     } else if (starts(src, "http:") || starts(src, "https:") || !src.compare(0, 2, "//")) {
         in.note(L"Images from the internet were not downloaded. They are links now");
         std::string name = alt;
@@ -383,11 +487,12 @@ void add_image(DocInput& in, std::vector<Span>& spans, const std::string& src, c
         const auto seen = in.images.find(key);
         if (seen != in.images.end()) {
             index = seen->second;
-        } else {
+        } else if (in.images.find(src) == in.images.end() && in.tried++ < 10000) { // the name alone is one that cannot be read
             std::vector<uint8_t> data;
             if (in.load && in.load(src, &data))
                 index = add_image_data(in, std::move(data), width, height);
-            remember(in.images, key, index);
+            in.used += 100 + key.size();
+            remember(in.images, index < 0 ? src : key, index);
         }
     }
     if (index < 0) {
@@ -487,8 +592,12 @@ static bool clean_link(std::string& s)
         s.insert(0, "https:");
     }
     const size_t end = s.find_first_of(":/?#");
-    if (end == std::string::npos || s[end] != ':')
-        return true;
+    if (end == std::string::npos || s[end] != ':') {
+        // A program that decodes an entity again would see "javascript:", and one that takes "\" as
+        // Windows does would open a file.
+        const size_t entity = s.find('&'), semicolon = s.find(';', std::min(entity, s.size()));
+        return s.find('\\') == std::string::npos && (semicolon == std::string::npos || semicolon > s.find('/'));
+    }
     for (const char* good : {"https:", "http:", "mailto:", "tel:", "ftp:", "sms:"})
         if (starts(s, good) && s.size() > end + 1)
             return true;

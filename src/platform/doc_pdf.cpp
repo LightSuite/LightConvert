@@ -399,6 +399,7 @@ bool DocPdf::lay(const std::vector<Span>& spans, const PdfStyle& style, float wi
         return fail();
     const size_t most = 6000; // the cost of a layout grows with its text
     std::vector<PdfLine> lines;
+    size_t first = 0; // the spans before this one are already in other parts
     for (size_t at = 0;;) {
         size_t n = std::min(most, text.size() - at);
         bool last = at + n == text.size(), whole = last;
@@ -418,7 +419,9 @@ bool DocPdf::lay(const std::vector<Span>& spans, const PdfStyle& style, float wi
             return fail();
         if (rtl)
             layout->SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT);
-        for (size_t i = 0, from = 0; i < spans.size(); from = ends[i++]) {
+        while (first < spans.size() && ends[first] <= at)
+            first++;
+        for (size_t i = first, from = first ? ends[first - 1] : 0; i < spans.size() && from < at + n; from = ends[i++]) {
             const size_t a = std::max(from, at), b = std::min(ends[i], at + n);
             const Span& s = spans[i];
             if (a >= b || (!s.style && s.link.empty() && s.image < 0))
@@ -559,7 +562,7 @@ bool DocPdf::picture_size(int index, float width, float height, float* w, float*
 void DocPdf::draw_image(int index, float x, float top, float w, float h)
 {
     Image& i = image(index);
-    if (!i.id && !i.bad) {
+    if (!i.id && !i.bad && !job_.cancelled()) { // one that was stopped has no pixels any more
         const DocImage& d = doc_.images[(size_t)index];
         std::wstring error;
         if (i.jpeg.width) {
@@ -1021,6 +1024,7 @@ void DocPdf::table_part(const Block& b, const std::vector<std::vector<int>>& pla
     const float page = bottom_ - top_;
     std::vector<Cell> active, header;
     float header_h = 0;
+    size_t held = 0; // lines in active: a row is laid out whole, and this is what it takes
 
     const auto lay_row = [&](size_t r, std::vector<Cell>* to) {
         const std::vector<int>& place = places[r];
@@ -1041,8 +1045,9 @@ void DocPdf::table_part(const Block& b, const std::vector<std::vector<int>>& pla
             style.bold = b.header && !r;
             style.align = std::min<uint8_t>(cell.align, 2);
             lay(cell.spans, style, x[(size_t)(end - c0)] - x[(size_t)(from - c0)] - 2 * kCellX, page * 0.6f, [&](std::vector<PdfLine>& lines, bool) {
+                held += lines.size();
                 std::move(lines.begin(), lines.end(), std::back_inserter(c.lines));
-                return !stop();
+                return held < 500000 ? !stop() : fail(L"A cell of a table is too long for a PDF. Convert it to text or Word");
             });
             c.top = y_;
             to->push_back(std::move(c));
@@ -1141,6 +1146,8 @@ void DocPdf::table_part(const Block& b, const std::vector<std::vector<int>>& pla
         for (Cell& c : active)
             if (c.last_row <= r)
                 close(c, y_, true, is_header);
+        for (const Cell& c : active)
+            held -= c.last_row <= r ? c.lines.size() : 0;
         active.erase(std::remove_if(active.begin(), active.end(), [&](const Cell& c) { return c.last_row <= r; }), active.end());
         empty_ = false;
         if (is_header && !header.empty())

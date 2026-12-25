@@ -11,7 +11,7 @@ static const DWORD kVideo = (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM;
 
 HRESULT VideoSource::start(double at)
 {
-    HRESULT hr = open_reader(path_, format_, true, &reader_);
+    HRESULT hr = reader_.open(*job_, true);
     if (FAILED(hr))
         return hr;
     hr = reader_->GetNativeMediaType(kVideo, 0, native_.put());
@@ -23,7 +23,7 @@ HRESULT VideoSource::start(double at)
     if (SUCCEEDED(hr))
         hr = read_type();
     if (SUCCEEDED(hr) && at > 0)
-        reader_seek(reader_.get(), at);
+        reader_.seek(at);
     return hr;
 }
 
@@ -33,30 +33,30 @@ HRESULT VideoSource::read_type()
     const HRESULT hr = reader_->GetCurrentMediaType(kVideo, t.put());
     if (FAILED(hr))
         return hr;
-    UINT32 w = 0, h = 0, px = 1, py = 1, n = 0, d = 1;
+    UINT32 w = 0, h = 0, n = 0, d = 1;
     get_pair(t.get(), MF_MT_FRAME_SIZE, &w, &h);
     if (!w || !h || w > 16384 || h > 16384)
         return MF_E_INVALIDMEDIATYPE;
     // The VP9 decoder changes to this one by itself with 10 bits.
     GUID sub{};
     t->GetGUID(MF_MT_SUBTYPE, &sub);
-    deep_ = sub == MFVideoFormat_P010 || sub == MFVideoFormat_P016;
-    if (!deep_ && sub != MFVideoFormat_NV12)
+    FrameLayout l;
+    l.deep = sub == MFVideoFormat_P010 || sub == MFVideoFormat_P016;
+    if (!l.deep && sub != MFVideoFormat_NV12)
         return MF_E_INVALIDMEDIATYPE;
-    frame_height_ = (int)h;
-    stride_ = (int)get_u32(t.get(), MF_MT_DEFAULT_STRIDE, deep_ ? w * 2 : w);
-    left_ = top_ = 0;
-    width = (int)w;
-    height = (int)h;
+    l.rows = (int)h;
+    l.stride = (int)get_u32(t.get(), MF_MT_DEFAULT_STRIDE, l.deep ? w * 2 : w);
+    l.width = (int)w;
+    l.height = (int)h;
     // Codecs work in blocks: the visible part can be smaller.
     MFVideoArea area = {};
     UINT32 got = 0;
     if (SUCCEEDED(t->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, (UINT8*)&area, sizeof(area), &got)) && got == sizeof(area) && area.Area.cx > 0 && area.Area.cy > 0 &&
         area.OffsetX.value >= 0 && area.OffsetY.value >= 0 && area.OffsetX.value + area.Area.cx <= (int)w && area.OffsetY.value + area.Area.cy <= (int)h) {
-        left_ = area.OffsetX.value & ~1;
-        top_ = area.OffsetY.value & ~1;
-        width = area.Area.cx;
-        height = area.Area.cy;
+        l.left = area.OffsetX.value & ~1;
+        l.top = area.OffsetY.value & ~1;
+        l.width = area.Area.cx;
+        l.height = area.Area.cy;
     }
     // The type of the decoded pictures knows more than the container, but not always.
     const auto either = [&](REFGUID key) {
@@ -64,7 +64,13 @@ HRESULT VideoSource::read_type()
         return v ? v : get_u32(native_.get(), key);
     };
     const UINT32 range = either(MF_MT_VIDEO_NOMINAL_RANGE), transfer = either(MF_MT_TRANSFER_FUNCTION);
-    get_pair(native_.get(), MF_MT_PIXEL_ASPECT_RATIO, &px, &py);
+    aspect_ = 1;
+    for (IMFMediaType* from : {native_.get(), t.get()}) { // for MKV only the decoder knows it
+        UINT32 x = 1, y = 1;
+        get_pair(from, MF_MT_PIXEL_ASPECT_RATIO, &x, &y);
+        if (aspect_ == 1 && x && y)
+            aspect_ = (double)x / y;
+    }
     get_pair(native_.get(), MF_MT_FRAME_RATE, &n, &d);
     fps = n && d ? (double)n / d : 0;
     if (fps > 1000 || fps < 0.01)
@@ -72,18 +78,10 @@ HRESULT VideoSource::read_type()
     bitrate = get_u32(native_.get(), MF_MT_AVG_BITRATE);
     hdr = transfer == MFVideoTransFunc_2084 || transfer == MFVideoTransFunc_HLG;
     const UINT32 matrix = either(MF_MT_YUV_MATRIX);
-    color.bt709 = matrix ? matrix != MFVideoTransferMatrix_BT601 : usual_bt709(height);
-    color.full = range == MFNominalRange_0_255;
+    l.color.bt709 = matrix ? matrix != MFVideoTransferMatrix_BT601 : usual_bt709(l.height);
+    l.color.full = range == MFNominalRange_0_255;
     degrees = (int)(get_u32(native_.get(), MF_MT_VIDEO_ROTATION) % 360 / 90 * 90);
-    show_width = width;
-    show_height = height;
-    if (px && py && px != py && px < 1000000 && py < 1000000) { // pixels that are not square
-        show_width = (int)std::lround((double)width * px / py);
-        if (show_width < 1 || show_width > 16384)
-            show_width = width;
-    }
-    if (degrees % 180)
-        std::swap(show_width, show_height);
+    layout_ = l;
     return S_OK;
 }
 
@@ -93,28 +91,31 @@ bool VideoSource::read(VideoFrame* f)
         DWORD flags = 0;
         LONGLONG time = 0;
         Com<IMFSample> s;
-        const HRESULT hr = reader_->ReadSample(kVideo, 0, nullptr, &flags, &time, s.put());
+        const HRESULT hr = reader_.read(kVideo, &flags, &time, &s);
         if (FAILED(hr) || (flags & MF_SOURCE_READERF_ERROR)) {
             failed_ = FAILED(hr) ? hr : MF_E_INVALID_STREAM_DATA;
             if (any_)
                 note = L"The file is damaged. The video after the damage was lost";
             return false;
         }
-        if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
-            const int w = width, h = height;
-            if (FAILED(read_type()))
+        if ((flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) || (s && !any_)) { // the decoder knows more now
+            const int w = layout_.width, h = layout_.height;
+            const double rate = fps;
+            if (FAILED(failed_ = read_type()))
                 return false;
-            if (any_ && (w != width || h != height)) {
-                note = L"The video changes its size in the middle. The rest was lost";
-                return false;
+            if (any_) {
+                fps = rate;
+                if (w != layout_.width || h != layout_.height)
+                    note = L"The video changes its size in the middle. All of it has now the size of the start";
             }
         }
         if (s) {
             LONGLONG d = 0;
             s->GetSampleDuration(&d);
-            if (format_ == Fmt::Mkv && !any_)
+            if (job_->from == Fmt::Mkv && !any_)
                 fps = d > 0 ? (double)kSecond / d : 0; // its type says half or nothing at all
             f->sample = s;
+            f->layout = layout_;
             f->time = time - start_;
             f->duration = d > 0 ? d : (int64_t)(kSecond / (fps > 0 ? fps : 25));
             any_ = true;
@@ -127,17 +128,16 @@ bool VideoSource::read(VideoFrame* f)
 
 bool VideoSource::open(const Job& job, double at, std::wstring* error, bool* missing)
 {
-    path_ = job.input;
-    format_ = job.from;
+    job_ = &job;
     const double shift = edits_of(job).video;
     start_ = std::llround((at + shift) * kSecond);
     HRESULT hr = start(at > 0 ? at + shift : 0);
     *missing = hr == MF_E_INVALIDSTREAMNUMBER;
     if (FAILED(hr)) {
-        *error = *missing ? L"The file has no video" : native_ ? codec_error(codec, hr) : media_error(hr);
+        *error = *missing ? L"The file has no video" : native_ ? codec_error(job.from, codec, hr) : media_error(hr);
         return false;
     }
-    seconds = reader_seconds(reader_.get());
+    seconds = reader_.seconds();
     if (bitrate <= 0 && seconds > 0)
         bitrate = file_size(job.input) * 8.0 / seconds;
     if (seconds > 0 && at >= seconds) {
@@ -182,9 +182,18 @@ bool VideoSource::open(const Job& job, double at, std::wstring* error, bool* mis
         ready_[1].time = 0;
     }
     if (!waiting_) {
-        *error = FAILED(failed_) ? codec_error(codec, failed_) : L"There is no video in that part of the file";
+        *error = FAILED(failed_) ? codec_error(job.from, codec, failed_) : at > 0 ? L"There is no video in that part of the file" : L"Windows could not decode any picture of this video";
         return false;
     }
+    const FrameLayout& l = (before.sample ? ready_[0] : ready_[1]).layout;
+    show_width = width = l.width;
+    show_height = height = l.height;
+    if (aspect_ == 1)
+        aspect_ = facts_of(job).aspect;
+    if (width * aspect_ >= 1 && width * aspect_ <= 16384)
+        show_width = (int)std::lround(width * aspect_);
+    if (degrees % 180)
+        std::swap(show_width, show_height);
     return true;
 }
 
@@ -200,41 +209,42 @@ bool VideoSource::next(VideoFrame* f)
     return true;
 }
 
-FramePixels::FramePixels(const VideoFrame& f, const VideoSource& v)
+FramePixels::FramePixels(const VideoFrame& f)
 {
+    const FrameLayout& l = f.layout;
     if (FAILED(f.sample->ConvertToContiguousBuffer(buffer_.put())))
         return;
-    BYTE* p = nullptr;
-    LONG pitch = 0;
+    BYTE *p = nullptr, *memory = nullptr;
+    LONG pitch = l.stride;
     DWORD size = 0;
-    plane_ = buffer_.as<IMF2DBuffer>();
+    plane_ = buffer_.as<IMF2DBuffer2>();
     if (plane_) {
-        if (FAILED(plane_->Lock2D(&p, &pitch))) {
-            plane_.reset();
+        if (FAILED(plane_->Lock2DSize(MF2DBuffer_LockFlags_Read, &p, &pitch, &memory, &size)))
             return;
-        }
     } else {
         if (FAILED(buffer_->Lock(&p, nullptr, &size)))
             return;
-        pitch = v.stride_;
-        if (pitch < v.width * (v.deep_ ? 2 : 1) || (uint64_t)pitch * v.frame_height_ * 3 / 2 > size) {
-            buffer_->Unlock();
-            return;
-        }
+        memory = p;
     }
     locked_ = true;
+    const int each = l.deep ? 2 : 1, left = l.left * each;
+    const int64_t row = left + (int64_t)((l.width + 1) & ~1) * each, last = l.rows + l.top / 2 + (l.height + 1) / 2 - 1; // the last row of color
+    if (row > pitch || p < memory || last * pitch + row > (int64_t)size - (p - memory))
+        return;
+    width = l.width;
+    height = l.height;
+    color = l.color;
     stride = (int)pitch;
-    const int left = v.left_ * (v.deep_ ? 2 : 1);
-    y = p + (ptrdiff_t)v.top_ * pitch + left;
-    uv = p + (ptrdiff_t)(v.frame_height_ + v.top_ / 2) * pitch + left;
-    if (v.deep_) {
+    y = p + (ptrdiff_t)l.top * pitch + left;
+    uv = p + (ptrdiff_t)(l.rows + l.top / 2) * pitch + left;
+    if (l.deep) {
         // The high byte of each number is the picture of 8 bits.
-        const int w = (v.width + 1) & ~1, h = v.height, half = (h + 1) / 2;
+        const int w = (width + 1) & ~1, h = height, half = (h + 1) / 2;
         eight_.resize((size_t)w * (h + half));
         for (int row = 0; row < h + half; row++) {
             const uint8_t* from = (row < h ? y + (ptrdiff_t)row * pitch : uv + (ptrdiff_t)(row - h) * pitch) + 1;
             uint8_t* to = &eight_[(size_t)row * w];
-            for (int x = 0; x < (row < h ? v.width : w); x++)
+            for (int x = 0; x < (row < h ? width : w); x++)
                 to[x] = from[x * 2];
         }
         stride = w;
@@ -255,6 +265,7 @@ FramePixels::~FramePixels()
 
 void FrameShaper::plan(const VideoSource& v, int want, int max_width)
 {
+    degrees_ = v.degrees;
     double w = v.show_width, h = v.show_height;
     double scale = want > 0 ? want / h : 1;
     if (max_width && w * scale > max_width)
@@ -275,53 +286,53 @@ static const uint8_t* turn(std::vector<uint8_t>& to, const uint8_t* src, int str
     return to.data();
 }
 
-bool FrameShaper::to_nv12(const FramePixels& p, const VideoSource& v, uint8_t* out, int stride)
+bool FrameShaper::to_nv12(const FramePixels& p, uint8_t* out, int stride)
 {
     if (!p.y)
         return false;
     // Scaling first: there is less to turn.
-    const bool side = v.degrees % 180;
+    const bool side = degrees_ % 180;
     const int w = side ? height : width, h = side ? width : height;
     // An odd size that is not scaled only loses a line.
-    const int from_w = v.width == w + 1 ? w : v.width, from_h = v.height == h + 1 ? h : v.height;
+    const int from_w = p.width == w + 1 ? w : p.width, from_h = p.height == h + 1 ? h : p.height;
     uint8_t* uv = out + (ptrdiff_t)height * stride;
-    if (!v.degrees) {
+    if (!degrees_) {
         luma_.scale(p.y, p.stride, from_w, from_h, 1, out, stride, w, h);
         chroma_.scale(p.uv, p.stride, (from_w + 1) / 2, (from_h + 1) / 2, 2, uv, stride, w / 2, h / 2);
     } else {
         scaled_.resize((size_t)w * h);
         luma_.scale(p.y, p.stride, from_w, from_h, 1, scaled_.data(), w, w, h);
-        rotate_plane(scaled_.data(), w, w, h, 1, out, stride, v.degrees);
+        rotate_plane(scaled_.data(), w, w, h, 1, out, stride, degrees_);
         chroma_.scale(p.uv, p.stride, (from_w + 1) / 2, (from_h + 1) / 2, 2, scaled_.data(), w, w / 2, h / 2);
-        rotate_plane(scaled_.data(), w, w / 2, h / 2, 2, uv, stride, v.degrees);
+        rotate_plane(scaled_.data(), w, w / 2, h / 2, 2, uv, stride, degrees_);
     }
-    if (v.color.full)
+    if (p.color.full)
         limit_range(out, uv, stride, width, height);
     // The encoders do not write which colors they are, and players guess it from the size.
-    if (v.color.bt709 != usual_bt709(height))
+    if (p.color.bt709 != usual_bt709(height))
         change_matrix(out, uv, stride, width, height, usual_bt709(height));
     return true;
 }
 
-bool FrameShaper::to_bgra(const FramePixels& p, const VideoSource& v, uint8_t* out, int stride)
+bool FrameShaper::to_bgra(const FramePixels& p, uint8_t* out, int stride)
 {
     if (!p.y)
         return false;
-    const bool side = v.degrees % 180;
+    const bool side = degrees_ % 180;
     const int w = side ? height : width, h = side ? width : height;
     const size_t pixels = (size_t)w * h;
     scaled_.resize(pixels * 3);
     uint8_t *y = scaled_.data(), *uv = y + pixels;
-    luma_.scale(p.y, p.stride, v.width, v.height, 1, y, w, w, h);
-    chroma_.scale(p.uv, p.stride, (v.width + 1) / 2, (v.height + 1) / 2, 2, uv, w * 2, w, h);
+    luma_.scale(p.y, p.stride, p.width, p.height, 1, y, w, w, h);
+    chroma_.scale(p.uv, p.stride, (p.width + 1) / 2, (p.height + 1) / 2, 2, uv, w * 2, w, h);
     int ys = w, cs = w * 2;
     const uint8_t *py = y, *pc = uv;
     std::vector<uint8_t> second;
-    if (v.degrees) {
-        py = turn(turned_, y, ys, w, h, 1, v.degrees, &ys);
-        pc = turn(second, uv, cs, w, h, 2, v.degrees, &cs);
+    if (degrees_) {
+        py = turn(turned_, y, ys, w, h, 1, degrees_, &ys);
+        pc = turn(second, uv, cs, w, h, 2, degrees_, &cs);
     }
-    yuv_to_bgra(py, ys, pc, cs, width, height, v.color, out, stride);
+    yuv_to_bgra(py, ys, pc, cs, width, height, p.color, out, stride);
     return true;
 }
 
@@ -342,12 +353,12 @@ Com<IMFSample> new_frame(int width, int height, Com<IMFMediaBuffer>* buffer, BYT
 HRESULT VideoWriter::open(const std::wstring& path, int width, int height, double fps, double bitrate, const AudioPlan& plan, bool hardware)
 {
     const bool wmv = job_.to == Fmt::Wmv;
-    HRESULT hr = writer_.open(path, wmv ? MFTranscodeContainerType_ASF : MFTranscodeContainerType_MPEG4, hardware);
+    HRESULT hr = writer_.open(path, wmv ? MFTranscodeContainerType_ASF : MFTranscodeContainerType_MPEG4, false, hardware);
     if (FAILED(hr))
         return hr;
     const Com<IMFMediaType> out = new_type(MFMediaType_Video, wmv ? MFVideoFormat_WMV3 : MFVideoFormat_H264), in = new_type(MFMediaType_Video, MFVideoFormat_NV12);
-    if (fps <= 0)
-        fps = 30;
+    fps = fps > 0 ? std::max(4.0, fps) : 30; // see the parts of flush()
+    usual_ = std::llround(kSecond / fps);
     for (IMFMediaType* t : {out.get(), in.get()}) {
         t->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
         set_pair(t, MF_MT_FRAME_SIZE, (UINT32)width, (UINT32)height);
@@ -392,17 +403,31 @@ HRESULT VideoWriter::sound_until(int64_t time)
     return hr;
 }
 
-HRESULT VideoWriter::flush(int64_t until)
+HRESULT VideoWriter::flush(int64_t until, bool keep)
 {
-    if (!held_)
-        return S_OK;
-    const HRESULT hr = sound_until(held_time_ + kSecond / 2);
-    if (FAILED(hr))
-        return hr;
-    held_->SetSampleTime(held_time_);
-    held_->SetSampleDuration(std::max<int64_t>(1, until - held_time_));
-    const Com<IMFSample> s = std::move(held_);
-    return writer_.write(stream_, s.get());
+    for (bool parts = held_.get() != nullptr; parts;) {
+        // When a picture lasts long, Windows makes the sound wait for the next one, nearly a
+        // second for each second. It goes several times then.
+        parts = until - held_time_ > kSecond / 2 && audio_ && !sound_done_;
+        const int64_t lasts = parts ? kSecond / 4 : std::max<int64_t>(1, until - held_time_);
+        HRESULT hr = sound_until(held_time_ + kSecond / 2);
+        if (FAILED(hr))
+            return hr;
+        Com<IMFSample> s = std::move(held_);
+        if (parts || keep) {
+            Com<IMFMediaBuffer> same;
+            if (FAILED(hr = s->GetBufferByIndex(0, same.put())) || FAILED(hr = mf()->create_sample(held_.put())) || FAILED(hr = held_->AddBuffer(same.get())))
+                return hr;
+        }
+        s->SetSampleTime(held_time_);
+        s->SetSampleDuration(lasts);
+        held_time_ += lasts;
+        if (FAILED(hr = writer_.write(stream_, s.get())))
+            return hr;
+        if (job_.cancelled())
+            return E_ABORT;
+    }
+    return S_OK;
 }
 
 HRESULT VideoWriter::add(Com<IMFSample> sample, int64_t time, int64_t duration)
@@ -419,14 +444,9 @@ HRESULT VideoWriter::finish(int64_t end)
     if (end <= held_time_)
         end = held_time_ + held_duration_;
     HRESULT hr = S_OK;
-    const int64_t again = end - kSecond / 25;
-    if (job_.to == Fmt::Wmv && held_ && again > held_time_ + kSecond / 25) {
-        // WMV does not say how much the last picture lasts: a long one goes twice.
-        Com<IMFMediaBuffer> same;
-        Com<IMFSample> copy;
-        if (SUCCEEDED(held_->GetBufferByIndex(0, same.put())) && SUCCEEDED(mf()->create_sample(copy.put())) && SUCCEEDED(copy->AddBuffer(same.get())))
-            hr = add(std::move(copy), again, end - again);
-    }
+    // WMV gives the length of a normal picture to the last one: a long one goes twice.
+    if (job_.to == Fmt::Wmv && end - usual_ > held_time_ + kSecond / 100)
+        hr = flush(end - usual_, true);
     if (SUCCEEDED(hr))
         hr = flush(end);
     if (SUCCEEDED(hr) && audio_)
@@ -434,6 +454,16 @@ HRESULT VideoWriter::finish(int64_t end)
     if (SUCCEEDED(hr))
         hr = sound_until(INT64_MAX);
     return SUCCEEDED(hr) ? writer_.finish() : hr;
+}
+
+void VideoWriter::sound_notes(Result* r) const
+{
+    if (!audio_)
+        return;
+    for (const std::wstring& n : audio_->source().lost.notes)
+        r->note(n);
+    if (!audio_->error().empty())
+        r->note(L"Part of the sound was lost. " + audio_->error());
 }
 
 // ---- Engines ----
@@ -482,7 +512,7 @@ static Result encode_video(const Job& job, bool allow_hardware)
                 return r;
             if (plan.channels < source->channels && !o.channels)
                 r.note(L"The sound was mixed to two channels");
-            audio.reset(new AudioTrack(std::move(source), plan.rate, plan.channels, o.start, o.end));
+            audio.reset(new AudioTrack(job, std::move(source), plan.rate, plan.channels));
         }
     }
 
@@ -495,8 +525,15 @@ static Result encode_video(const Job& job, bool allow_hardware)
         r.note(L"The video was made smaller: the encoder of Windows only goes up to 4096 x 2304");
     scale = std::max(std::min(scale, most), std::min(most, 48 / small));
     shape.plan(video, scale == 1 ? 0 : std::max(2, (int)std::lround(high * scale)), 0);
-    const double fps = o.fps && (video.fps <= 0 || o.fps < video.fps - 0.01) ? o.fps : video.fps;
-    FramePicker picker(o.fps && fps == o.fps ? fps : 0);
+    double fps = o.fps && (video.fps <= 0 || o.fps < video.fps - 0.01) ? o.fps : video.fps;
+    // H.264 encoder of Windows 11: up to 171 for any size, and to level 5.2 for the big ones.
+    const double fastest = wmv ? 1000 : std::min(170.0, 2073600.0 / (((shape.width + 15) / 16) * ((shape.height + 15) / 16)));
+    if (fps > fastest) {
+        fps = std::max(fps, video.fps);
+        fps /= std::ceil(fps / fastest);
+        r.note(L"The video has now " + std::to_wstring((int)std::lround(fps)) + L" pictures for each second: the encoder of Windows does not go faster with this size");
+    }
+    FramePicker picker(video.fps <= 0 || fps < video.fps - 0.01 ? fps : 0);
     // More than what the original has would only make the file bigger.
     double bitrate = video_bitrate(shape.width, shape.height, fps > 0 ? fps : 30, o.quality, wmv);
     if (video.bitrate > 0) {
@@ -519,13 +556,13 @@ static Result encode_video(const Job& job, bool allow_hardware)
         last = std::min(end, f.time + f.duration);
         if (!picker.take(&f))
             continue;
-        const FramePixels pixels(f, video);
+        const FramePixels pixels(f);
         Com<IMFMediaBuffer> buffer;
         BYTE* data = nullptr;
         Com<IMFSample> s = new_frame(shape.width, shape.height, &buffer, &data);
         if (!s)
             return fail(error_text(E_OUTOFMEMORY));
-        const bool good = shape.to_nv12(pixels, video, data, shape.width);
+        const bool good = shape.to_nv12(pixels, data, shape.width);
         buffer->Unlock();
         if (!good)
             return fail(L"The video could not be decoded");
@@ -542,13 +579,12 @@ static Result encode_video(const Job& job, bool allow_hardware)
     if (FAILED(hr) && hardware) // its driver may fail where the encoder of Windows does not
         return encode_video(job, false);
     if (FAILED(hr)) {
-        r.error = media_error(hr);
+        r.error = writer_error(hr);
         return r;
     }
     if (!video.note.empty())
         r.note(video.note);
-    if (!writer.audio_note().empty())
-        r.note(writer.audio_note());
+    writer.sound_notes(&r);
     out.commit(&r);
     return r;
 }

@@ -69,6 +69,8 @@ static const char* find(const char* p, const char* end, const char* what)
     return nullptr;
 }
 
+static const size_t kMostAttributes = 4096; // one takes 64 bytes of memory, and 2 in the file
+
 XmlReader::Token XmlReader::next()
 {
     if (close_now_) {
@@ -129,6 +131,11 @@ XmlReader::Token XmlReader::next()
                     empty = true;
                     q++;
                     continue;
+                }
+                if (attributes_.size() == kMostAttributes) {
+                    attributes_.clear();
+                    p_ = end_;
+                    return End;
                 }
                 empty = false;
                 const char* a = q;
