@@ -80,7 +80,7 @@ bool parse_vorbis_comment(const uint8_t* d, size_t size, Tags* out)
             if (k.key[j] || j != name || !to.empty())
                 continue;
             if (k.to == &Tags::cover)
-                to = picture_of(from_base64(equal + 1, n - name - 1));
+                to = picture_only(picture_of(from_base64(equal + 1, n - name - 1)));
             else
                 to.assign((const char*)equal + 1, n - name - 1);
         }

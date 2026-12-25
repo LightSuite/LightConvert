@@ -29,6 +29,7 @@ const MfApi* mf()
 std::wstring media_error(HRESULT hr)
 {
     switch (hr) {
+    case E_BOUNDS: return L"The video is too big. LightConvert opens up to 8192 x 8192"; // see kMostVideoPixels
     case MF_E_UNSUPPORTED_BYTESTREAM_TYPE:
     case MF_E_SOURCERESOLVER_MUTUALLY_EXCLUSIVE_FLAGS: return L"This Windows cannot open this kind of file, or it is damaged";
     case MF_E_INVALID_FILE_FORMAT:
@@ -271,6 +272,29 @@ HRESULT MediaWriter::open(const std::wstring& path, REFGUID container, bool only
     return made;
 }
 
+HRESULT MediaWriter::count(uint64_t size)
+{
+    if (size > counted_) {
+        const uint64_t more = size - counted_;
+        counted_ = size;
+        if (!reserve_output(job_, more))
+            return E_ABORT; // convert() has the words for it
+    }
+    return S_OK;
+}
+
+HRESULT MediaWriter::write(DWORD stream, IMFSample* s)
+{
+    const ULONGLONG now = GetTickCount64();
+    QWORD size = 0;
+    if (now - asked_ >= 50) {
+        asked_ = now;
+        if (SUCCEEDED(file_->GetLength(&size)) && FAILED(count(size)))
+            return E_ABORT;
+    }
+    return writer_->WriteSample(stream, s);
+}
+
 HRESULT MediaWriter::add_audio(const AudioPlan& p)
 {
     HRESULT hr = writer_->AddStream(p.type.get(), &audio_);
@@ -411,7 +435,9 @@ HRESULT MediaWriter::finish()
     writer_.reset();
     file_->Close(); // most sinks have closed it, and then it gives an error
     file_.reset();
-    if (SUCCEEDED(hr) && mp3_samples_)
+    if (FAILED(hr))
+        return hr;
+    if (mp3_samples_)
         cut_mp3(path_, mp3_samples_, (int64_t)unit_);
-    return hr;
+    return count((uint64_t)std::max<int64_t>(0, file_size(path_)));
 }

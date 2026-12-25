@@ -82,11 +82,11 @@ struct MediaWork : Job {
     }
 };
 
-void reserve_encoder(const Job& job, int width, int height)
+void reserve_video(const Job& job, uint64_t decoded, uint64_t encoded)
 {
     MediaWork& w = const_cast<MediaWork&>(static_cast<const MediaWork&>(job));
     delete w.memory.exchange(nullptr);
-    delete w.memory.exchange(new PixelMemory(job, (uint64_t)width * height * 450));
+    delete w.memory.exchange(new PixelMemory(job, decoded * 16 + encoded * 450, encoded > 0));
 }
 
 // Any call to Windows can stay for ever with a damaged file or a bad driver. Nobody can end it

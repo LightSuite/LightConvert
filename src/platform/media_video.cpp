@@ -37,6 +37,9 @@ HRESULT VideoSource::read_type()
     get_pair(t.get(), MF_MT_FRAME_SIZE, &w, &h);
     if (!w || !h || w > 16384 || h > 16384)
         return MF_E_INVALIDMEDIATYPE;
+    pixels_ = (uint64_t)w * h;
+    if (pixels_ > kMostVideoPixels)
+        return E_BOUNDS;
     // The VP9 decoder changes to this one by itself with 10 bits.
     GUID sub{};
     t->GetGUID(MF_MT_SUBTYPE, &sub);
@@ -137,6 +140,7 @@ bool VideoSource::open(const Job& job, double at, std::wstring* error, bool* mis
         *error = *missing ? L"The file has no video" : native_ ? codec_error(job.from, codec, hr) : media_error(hr);
         return false;
     }
+    reserve_video(job, pixels_, 0);
     seconds = reader_.seconds();
     if (bitrate <= 0 && seconds > 0)
         bitrate = file_size(job.input) * 8.0 / seconds;
@@ -545,7 +549,7 @@ static Result encode_video(const Job& job, bool allow_hardware)
     OutputFile out;
     if (!out.open(job, &r.error, false))
         return r;
-    reserve_encoder(job, shape.width, shape.height);
+    reserve_video(job, video.pixels(), (uint64_t)shape.width * shape.height);
     VideoWriter writer(job, std::move(audio));
     const bool hardware = allow_hardware && !wmv && worth_hardware(shape.width, shape.height, seconds * (fps > 0 ? fps : 30));
     HRESULT hr = writer.open(out.temp_path(), shape.width, shape.height, fps, bitrate, plan, hardware);
@@ -577,7 +581,7 @@ static Result encode_video(const Job& job, bool allow_hardware)
         hr = writer.finish(last);
     if (job.cancelled())
         return stopped();
-    if (FAILED(hr) && hardware) // its driver may fail where the encoder of Windows does not
+    if (FAILED(hr) && hardware && !(job.output && job.output->refused)) // its driver may fail where the encoder of Windows does not
         return encode_video(job, false);
     if (FAILED(hr)) {
         r.error = writer_error(hr);

@@ -467,6 +467,24 @@ TEST_GROUP(media_strange)
     CHECK(reader.read(sound, &flags, &time, &s) == E_ABORT);
 }
 
+// The library writes these files, and they stop at the limit too.
+TEST_GROUP(media_limit)
+{
+    const std::wstring dir = test_folder();
+    CHECK(save(dir + L"\\long.wav", tone_wav(kRate * 90)));
+    Job job;
+    job.input = dir + L"\\long.wav";
+    job.output_dir = dir + L"\\out";
+    job.from = Fmt::Wav;
+    job.most_output = 1 << 20;
+    for (const Fmt to : {Fmt::Mp3, Fmt::M4a, Fmt::Wma, Fmt::Flac}) {
+        job.to = to;
+        const Result r = convert(job);
+        CHECK_MSG(!r.ok && r.too_big && r.files.empty(), narrow(r.error));
+    }
+    CHECK(RemoveDirectoryW(job.output_dir.c_str())); // nothing is left
+}
+
 TEST_GROUP(media_convert)
 {
     const std::wstring dir = test_folder(), wav = dir + L"\\tone.wav";

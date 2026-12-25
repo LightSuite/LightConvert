@@ -162,13 +162,15 @@ bool plan_audio(Fmt to, const AudioSource& in, const Options& o, AudioPlan* out,
 // ---- Writing ----
 
 // A file written by Media Foundation.
+// The library writes the file, so this looks at how much it grows for the limit of the job.
 class MediaWriter {
 public:
+    explicit MediaWriter(const Job& job) : job_(job) {}
     ~MediaWriter();
     HRESULT open(const std::wstring& path, REFGUID container, bool only_sound, bool hardware = false);
     HRESULT add_audio(const AudioPlan& plan);
     HRESULT write_audio(const std::vector<float>& block);
-    HRESULT write(DWORD stream, IMFSample* s) { return writer_->WriteSample(stream, s); }
+    HRESULT write(DWORD stream, IMFSample* s);
     HRESULT finish();
     IMFSinkWriter* get() const { return writer_.get(); }
     int64_t audio_time() const { return audio_rate_ ? audio_frames_ * 10000000 / audio_rate_ : 0; }
@@ -176,7 +178,10 @@ public:
 
 private:
     HRESULT send_audio(const std::vector<float>& block);
+    HRESULT count(uint64_t size);
 
+    const Job& job_;
+    uint64_t counted_ = 0, asked_ = 0;
     Com<IMFSinkWriter> writer_;
     Com<IMFByteStream> file_;
     DWORD audio_ = 0;
@@ -205,10 +210,11 @@ bool write_tags(const std::wstring& path, Fmt format, const Tags& tags);
 enum class CopyStatus { No, Done };
 CopyStatus copy_media(const Job& job, Result* r);
 
-// Waits until there is memory for a video encoder, that takes near 450 bytes for each pixel: 1 GB
-// for 1080p and 3 GB for 4K. It is kept until the conversion ends. The job must be the one that
-// the engine got, and not a copy.
-void reserve_encoder(const Job& job, int width, int height);
+// Waits until there is memory, and keeps it until the conversion ends or asks again. A decoder
+// takes near 16 bytes for each pixel, and an encoder 450: 1 GB for 1080p and 3 GB for 4K. The job
+// must be the one that the engine got, and not a copy.
+void reserve_video(const Job& job, uint64_t decoded, uint64_t encoded);
+static const uint64_t kMostVideoPixels = 64 << 20; // 8192 x 8192
 
 Result convert_audio(const Job& job);
 Result convert_video(const Job& job);

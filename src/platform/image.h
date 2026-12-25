@@ -90,17 +90,19 @@ bool too_many_pages(int count, std::wstring* error);
 Com<IWICBitmapSource> stoppable(IWICBitmapSource* from, const Job& job);
 
 // Waits until there is memory for a picture of this size. Together, the big ones use at most
-// a quarter of the memory of the computer; one alone always goes on.
+// a quarter of the memory of the computer; one alone always goes on. The video encoders have
+// another quarter, because one can take minutes.
 class PixelMemory {
 public:
     PixelMemory(const Job& job, int width, int height) : PixelMemory(job, (uint64_t)width * height * 8) {}
-    PixelMemory(const Job& job, uint64_t bytes);
+    PixelMemory(const Job& job, uint64_t bytes, bool encoder = false);
     ~PixelMemory();
     PixelMemory(const PixelMemory&) = delete;
     PixelMemory& operator=(const PixelMemory&) = delete;
 
 private:
-    uint64_t bytes_;
+    const uint64_t bytes_;
+    const bool encoder_;
 };
 
 // Same picture in another pixel format.

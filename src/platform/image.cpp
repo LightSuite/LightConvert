@@ -1442,9 +1442,9 @@ bool too_many_pages(int count, std::wstring* error)
 
 static SRWLOCK s_memory_lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE s_memory_free = CONDITION_VARIABLE_INIT;
-static uint64_t s_memory_used = 0;
+static uint64_t s_memory_used[2] = {};
 
-PixelMemory::PixelMemory(const Job& job, uint64_t bytes) : bytes_(bytes)
+PixelMemory::PixelMemory(const Job& job, uint64_t bytes, bool encoder) : bytes_(bytes), encoder_(encoder)
 {
     static const uint64_t most = [] {
         MEMORYSTATUSEX m;
@@ -1452,16 +1452,17 @@ PixelMemory::PixelMemory(const Job& job, uint64_t bytes) : bytes_(bytes)
         return GlobalMemoryStatusEx(&m) ? m.ullTotalPhys / 4 : 1ull << 30;
     }();
     AcquireSRWLockExclusive(&s_memory_lock);
-    while (s_memory_used && s_memory_used + bytes_ > most && !job.cancelled())
+    uint64_t& used = s_memory_used[encoder_];
+    while (used && used + bytes_ > most && !job.cancelled())
         SleepConditionVariableSRW(&s_memory_free, &s_memory_lock, 100, 0);
-    s_memory_used += bytes_;
+    used += bytes_;
     ReleaseSRWLockExclusive(&s_memory_lock);
 }
 
 PixelMemory::~PixelMemory()
 {
     AcquireSRWLockExclusive(&s_memory_lock);
-    s_memory_used -= bytes_;
+    s_memory_used[encoder_] -= bytes_;
     ReleaseSRWLockExclusive(&s_memory_lock);
     WakeAllConditionVariable(&s_memory_free);
 }

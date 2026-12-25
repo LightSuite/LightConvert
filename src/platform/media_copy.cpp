@@ -203,7 +203,7 @@ CopyStatus copy_media(const Job& job, Result* r)
     OutputFile out;
     if (!out.open(job, &r->error, false))
         return CopyStatus::Done;
-    MediaWriter w;
+    MediaWriter w(job);
     const GUID& container = job.to == Fmt::Mp3 ? MFTranscodeContainerType_MP3 : job.to == Fmt::Wma ? MFTranscodeContainerType_ASF : MFTranscodeContainerType_MPEG4;
     HRESULT hr = w.open(out.temp_path(), container, only_sound);
     DWORD video_stream = 0, sound_stream = 0;

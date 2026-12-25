@@ -37,6 +37,8 @@ public:
     bool hdr = false;
     std::wstring note;
 
+    uint64_t pixels() const { return pixels_; }
+
 private:
     HRESULT start(double seconds);
     HRESULT read_type();
@@ -46,6 +48,7 @@ private:
     Com<IMFMediaType> native_;
     HRESULT failed_ = S_OK;
     FrameLayout layout_; // of the next one
+    uint64_t pixels_ = 0; // that the decoder keeps for each picture
     double aspect_ = 1; // width of a pixel
     int64_t start_ = 0;
     VideoFrame ready_[2];
@@ -110,7 +113,7 @@ private:
 class VideoWriter {
 public:
     // audio can be empty.
-    VideoWriter(const Job& job, std::unique_ptr<AudioTrack> audio) : job_(job), audio_(std::move(audio)) {}
+    VideoWriter(const Job& job, std::unique_ptr<AudioTrack> audio) : job_(job), audio_(std::move(audio)), writer_(job) {}
     HRESULT open(const std::wstring& path, int width, int height, double fps, double bitrate, const AudioPlan& plan, bool hardware);
     // The pictures must come in order. Each one lasts until the next.
     HRESULT add(Com<IMFSample> sample, int64_t time, int64_t duration);

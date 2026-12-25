@@ -1,6 +1,6 @@
 /* Changes for LightConvert: these options, which leave out what is not used, and no assert():
- * a damaged file must not close the program. From "Ogg Vorbis audio decoder" on, it is the copy of
- * LightMusic (v1.25) without any change. */
+ * a damaged file must not close the program. stb_vorbis_seek64() has a check instead of two of them.
+ * The rest, from "Ogg Vorbis audio decoder" on, is the copy of LightMusic (v1.25) without any change. */
 #define STB_VORBIS_NO_STDIO
 #define STB_VORBIS_NO_PUSHDATA_API
 #define STB_VORBIS_NO_INTEGER_CONVERSION
@@ -5077,8 +5077,11 @@ int stb_vorbis_seek64(stb_vorbis *f, stb_vorbis_int64 sample_number)
       int n;
       int64 frame_start = f->current_loc;
       (void)stb_vorbis_get_frame_float(f, &n, NULL);
-      assert(sample_number > frame_start);
-      assert(f->channel_buffer_start + (int) (sample_number-frame_start) <= f->channel_buffer_end);
+      // LightConvert: these were two assert(), and a damaged file gets here.
+      if (sample_number < frame_start || sample_number - frame_start > f->channel_buffer_end - f->channel_buffer_start) {
+         f->current_playback_loc_valid = FALSE;
+         return 0;
+      }
       f->channel_buffer_start += (int) (sample_number - frame_start);
    }
 

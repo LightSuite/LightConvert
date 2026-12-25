@@ -43,5 +43,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
     LocalFree(list);
     if (args.size() == 1 && args[0] == kPdfChild)
         return pdf_child();
-    return options ? run_cli(args) : run_window(args);
+    const int code = options ? run_cli(args) : run_window(args);
+    // A conversion that Windows never ends keeps its thread, and nothing may be taken away from it.
+    TerminateProcess(GetCurrentProcess(), (UINT)code);
+    return code;
 }

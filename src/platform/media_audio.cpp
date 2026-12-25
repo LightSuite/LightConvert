@@ -286,8 +286,10 @@ private:
         memcpy(data, p.data.data(), p.data.size());
         buffer->Unlock();
         s->SetSampleTime(at_ * 625 / 3);
-        if (FAILED(mft_->ProcessInput(0, s.get(), 0)))
+        if (FAILED(mft_->ProcessInput(0, s.get(), 0))) {
+            lost.note(L"The file is damaged. Some parts of the sound are silent now");
             return true;
+        }
         MFT_OUTPUT_STREAM_INFO info = {};
         mft_->GetOutputStreamInfo(0, &info);
         const DWORD bytes = std::max<DWORD>(info.cbSize, 5760 * 8);
@@ -829,7 +831,7 @@ Result convert_audio(const Job& job)
         OutputFile out;
         if (!out.open(job, &r.error, false))
             return r;
-        MediaWriter w;
+        MediaWriter w(job);
         const GUID& container = job.to == Fmt::Mp3 ? MFTranscodeContainerType_MP3 : job.to == Fmt::M4a ? MFTranscodeContainerType_MPEG4 : job.to == Fmt::Flac ? MFTranscodeContainerType_FLAC : MFTranscodeContainerType_ASF;
         HRESULT hr = w.open(out.temp_path(), container, true);
         if (SUCCEEDED(hr))
@@ -858,6 +860,8 @@ Result convert_audio(const Job& job)
         }
         if (!tags.empty() && !write_tags(out.temp_path(), job.to, tags))
             r.note(L"The title, artist and cover of the original could not be kept");
+        if (job.cancelled())
+            return stopped();
         out.commit(&r);
     }
     for (const std::wstring& n : track.source().lost.notes)

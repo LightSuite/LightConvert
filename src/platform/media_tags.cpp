@@ -87,6 +87,9 @@ static bool add_flac_cover(const std::wstring& path, const std::string& cover)
         OutputFile out;
         char head[42];
         std::string block = flac_picture(cover);
+        ULARGE_INTEGER room;
+        if (GetDiskFreeSpaceExW(long_path(file_folder(path)).c_str(), &room, nullptr, nullptr) && room.QuadPart < (uint64_t)file_size(path) + (256 << 20))
+            return false;
         if (block.empty() || !file.open(path, nullptr) || file.read(head, 42) != 42 || memcmp(head, "fLaC", 4) || !out.open(file_folder(path), L"cover", L"flac", &r.error))
             return false;
         // After the first block, that always has 34 bytes.

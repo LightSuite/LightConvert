@@ -170,7 +170,7 @@ Result gif_to_video(const Job& job)
         if (FAILED(hr = decoder->GetFrame(0, f.put())) || FAILED(hr = f->GetSize(&w, &h)))
             return fail(error_text(hr));
     }
-    if (!w || !h || (uint64_t)w * h > 64u << 20)
+    if (!w || !h || (uint64_t)w * h > kMostVideoPixels)
         return fail(L"The picture is too big for a video");
 
     // Encoders need some size, and even numbers: tiny ones grow by whole pixels, and odd ones
@@ -212,7 +212,7 @@ Result gif_to_video(const Job& job)
     const double seconds = (std::min(total, (double)end) - (double)start) / 100;
     if (seconds <= 0)
         return fail(L"The file is shorter than the start that was chosen");
-    reserve_encoder(job, ow, oh);
+    reserve_video(job, (uint64_t)w * h, (uint64_t)ow * oh); // four pictures of the GIF are like a decoder
     VideoWriter writer(job, nullptr);
     hr = writer.open(out.temp_path(), ow, oh, fps, video_bitrate(ow, oh, fps, o.quality, wmv), AudioPlan(), false);
 
@@ -240,7 +240,7 @@ Result gif_to_video(const Job& job)
         // What the last picture leaves behind.
         if (old_dispose == 2)
             for (LONG y = old.top; y < old.bottom; y++)
-                memset(&canvas[((size_t)y * w + old.left) * 4], 0, (size_t)(old.right - old.left) * 4);
+                memset(canvas.data() + ((size_t)y * w + old.left) * 4, 0, (size_t)(old.right - old.left) * 4);
         else if (old_dispose == 3 && !saved.empty())
             canvas = saved;
         if (dispose == 3)
