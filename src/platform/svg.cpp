@@ -256,7 +256,7 @@ Com<IWICBitmap> draw_apart(const Job& job, const std::string& xml, int w, int h,
     memcpy(ask.magic, kSvgMagic, sizeof ask.magic);
     ask.width = w;
     ask.height = h;
-    ask.pixels = reinterpret_cast<uint64_t>(child.give(pixels.h));
+    ask.pixels = child.give(pixels.h, FILE_MAP_READ | FILE_MAP_WRITE);
     ask.size = xml.size();
     PdfReply r{};
     if (ask.pixels && child.send(job, &ask, sizeof ask) && child.send(job, xml.data(), xml.size()) && child.receive(job, &r) && r.kind == PdfReply::Drawn)
@@ -297,7 +297,7 @@ Result engine_svg(const Job& job)
     Result r;
     Letters letters;
     SvgPrepared svg;
-    int seconds = 60; // of processor
+    int seconds = 30; // of processor
     {
         Buffer file;
         if (!read_file(job.input, &file, &r.error, 100 << 20))

@@ -26,6 +26,11 @@ A converter opens files from anywhere, so every file is treated as hostile.
 - **Own parsers with limits.** ZIP, TAR, gzip, the container of 7Z, and the text and office formats are read by code of this project that checks each length and count before using it, and limits how much a file can expand. The tests include cut and altered files.
 - **Your files are not replaced.** A result is written with a temporary name and then gets the first free one. A conversion that fails or stops deletes it.
 
+### Documents
+
+- A document can ask for images that are next to it. Only the ones in its own folder or below are read, never through a link to another place, and a note says which ones are inside the result.
+- Links that run something (`javascript:`, `file:` and others) are removed.
+
 ### Archives
 
 - Contents go from one archive to the other as a stream. They are **not extracted to disk**, so a name such as `..\..\file` has nowhere to go.
@@ -40,7 +45,8 @@ A converter opens files from anywhere, so every file is treated as hostile.
 
 - 7Z is compressed and decompressed by `%SystemRoot%\System32\tar.exe`. It runs hidden, with a full path and without a shell, gets only its own input and output, cannot use more than 3 GB of memory, and ends when LightConvert ends. It gets no file name from the archive in its command line. What it sends is not trusted: the names, kinds, sizes and checksums must be the ones that LightConvert read in the 7Z, or there is no result. A small temporary file, still compressed, can be next to the result while it reads.
 - When it writes 7Z, `tar.exe` keeps compressed data in the temporary folder of the user until it ends.
-- Images, audio, video and PDF pages are decoded by the components of Windows, in the process of LightConvert. They are as safe as your Windows: keep it updated.
+- PDF pages, and SVG drawings that can be slow, are drawn by the components of Windows in another process of LightConvert, inside a container like the ones of the apps of Microsoft Store. It cannot open your files, use the network, read the clipboard or start programs: it only gets the PDF, to read, and an empty file for each page. All of these processes together use at most a quarter of the memory.
+- Images, audio and video are decoded by the components of Windows, in the process of LightConvert. They are as safe as your Windows: keep it updated.
 
 ## Verifying a download
 

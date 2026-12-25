@@ -786,7 +786,7 @@ TEST_GROUP(document_files)
     for (const bool strip : {false, true}) {
         job.options.strip_metadata = strip;
         t = convert(job);
-        CHECK(t.ok && t.notes.empty() && read_file(t.files[0], &data, &error));
+        CHECK(t.ok && t.notes.size() == 1 && t.notes[0].find(L"inside the result: p.jpg, p.png, p.webp") != std::wstring::npos && read_file(t.files[0], &data, &error));
         Doc d;
         DocInput input(d);
         read_html(std::string((const char*)data.data.get(), data.size), input);

@@ -128,7 +128,15 @@ static bool read_document(const Job& job, Doc* doc, std::wstring* error)
         in.image_room = std::min<uint64_t>(in.image_room, (192u << 20) + 2 * (uint64_t)data.size);
     const std::wstring folder = file_folder(job.input);
     in.stop = [&job] { return job.cancelled(); };
-    in.load = [&](const std::string& path, std::vector<uint8_t>* out) { return load_near(folder, path, in.image_room, out); };
+    std::vector<std::wstring> near_names;
+    in.load = [&](const std::string& path, std::vector<uint8_t>* out) {
+        if (!load_near(folder, path, in.image_room, out))
+            return false;
+        const std::wstring name = widen(unescape_url(path));
+        if (std::find(near_names.begin(), near_names.end(), name) == near_names.end())
+            near_names.push_back(name);
+        return true;
+    };
     if (job.from == Fmt::Docx) {
         if (!read_docx(data.data.get(), data.size, in, error))
             return false;
@@ -136,6 +144,15 @@ static bool read_document(const Job& job, Doc* doc, std::wstring* error)
         const std::string text = job.from == Fmt::Html ? decode_page(data, job.options.encoding) : decode_text(data.data.get(), data.size, job.options.encoding);
         data = Buffer();
         (job.from == Fmt::Html ? read_html : job.from == Fmt::Md ? read_markdown : read_plain)(text, in);
+    }
+    // The document chooses them, and can show them so small that nobody sees them.
+    if (!near_names.empty() && job.to != Fmt::Txt && format_info(job.to).family != Family::Sheet) {
+        std::wstring list;
+        for (size_t i = 0; i < std::min<size_t>(near_names.size(), 5); i++)
+            list += (i ? L", " : L"") + near_names[i];
+        if (near_names.size() > 5)
+            list += L" and " + std::to_wstring(near_names.size() - 5) + L" more";
+        in.note((L"Images of the folder of the document are inside the result: " + list).c_str());
     }
     if (in.too_big)
         *error = L"The document is too big: it has too much text, or millions of paragraphs, cells or pieces of text. Split it and try again";

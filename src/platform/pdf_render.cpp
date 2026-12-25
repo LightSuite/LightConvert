@@ -62,6 +62,77 @@ struct PdfNativeRenderer : IUnknown {
 static const IID kIidAsyncInfo = {0x00000036, 0, 0, {0xC0, 0, 0, 0, 0, 0, 0, 0x46}};
 static const IID kIidPdfStatics = {0x433a0b5f, 0xc007, 0x4788, {0x90, 0xf2, 0x08, 0x14, 0x3d, 0x92, 0x25, 0x99}};
 static const IID kIidPdfPage = {0x9db4b0c8, 0x5320, 0x4cfc, {0xad, 0x76, 0x49, 0x3f, 0xda, 0xd0, 0xe5, 0x94}};
+// A file that the other process opened. It does not close it.
+class HandleStream : public StreamBase {
+public:
+    explicit HandleStream(HANDLE file, uint64_t at = 0) : file_(file), at_(at) {}
+    HRESULT STDMETHODCALLTYPE Read(void* data, ULONG size, ULONG* read) override
+    {
+        OVERLAPPED o = place();
+        DWORD n = 0;
+        const HRESULT hr = ReadFile(file_, data, size, &n, &o) || GetLastError() == ERROR_HANDLE_EOF ? S_OK : HRESULT_FROM_WIN32(GetLastError());
+        at_ += n;
+        if (read)
+            *read = n;
+        return hr;
+    }
+    HRESULT STDMETHODCALLTYPE Write(const void* data, ULONG size, ULONG* written) override
+    {
+        OVERLAPPED o = place();
+        DWORD n = 0;
+        const HRESULT hr = WriteFile(file_, data, size, &n, &o) ? S_OK : HRESULT_FROM_WIN32(GetLastError());
+        at_ += n;
+        if (written)
+            *written = n;
+        return hr;
+    }
+    HRESULT STDMETHODCALLTYPE Seek(LARGE_INTEGER move, DWORD from, ULARGE_INTEGER* now) override
+    {
+        LARGE_INTEGER base{};
+        if (from == STREAM_SEEK_CUR)
+            base.QuadPart = (LONGLONG)at_;
+        else if (from == STREAM_SEEK_END && !GetFileSizeEx(file_, &base))
+            return HRESULT_FROM_WIN32(GetLastError());
+        if (base.QuadPart + move.QuadPart < 0)
+            return STG_E_INVALIDFUNCTION;
+        at_ = (uint64_t)(base.QuadPart + move.QuadPart);
+        if (now)
+            now->QuadPart = at_;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE SetSize(ULARGE_INTEGER size) override
+    {
+        FILE_END_OF_FILE_INFO end;
+        end.EndOfFile.QuadPart = (LONGLONG)size.QuadPart;
+        return SetFileInformationByHandle(file_, FileEndOfFileInfo, &end, sizeof end) ? S_OK : HRESULT_FROM_WIN32(GetLastError());
+    }
+    HRESULT STDMETHODCALLTYPE Stat(STATSTG* stat, DWORD) override
+    {
+        LARGE_INTEGER size{};
+        *stat = STATSTG();
+        stat->type = STGTY_STREAM;
+        const bool ok = GetFileSizeEx(file_, &size);
+        stat->cbSize.QuadPart = (ULONGLONG)size.QuadPart;
+        return ok ? S_OK : HRESULT_FROM_WIN32(GetLastError());
+    }
+    HRESULT STDMETHODCALLTYPE Clone(IStream** to) override
+    {
+        *to = new HandleStream(file_, at_);
+        return S_OK;
+    }
+
+private:
+    OVERLAPPED place() const
+    {
+        OVERLAPPED o{};
+        o.Offset = (DWORD)at_;
+        o.OffsetHigh = (DWORD)(at_ >> 32);
+        return o;
+    }
+    const HANDLE file_;
+    uint64_t at_;
+};
+
 static const IID kIidRandomAccessStream = {0x905a0fe1, 0xbc53, 0x11df, {0x8c, 0x49, 0x00, 0x1e, 0x4f, 0xc6, 0x86, 0xda}};
 
 // Direct2D cannot draw more than this in one direction, and the total keeps the memory of a
@@ -95,7 +166,7 @@ HRESULT wait(PdfAsyncOp* op)
 // A document with its own device. Each thread has one.
 class PdfView {
 public:
-    bool open(const Job& job, std::wstring* error);
+    bool open(HANDLE pdf, const std::wstring& password, std::wstring* error);
     bool start(std::wstring* error);
     int pages() const { return (int)count_; }
     bool draw(int index, const Options& o, Picture* out, bool* smaller, std::wstring* error);
@@ -117,11 +188,13 @@ private:
     Com<PdfNativeRenderer> renderer_;
 };
 
-bool PdfView::open(const Job& job, std::wstring* error)
+bool PdfView::open(HANDLE pdf, const std::wstring& password, std::wstring* error)
 {
-    const auto stream = system_function_as<HRESULT(WINAPI*)(const wchar_t*, DWORD, REFIID, void**)>(L"shcore.dll", "CreateRandomAccessStreamOnFile");
+    const auto stream = system_function_as<HRESULT(WINAPI*)(IStream*, int, REFIID, void**)>(L"shcore.dll", "CreateRandomAccessStreamOverStream");
+    Com<IStream> bytes;
+    *bytes.put() = new HandleStream(pdf);
     Com<IInspectable> file;
-    HRESULT hr = stream ? stream(long_path(job.input).c_str(), 0 /* read */, kIidRandomAccessStream, file.put_void()) : E_NOTIMPL;
+    HRESULT hr = stream ? stream(bytes.get(), 0, kIidRandomAccessStream, file.put_void()) : E_NOTIMPL;
     if (FAILED(hr)) {
         *error = error_text(hr);
         return false;
@@ -144,7 +217,6 @@ bool PdfView::open(const Job& job, std::wstring* error)
         *error = L"This Windows cannot open PDF files. Editions without media features need the Media Feature Pack";
         return false;
     }
-    const std::wstring& password = job.options.password;
     Com<PdfAsyncOp> op;
     if (password.empty()) {
         hr = statics->LoadFromStreamAsync(file.get(), op.put());
@@ -336,9 +408,8 @@ const wchar_t kNoMemory[] = L"There is not enough memory for these pages. Try a 
 // Pages that several threads take one by one.
 struct PdfPages {
     const Job& job;
-    HANDLE pipe;
-    std::vector<std::pair<uint32_t, std::wstring>> list; // page and where it goes
-    std::atomic<size_t> next{0};
+    HANDLE pipe, pdf;
+    SRWLOCK talking = SRWLOCK_INIT;
     std::atomic<bool> stop{false};
 
     void say(uint32_t kind, uint32_t number, uint32_t dpi = 0, const std::wstring& text = L"")
@@ -350,19 +421,34 @@ struct PdfPages {
         if (!stop.exchange(true))
             say(PdfReply::Failed, 0, 0, error);
     }
+    // Says something and gets the next page. False when there are no more.
+    bool turn(uint32_t kind, uint32_t number, uint32_t dpi, PdfTurn* next)
+    {
+        AcquireSRWLockExclusive(&talking);
+        say(kind, number, dpi);
+        const bool more = pipe_read(pipe, next, sizeof *next) && next->page != PdfTurn::kNone;
+        ReleaseSRWLockExclusive(&talking);
+        return more && !stop;
+    }
     // An exception must not leave a thread, nor leave the first one while others still work.
     void work(PdfView& view)
     {
         std::wstring error;
         try {
-            for (size_t i; !stop && (i = next++) < list.size();) {
+            PdfTurn t{};
+            for (bool more = turn(PdfReply::Free, 0, 0, &t); more;) {
                 Picture p;
                 bool smaller = false;
-                if (!view.draw((int)list[i].first, job.options, &p, &smaller, &error) || !encode_picture(p, job, list[i].second, &error)) {
+                const HANDLE file = reinterpret_cast<HANDLE>(t.file);
+                Com<IStream> to;
+                *to.put() = new HandleStream(file);
+                if (t.page >= (uint32_t)view.pages() || !view.draw((int)t.page, job.options, &p, &smaller, &error) || !encode_picture(p, job.to, job.options, to.get(), &error)) {
                     fail(error);
                     return;
                 }
-                say(PdfReply::Drawn, (uint32_t)i, smaller ? (uint32_t)std::max(p.dpi_x, 1.0) : 0);
+                to.reset();
+                CloseHandle(file);
+                more = turn(PdfReply::Drawn, t.place, smaller ? (uint32_t)std::max(p.dpi_x, 1.0) : 0, &t);
             }
         } catch (const std::exception&) {
             fail(kNoMemory);
@@ -377,7 +463,7 @@ struct PdfPages {
         std::wstring error;
         bool ready = false;
         try {
-            ready = view.open(all.job, &error) && view.start(&error);
+            ready = view.open(all.pdf, all.job.options.password, &error) && view.start(&error);
         } catch (const std::exception&) {
         }
         if (ready) // or the others go on without this one
@@ -412,7 +498,7 @@ bool draw_for_parent(HANDLE pipe)
         return false;
     if (!memcmp(ask.magic, kSvgMagic, sizeof ask.magic))
         return draw_svg_for_parent(pipe);
-    if (memcmp(ask.magic, kPdfMagic, sizeof ask.magic) || !pipe_read(pipe, &ask.to, sizeof ask - sizeof ask.magic) || ask.path > 32767 || ask.password > 65536)
+    if (memcmp(ask.magic, kPdfMagic, sizeof ask.magic) || !pipe_read(pipe, &ask.to, sizeof ask - sizeof ask.magic) || ask.password > 65536)
         return false;
     Job job;
     job.from = Fmt::Pdf;
@@ -420,19 +506,18 @@ bool draw_for_parent(HANDLE pipe)
     job.options.dpi = ask.dpi;
     job.options.max_side = ask.max_side;
     job.options.quality = ask.quality;
-    job.input.resize(ask.path);
     job.options.password.resize(ask.password);
-    if (!pipe_read(pipe, &job.input[0], ask.path * sizeof(wchar_t)) || !pipe_read(pipe, &job.options.password[0], ask.password * sizeof(wchar_t)))
+    if (!pipe_read(pipe, &job.options.password[0], ask.password * sizeof(wchar_t)))
         return false;
 
-    PdfPages all{job, pipe, {}, {}, {}};
+    PdfPages all{job, pipe, reinterpret_cast<HANDLE>(ask.file)};
     PdfFirst first;
     PdfView& view = first.view;
     std::wstring error;
     const HANDLE device = CreateThread(nullptr, 0, PdfFirst::start, &first, 0, nullptr);
     if (!device)
         return false;
-    const bool open = view.open(job, &error);
+    const bool open = view.open(all.pdf, job.options.password, &error);
     if (open)
         all.say(PdfReply::Opened, (uint32_t)view.pages()); // the parent prepares the list now
     WaitForSingleObject(device, INFINITE);
@@ -442,31 +527,19 @@ bool draw_for_parent(HANDLE pipe)
         return true;
     }
 
-    PdfList head;
-    if (!pipe_read(pipe, &head, sizeof head) || head.size > 1u << 30)
+    uint32_t count = 0;
+    if (!pipe_read(pipe, &count, sizeof count) || count > (uint32_t)view.pages())
         return false;
-    std::vector<uint32_t> data(head.size / 4 + 1);
-    if (!pipe_read(pipe, data.data(), head.size))
+    std::vector<uint32_t> list(count);
+    if (!pipe_read(pipe, list.data(), count * sizeof(uint32_t)))
         return false;
-    const char* at = reinterpret_cast<const char*>(data.data());
-    size_t left = head.size;
     double biggest = 0;
-    for (uint32_t i = 0; i < head.count; i++) {
-        uint32_t page[2];
-        if (left < sizeof page)
-            return false;
-        memcpy(page, at, sizeof page);
-        const size_t bytes = (size_t)page[1] * sizeof(wchar_t);
-        if (page[0] >= (uint32_t)view.pages() || bytes > left - sizeof page)
-            return false;
-        std::wstring path(page[1], 0);
-        memcpy(&path[0], at + sizeof page, bytes);
-        all.list.emplace_back(page[0], std::move(path));
-        at += sizeof page + bytes;
-        left -= sizeof page + bytes;
+    for (const uint32_t page : list) {
         Com<IInspectable> any;
         PdfView::Size size;
-        if (!view.measure((int)page[0], job.options, &any, &size, &error)) {
+        if (page >= (uint32_t)view.pages())
+            return false;
+        if (!view.measure((int)page, job.options, &any, &size, &error)) {
             all.fail(error);
             return true;
         }
@@ -518,12 +591,10 @@ int pdf_child()
 
 namespace {
 
-// The pages that one child draws.
+// A child, and the pages that it is drawing: places in the whole list.
 struct PdfPart {
     PdfProcess process;
-    std::vector<size_t> pages; // places in the whole list
-    std::vector<char> drawn;
-    size_t left = 0;
+    std::vector<uint32_t> drawing;
 };
 
 // Threads that draw now for the whole program.
@@ -534,8 +605,15 @@ struct Rendering {
     ~Rendering() { rendering -= count; }
 };
 
-template <class T> void add(std::string& to, const T& v) { to.append(reinterpret_cast<const char*>(&v), sizeof v); }
-void add(std::string& to, const std::wstring& v) { to.append(reinterpret_cast<const char*>(v.data()), v.size() * sizeof(wchar_t)); }
+// Closes with its owner.
+struct OwnedFile {
+    HANDLE h;
+    ~OwnedFile()
+    {
+        if (h != INVALID_HANDLE_VALUE)
+            CloseHandle(h);
+    }
+};
 
 } // namespace
 
@@ -572,24 +650,25 @@ void render_pdf(const Job& job, const std::wstring& pdf, Result* result)
         return false;
     };
 
+    const OwnedFile file{CreateFileW(long_path(pdf).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr)};
+    if (file.h == INVALID_HANDLE_VALUE) {
+        result->error = last_error_text();
+        return;
+    }
     PdfAsk ask{};
     memcpy(ask.magic, kPdfMagic, sizeof ask.magic);
     ask.to = (int)job.to;
     ask.dpi = job.options.dpi;
     ask.max_side = job.options.max_side;
     ask.quality = job.options.quality;
-    ask.path = (uint32_t)pdf.size();
     ask.password = (uint32_t)std::min<size_t>(job.options.password.size(), 65536);
-    std::string first;
-    add(first, ask);
-    add(first, pdf);
-    add(first, job.options.password.substr(0, ask.password));
     const auto begin = [&] {
         parts.emplace_back(new PdfPart);
         PdfPart& p = *parts.back();
         if (!p.process.start(&result->error))
             return false;
-        if (p.process.send(job, first.data(), first.size()))
+        ask.file = p.process.give(file.h, GENERIC_READ);
+        if (ask.file && p.process.send(job, &ask, sizeof ask) && (!ask.password || p.process.send(job, job.options.password.data(), ask.password * sizeof(wchar_t))))
             return true;
         failed(p, PdfReply{});
         return false;
@@ -605,14 +684,9 @@ void render_pdf(const Job& job, const std::wstring& pdf, Result* result)
     }
     if (!parse_pages(job.options.pages, (int)count, &pages, &result->error))
         return;
-    std::vector<std::wstring> paths;
-    const size_t digits = std::to_wstring(count).size();
-    for (const int p : pages) {
-        std::wstring path, number = std::to_wstring(p + 1);
-        number.insert(0, digits - number.size(), L'0'); // so that they are in order in a folder
-        if (!out.next(L"page " + number, &path, &result->error))
-            return;
-        paths.push_back(path);
+    if (pages.size() > (size_t)kMostPages) {
+        result->error = L"The PDF has " + std::to_wstring(pages.size()) + L" pages, and LightConvert makes up to " + std::to_wstring(kMostPages) + L" images at a time. Choose some of them in Pages";
+        return;
     }
 
     SYSTEM_INFO si;
@@ -633,21 +707,11 @@ void render_pdf(const Job& job, const std::wstring& pdf, Result* result)
         }
     }
     double biggest = 0;
-    for (size_t k = 0; k < parts.size(); k++) {
-        PdfPart& p = *parts[k];
-        std::string body, head;
-        for (size_t i = k; i < pages.size(); i += parts.size()) {
-            p.pages.push_back(i);
-            add(body, (uint32_t)pages[i]);
-            add(body, (uint32_t)paths[i].size());
-            add(body, paths[i]);
-        }
-        p.left = p.pages.size();
-        p.drawn.resize(p.left);
-        add(head, PdfList{(uint32_t)p.left, (uint32_t)body.size()});
-        if (!p.process.send(job, (head + body).data(), head.size() + body.size()))
-            return failed(p, PdfReply{});
-    }
+    std::vector<uint32_t> list{(uint32_t)pages.size()};
+    list.insert(list.end(), pages.begin(), pages.end());
+    for (const auto& p : parts)
+        if (!p->process.send(job, list.data(), list.size() * sizeof(uint32_t)))
+            return failed(*p, PdfReply{});
     for (const auto& p : parts) {
         uint32_t pixels = 0;
         if (!expect(*p, PdfReply::Measured, &pixels))
@@ -656,7 +720,7 @@ void render_pdf(const Job& job, const std::wstring& pdf, Result* result)
     }
 
     // Fewer threads when the pages are huge, or when other PDF files already use the processor.
-    const int most = std::min({4, (int)parts[0]->pages.size(), 1 + (int)(60e6 / std::max(biggest, 1.0))});
+    const int most = std::min({4, (int)(pages.size() / parts.size()), 1 + (int)(60e6 / std::max(biggest, 1.0))});
     uint32_t threads = 1;
     while ((int)threads < most && rendering < cores / 2) {
         threads++;
@@ -673,6 +737,31 @@ void render_pdf(const Job& job, const std::wstring& pdf, Result* result)
 
     // In a document that becomes images, making the PDF was the first part.
     const double from = job.from == Fmt::Pdf ? 0 : 0.75;
+    std::vector<std::wstring> paths; // of the pages that started, in order
+    const size_t digits = std::to_wstring(count).size();
+    // The next page for a thread. The file is made here: the child cannot open any.
+    const auto give_turn = [&](PdfPart& p) {
+        PdfTurn t{PdfTurn::kNone, (uint32_t)paths.size(), 0};
+        if (paths.size() < pages.size()) {
+            t.page = (uint32_t)pages[t.place];
+            std::wstring path, number = std::to_wstring(t.page + 1);
+            number.insert(0, digits - number.size(), L'0'); // so that they are in order in a folder
+            if (!out.next(L"page " + number, &path, &result->error))
+                return false;
+            const OwnedFile to{CreateFileW(long_path(path).c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr)};
+            if (to.h == INVALID_HANDLE_VALUE) {
+                result->error = last_error_text();
+                return false;
+            }
+            t.file = p.process.give(to.h, GENERIC_READ | GENERIC_WRITE);
+            paths.push_back(path);
+            p.drawing.push_back(t.place);
+        }
+        if ((t.page == PdfTurn::kNone || t.file) && p.process.send(job, &t, sizeof t))
+            return true;
+        failed(p, PdfReply{});
+        return false;
+    };
     for (size_t left = pages.size(); left;) {
         const DWORD which = WaitForMultipleObjects((DWORD)events.size(), events.data(), FALSE, 50);
         if (job.cancelled())
@@ -681,19 +770,30 @@ void render_pdf(const Job& job, const std::wstring& pdf, Result* result)
             continue;
         PdfPart& p = *parts[which];
         PdfReply r{};
-        // Each page once, and its file must be there. The child does not know the limit of the job.
-        if (!p.process.take(&r) || r.kind != PdfReply::Drawn || r.number >= p.pages.size() || p.drawn[r.number] || file_size(paths[p.pages[r.number]]) <= 0 || p.process.too_big())
+        if (!p.process.take(&r) || p.process.too_big())
             return failed(p, r);
-        p.drawn[r.number] = 1;
-        if (!reserve_output(job, (uint64_t)file_size(paths[p.pages[r.number]])))
-            return; // convert() says why
-        if (r.dpi)
-            result->note(L"Page " + std::to_wstring(pages[p.pages[r.number]] + 1) + L" is too big for this resolution, so it is at " + std::to_wstring(r.dpi) + L" dpi");
-        if (--p.left)
-            p.process.expect();
+        if (r.kind == PdfReply::Drawn) {
+            // Only a page that it was drawing, and there must be something in its file.
+            const auto place = std::find(p.drawing.begin(), p.drawing.end(), r.number);
+            const int64_t size = place == p.drawing.end() ? 0 : file_size(paths[r.number]);
+            if (size <= 0)
+                return failed(p, PdfReply{});
+            p.drawing.erase(place);
+            if (!reserve_output(job, (uint64_t)std::max<int64_t>(size, 4096))) // what it takes in the disk
+                return; // convert() says why
+            if (r.dpi)
+                result->note(L"Page " + std::to_wstring(pages[r.number] + 1) + L" is too big for this resolution, so it is at " + std::to_wstring(r.dpi) + L" dpi");
+            left--;
+            job.report(from + (1 - from) * (double)(pages.size() - left) / (double)pages.size());
+        } else if (r.kind != PdfReply::Free) {
+            return failed(p, r);
+        }
+        if (!give_turn(p))
+            return;
+        if (p.drawing.empty() && paths.size() == pages.size())
+            ResetEvent(events[which]); // nothing else is expected from this one
         else
-            ResetEvent(events[which]);
-        job.report(from + (1 - from) * (double)(pages.size() - --left) / (double)pages.size());
+            p.process.expect();
     }
     parts.clear();
     out.commit(result);

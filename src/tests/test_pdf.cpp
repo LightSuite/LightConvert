@@ -8,6 +8,7 @@
 #include "image.h"
 #include "jpeg_info.h"
 #include "pdf_pages.h"
+#include "pdf_process.h"
 #include "test_util.h"
 
 TEST_GROUP(pdf_pages)
@@ -357,6 +358,51 @@ TEST_GROUP(pdf_stop)
     r = Result();
     render_pdf(job, job.input, &r);
     CHECK(!r.ok && !r.cancelled && !r.error.empty() && r.files.empty());
+}
+
+// The process that draws has no rights: this is what makes a hostile PDF less dangerous.
+TEST_GROUP(pdf_child_box)
+{
+    PdfProcess child;
+    std::wstring error;
+    CHECK_MSG(child.start(&error), narrow(error));
+    HANDLE token = nullptr;
+    DWORD boxed = 0, integrity[16] = {}, n = 0;
+    CHECK(OpenProcessToken(child.process(), TOKEN_QUERY, &token));
+    CHECK(GetTokenInformation(token, TokenIsAppContainer, &boxed, sizeof boxed, &n) && boxed);
+    TOKEN_GROUPS none{};
+    CHECK(GetTokenInformation(token, TokenCapabilities, &none, sizeof none, &n) && !none.GroupCount);
+    CHECK(GetTokenInformation(token, TokenIntegrityLevel, integrity, sizeof integrity, &n) && *GetSidSubAuthority(((TOKEN_MANDATORY_LABEL*)integrity)->Label.Sid, 0) == SECURITY_MANDATORY_LOW_RID);
+    CloseHandle(token);
+}
+
+// A file of 1 KB can say that it has any number of pages.
+TEST_GROUP(pdf_many_pages)
+{
+    std::string pdf = "%PDF-1.4\n", table = "xref\n0 8\n0000000000 65535 f \n";
+    for (int i = 1; i < 8; i++) {
+        char row[32];
+        snprintf(row, sizeof row, "%010d 00000 n \n", (int)pdf.size());
+        table += row;
+        std::string kids;
+        for (int k = 0; k < 10; k++)
+            kids += std::to_string(i + 1) + " 0 R ";
+        pdf += std::to_string(i) + " 0 obj" + (i == 1 ? "<</Type/Catalog/Pages 2 0 R>>" : i == 7 ? "<</Type/Page/MediaBox[0 0 9 9]>>" : "<</Type/Pages/Kids[" + kids + "]/Count " + std::to_string((int)std::pow(10, 7 - i)) + ">>") + "endobj\n";
+    }
+    const size_t at = pdf.size();
+    Job job;
+    job.output_dir = test_folder();
+    job.input = job.output_dir + L"\\many.pdf";
+    job.from = Fmt::Pdf;
+    job.to = Fmt::Png;
+    write_file(job.input, pdf + table + "trailer<</Size 8/Root 1 0 R>>\nstartxref\n" + std::to_string(at) + "\n%%EOF\n");
+    Result r;
+    render_pdf(job, job.input, &r);
+    CHECK_MSG(!r.ok && r.error.find(L"100000 pages") != std::wstring::npos, narrow(r.error));
+    job.options.pages = L"99998-100000";
+    r = Result();
+    render_pdf(job, job.input, &r);
+    CHECK_MSG(r.ok && r.files.size() == 3, narrow(r.error));
 }
 
 TEST_GROUP(pdf_to_images)

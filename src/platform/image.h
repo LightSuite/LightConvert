@@ -82,7 +82,7 @@ private:
 };
 extern const wchar_t kCutPicture[];
 
-// More pages than any real TIFF: the longest scans of books have some 2000.
+// Images in a file, or from one: the longest scans of books have some 2000 pages.
 static const int kMostPages = 10000;
 bool too_many_pages(int count, std::wstring* error);
 
@@ -103,6 +103,42 @@ public:
 private:
     const uint64_t bytes_;
     const bool encoder_;
+};
+
+// What every stream made here has in common. One that is read does not need more than Read, Seek
+// and Stat.
+class StreamBase : public IStream {
+public:
+    virtual ~StreamBase() = default;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override
+    {
+        if (id != __uuidof(IUnknown) && id != __uuidof(ISequentialStream) && id != __uuidof(IStream)) {
+            *out = nullptr;
+            return E_NOINTERFACE;
+        }
+        *out = this;
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&refs_); }
+    ULONG STDMETHODCALLTYPE Release() override
+    {
+        const LONG n = InterlockedDecrement(&refs_);
+        if (!n)
+            delete this;
+        return (ULONG)n;
+    }
+    HRESULT STDMETHODCALLTYPE Write(const void*, ULONG, ULONG*) override { return STG_E_ACCESSDENIED; }
+    HRESULT STDMETHODCALLTYPE SetSize(ULARGE_INTEGER) override { return STG_E_ACCESSDENIED; }
+    HRESULT STDMETHODCALLTYPE CopyTo(IStream*, ULARGE_INTEGER, ULARGE_INTEGER*, ULARGE_INTEGER*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Commit(DWORD) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE Revert() override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE LockRegion(ULARGE_INTEGER, ULARGE_INTEGER, DWORD) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE UnlockRegion(ULARGE_INTEGER, ULARGE_INTEGER, DWORD) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Clone(IStream**) override { return E_NOTIMPL; }
+
+private:
+    LONG refs_ = 1;
 };
 
 // Same picture in another pixel format.

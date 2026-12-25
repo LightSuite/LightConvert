@@ -12,6 +12,23 @@ static void close(HANDLE h)
         CloseHandle(h);
 }
 
+// Together, all of them use at most a quarter of the memory of the computer.
+static HANDLE all_children()
+{
+    static const HANDLE all = [] {
+        MEMORYSTATUSEX m;
+        m.dwLength = sizeof m;
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limit{};
+        limit.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_JOB_MEMORY;
+        const HANDLE job = CreateJobObjectW(nullptr, nullptr);
+        if (GlobalMemoryStatusEx(&m))
+            limit.JobMemoryLimit = (SIZE_T)std::max<uint64_t>(m.ullTotalPhys / 4, (uint64_t)kPdfMostGigabytes << 30);
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limit, sizeof limit);
+        return job;
+    }();
+    return all;
+}
+
 bool PdfProcess::start(std::wstring* error, int seconds)
 {
     // The job ends the child when its last handle closes, so also when this program is killed.
@@ -27,8 +44,10 @@ bool PdfProcess::start(std::wstring* error, int seconds)
         limit.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_TIME;
         limit.BasicLimitInformation.PerProcessUserTimeLimit.QuadPart = seconds * 10000000ll;
     }
+    JOBOBJECT_BASIC_UI_RESTRICTIONS alone{JOB_OBJECT_UILIMIT_ALL}; // nor windows, clipboard or settings of others
     JOBOBJECT_ASSOCIATE_COMPLETION_PORT tell{nullptr, port_};
     bool ok = job_ && port_ && event_ && SetInformationJobObject(job_, JobObjectExtendedLimitInformation, &limit, sizeof limit) &&
+              SetInformationJobObject(job_, JobObjectBasicUIRestrictions, &alone, sizeof alone) &&
               SetInformationJobObject(job_, JobObjectAssociateCompletionPortInformation, &tell, sizeof tell);
 
     // Only a pipe with a name can wait and be stopped at the same time. Nobody can connect to
@@ -44,25 +63,54 @@ bool PdfProcess::start(std::wstring* error, int seconds)
     HANDLE end = pipe_ == INVALID_HANDLE_VALUE ? pipe_ : CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, &inherit, OPEN_EXISTING, 0, nullptr);
     ok = ok && end != INVALID_HANDLE_VALUE;
 
-    // It is born inside the job, and gets the end of the pipe and no other handle.
+    // A container of its own, like the ones of the apps of Microsoft Store: with a name that nobody
+    // else has and without any permission, no file of the user nor the network is for it.
+    struct {
+        SID sid;
+        DWORD more[SECURITY_APP_PACKAGE_RID_COUNT - 1];
+    } name_of_box{};
+    name_of_box.sid.Revision = SID_REVISION;
+    name_of_box.sid.SubAuthorityCount = SECURITY_APP_PACKAGE_RID_COUNT;
+    name_of_box.sid.IdentifierAuthority = SECURITY_APP_PACKAGE_AUTHORITY;
+    name_of_box.sid.SubAuthority[0] = SECURITY_APP_PACKAGE_BASE_RID;
+    uint64_t mix = (uint64_t)now.QuadPart ^ (uint64_t)GetCurrentProcessId() << 32 ^ (uint64_t)made << 20;
+    for (DWORD& part : name_of_box.more)
+        part = (DWORD)((mix = (mix ^ mix >> 29) * 0x9E3779B97F4A7C15) >> 32);
+    SECURITY_CAPABILITIES box{&name_of_box.sid, nullptr, 0, 0};
+    // Asking CreateProcess for it needs a profile, that leaves a folder and keys of the registry.
+    const auto make_box = system_function_as<BOOL(WINAPI*)(HANDLE, SECURITY_CAPABILITIES*, HANDLE*)>(L"kernelbase.dll", "CreateAppContainerToken");
+    HANDLE token = nullptr;
+    if (make_box)
+        make_box(nullptr, &box, &token);
+    // Always: strict handles, no DLL that others put in every program, only what Microsoft signs,
+    // and only fonts of Windows. Forbidding code that is made while it runs would make drawing take
+    // five times longer.
+    DWORD64 policy[2] = {1ull << 24 | 1ull << 32 | 1ull << 44 | 1ull << 48 | 1ull << 56 | 1ull << 60, 0};
+
+    // It is born inside the jobs, and gets the end of the pipe and no other handle.
     std::wstring exe(32768, 0);
     wchar_t line[64] = L"LightConvert ";
     lstrcatW(line, kPdfChild);
-    alignas(16) char list[256];
+    alignas(16) char list[512];
     SIZE_T room = sizeof list;
     STARTUPINFOEXW s{};
     s.StartupInfo.cb = sizeof s;
     s.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_FORCEOFFFEEDBACK;
     s.StartupInfo.hStdInput = end;
     s.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(list);
-    const DWORD_PTR in_job = 0x2000D; // PROC_THREAD_ATTRIBUTE_JOB_LIST, that MinGW does not have
+    // MinGW does not have all of these.
+    const DWORD_PTR in_job = 0x2000D, policies = 0x20007; // PROC_THREAD_ATTRIBUTE_JOB_LIST and _MITIGATION_POLICY
+    HANDLE jobs[2] = {all_children(), job_};
     const DWORD n = GetModuleFileNameW(nullptr, &exe[0], (DWORD)exe.size());
     ok = ok && n && n < exe.size();
-    if (ok && InitializeProcThreadAttributeList(s.lpAttributeList, 2, 0, &room)) {
+    if (ok && InitializeProcThreadAttributeList(s.lpAttributeList, 3, 0, &room)) {
         PROCESS_INFORMATION p{};
         ok = UpdateProcThreadAttribute(s.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &end, sizeof end, nullptr, nullptr) &&
-             UpdateProcThreadAttribute(s.lpAttributeList, 0, in_job, &job_, sizeof job_, nullptr, nullptr) &&
-             CreateProcessW(exe.c_str(), line, nullptr, nullptr, TRUE, EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW, nullptr, nullptr, &s.StartupInfo, &p);
+             UpdateProcThreadAttribute(s.lpAttributeList, 0, in_job, jobs, sizeof jobs, nullptr, nullptr) &&
+             UpdateProcThreadAttribute(s.lpAttributeList, 0, policies, policy, sizeof policy, nullptr, nullptr) &&
+             // A Windows that does not accept the container still has all the other limits.
+             ((token && CreateProcessAsUserW(token, exe.c_str(), line, nullptr, nullptr, TRUE, EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW, nullptr, nullptr, &s.StartupInfo, &p)) ||
+              CreateProcessW(exe.c_str(), line, nullptr, nullptr, TRUE, EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW, nullptr, nullptr, &s.StartupInfo, &p));
         const DWORD e = GetLastError();
         DeleteProcThreadAttributeList(s.lpAttributeList);
         close(p.hThread);
@@ -73,14 +121,15 @@ bool PdfProcess::start(std::wstring* error, int seconds)
     }
     if (!ok)
         *error = L"Windows did not let LightConvert start the process that draws this file. If LightConvert.exe was moved, open it again. " + last_error_text();
+    close(token);
     close(end); // now the pipe breaks when the child ends
     return ok;
 }
 
-HANDLE PdfProcess::give(HANDLE h) const
+uint64_t PdfProcess::give(HANDLE h, DWORD access) const
 {
     HANDLE there = nullptr;
-    return DuplicateHandle(GetCurrentProcess(), h, process_, &there, FILE_MAP_READ | FILE_MAP_WRITE, FALSE, 0) ? there : nullptr;
+    return DuplicateHandle(GetCurrentProcess(), h, process_, &there, access, FALSE, 0) ? reinterpret_cast<uint64_t>(there) : 0;
 }
 
 PdfProcess::~PdfProcess()
