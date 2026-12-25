@@ -169,7 +169,7 @@ HRESULT MediaReader::read(DWORD stream, DWORD* flags, LONGLONG* time, Com<IMFSam
     HRESULT hr = reader_->ReadSample(stream, 0, nullptr, nullptr, nullptr, nullptr);
     if (FAILED(hr))
         return hr;
-    // Without an answer for 20 seconds in which nothing of the file was read either, there will
+    // Without an answer for 15 seconds in which nothing of the file was read either, there will
     // never be one. The slices count, not the clock: the computer may sleep in the middle.
     const int slice = 50, second = 16; // each slice ends up near 62 ms
     QWORD at = 0;
@@ -179,7 +179,7 @@ HRESULT MediaReader::read(DWORD stream, DWORD* flags, LONGLONG* time, Com<IMFSam
             at = now;
             quiet = 0;
         }
-        lost_ = job_->cancelled() || quiet >= 20 * second;
+        lost_ = job_->cancelled() || quiet >= 15 * second;
         if (lost_)
             return job_->cancelled() ? E_ABORT : kNoAnswer;
     }
