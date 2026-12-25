@@ -206,7 +206,7 @@ void save_table(const Job& job, Table& table, Result* result)
             OutputFile file;
             Result one;
             const std::wstring suffix = sheets.size() > 1 ? widen(names.add(narrow(name_for_file(sheets[i].name)))) : L"";
-            if (!set.next(suffix, &path, &result->error) || !file.open(file_folder(path), file_stem(path), format_info(job.to).ext, &result->error))
+            if (!set.next(suffix, &path, &result->error) || !file.open(file_folder(path), file_stem(path), format_info(job.to).ext, &result->error, true, &job))
                 return;
             const ByteSink out = [&file](const uint8_t* d, size_t n) { return file.write(d, n); };
             bool ok;

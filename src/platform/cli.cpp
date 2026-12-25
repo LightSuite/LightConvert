@@ -86,6 +86,10 @@ int run_cli(const std::vector<std::wstring>& args)
     bool timing = false;
     for (size_t i = 0; i < args.size(); i++) {
         const std::wstring& a = args[i];
+        if (a == L"--") { // the rest are files, whatever their names are
+            files.insert(files.end(), args.begin() + (ptrdiff_t)i + 1, args.end());
+            break;
+        }
         if (a.compare(0, 2, L"--") != 0) {
             files.push_back(a);
             continue;

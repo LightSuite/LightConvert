@@ -10,6 +10,7 @@
 #include "routes.h"
 
 static const uint64_t kAutomaticLimit = 25u << 20;
+static const uint64_t kAutomaticResult = 512u << 20;
 static const size_t kMostFiles = 5000;
 
 bool same_options(const Options& a, const Options& b)
@@ -95,7 +96,10 @@ static void CALLBACK run_task(PTP_CALLBACK_INSTANCE instance, void* context)
     const std::unique_ptr<TaskCall> call(static_cast<TaskCall*>(context));
     {
         const ComThread com;
-        call->work();
+        try {
+            call->work();
+        } catch (const std::exception&) { // there is no memory, and the rest can go on
+        }
         call->work = nullptr;
     }
     --*call->count;
@@ -193,8 +197,7 @@ void App::add_paths(std::vector<std::wstring> paths)
     if (paths.empty())
         return;
     adding_++;
-    const int thumb = MulDiv(40, (int)GetDpiForWindow(window_), 96);
-    task([this, paths, thumb] {
+    task([this, paths] {
         std::vector<std::wstring> files;
         for (const std::wstring& p : paths) {
             std::wstring full(32768, 0);
@@ -213,7 +216,7 @@ void App::add_paths(std::vector<std::wstring> paths)
             s.size = (uint64_t)std::max<int64_t>(0, file_size(s.path));
             found.push_back(std::move(s));
             if (found.size() == 100 || i + 1 == files.size()) {
-                post([this, found, thumb] {
+                post([this, found] {
                     const bool first = sources_.empty();
                     uint32_t added = 0;
                     for (Source s : found) {
@@ -223,19 +226,12 @@ void App::add_paths(std::vector<std::wstring> paths)
                         if (known)
                             continue;
                         const uint32_t id = s.id = next_id_++;
-                        const std::wstring path = s.path;
-                        const Fmt format = s.format;
+                        if (format_info(s.format).family == Family::Image && s.format != Fmt::Svg)
+                            thumbs_.push_back(id);
                         sources_.push_back(std::move(s));
                         added = added ? added : id;
-                        if (format_info(format).family == Family::Image && format != Fmt::Svg)
-                            task([this, id, path, format, thumb] {
-                                const std::shared_ptr<Preview> p = make_preview(path, format, thumb, thumb, L"", &closing_);
-                                post([this, id, p] {
-                                    if (Source* s = source(id))
-                                        s->thumb = p;
-                                });
-                            });
                     }
+                    next_thumbs();
                     if (!added)
                         return;
                     if (first)
@@ -251,6 +247,33 @@ void App::add_paths(std::vector<std::wstring> paths)
             too_many_ = too_many_ || too_many;
         });
     });
+}
+
+// A few at a time, because each one has to decode its picture. The ones that the user removes
+// while they wait are not made.
+void App::next_thumbs()
+{
+    const int size = MulDiv(40, (int)GetDpiForWindow(window_), 96);
+    size_t used = 0;
+    for (; used < thumbs_.size() && thumbs_running_ < 6; used++) {
+        const uint32_t id = thumbs_[used];
+        const Source* s = source(id);
+        if (!s)
+            continue;
+        const std::wstring path = s->path;
+        const Fmt format = s->format;
+        thumbs_running_++;
+        task([this, id, path, format, size] {
+            const std::shared_ptr<Preview> p = make_preview(path, format, size, size, L"", &closing_);
+            post([this, id, p] {
+                thumbs_running_--;
+                if (Source* s = source(id))
+                    s->thumb = p;
+                next_thumbs();
+            });
+        });
+    }
+    thumbs_.erase(thumbs_.begin(), thumbs_.begin() + (ptrdiff_t)used);
 }
 
 void App::choose_files()
@@ -411,6 +434,7 @@ void App::start(Source& s, Card& c)
     job.from = s.format;
     job.to = c.to;
     job.options = c.used = c.options;
+    job.most_output = c.automatic ? kAutomaticResult : 0;
     const std::wstring folder = c.folder;
     const uint32_t source_id = s.id, card_id = c.id, run = c.run = next_id_++;
     // What the user asked for goes before the suggestions.
@@ -443,6 +467,10 @@ void App::finished(uint32_t source_id, uint32_t card_id, Result result, uint64_t
     Source* s = source(source_id);
     Card* c = card(source_id, card_id);
     c->ticket.reset();
+    if (result.too_big) { // it waits for the user, like the ones of a big file
+        stop(*c);
+        return;
+    }
     c->size = size;
     c->state = result.ok ? Card::Done : Card::Failed;
     c->result = std::move(result);

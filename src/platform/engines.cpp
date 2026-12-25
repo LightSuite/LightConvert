@@ -23,10 +23,25 @@ static Result run(const Job& job)
     return fail(std::wstring(L"There is no conversion from ") + format_info(job.from).name + L" to " + format_info(job.to).name);
 }
 
-Result convert(const Job& job)
+// Texts of a file can end in an error or a note, and from there in a terminal, that obeys some
+// characters. Others change the order of what is read.
+static std::wstring clean(std::wstring s)
 {
-    if (job.cancelled())
+    for (wchar_t& c : s)
+        if (c < 32 || (c >= 0x7F && c < 0xA0) || c == 0x61C || (c >= 0x200B && c < 0x2010) || (c >= 0x2028 && c < 0x202F) || (c >= 0x2060 && c < 0x2070) || c == 0xFEFF)
+            c = L' ';
+    if (s.size() > 500)
+        s = s.substr(0, s[499] >= 0xD800 && s[499] < 0xDC00 ? 499 : 500) + L"\x2026";
+    return s;
+}
+
+Result convert(const Job& asked)
+{
+    if (asked.cancelled())
         return stopped();
+    OutputCount output;
+    Job job = asked;
+    job.output = &output;
     Result r;
     try {
         r = run(job);
@@ -37,6 +52,15 @@ Result convert(const Job& job)
     }
     if (!r.ok && job.cancelled())
         return stopped();
+    if (!r.ok && output.refused == OutputCount::DiskFull)
+        r.error = L"The disk is almost full, so the conversion stopped. Free some space or choose another folder";
+    if (!r.ok && output.refused == OutputCount::TooBig) {
+        r.too_big = true;
+        r.error = L"The result is bigger than " + std::to_wstring(job.most_output >> 20) + L" MB";
+    }
+    r.error = clean(r.error);
+    for (std::wstring& n : r.notes)
+        n = clean(n);
     if (r.ok)
         copy_internet_mark(job.input, r.files);
     else if (r.error.empty())

@@ -55,6 +55,10 @@ private:
     uint64_t size_ = 0, at_ = 0;
 };
 
+// Asks to write more bytes, for all the files of a conversion together: a file of a few KB can ask
+// for terabytes. When it says no, the engine stops, and convert() says why.
+bool reserve_output(const Job& job, uint64_t bytes);
+
 // A new file. It has a temporary name until commit(), which gives it the first free name:
 // "photo.png", "photo (1).png"... Nothing that exists is ever replaced, and a file that is not
 // committed disappears.
@@ -65,8 +69,9 @@ public:
     OutputFile(const OutputFile&) = delete;
     OutputFile& operator=(const OutputFile&) = delete;
 
-    // keep_open is false when another library writes to temp_path().
-    bool open(const std::wstring& folder, const std::wstring& stem, const std::wstring& ext, std::wstring* error, bool keep_open = true);
+    // keep_open is false when another library writes to temp_path(). With a job, what is written
+    // counts for its limit; the other library has to call reserve_output().
+    bool open(const std::wstring& folder, const std::wstring& stem, const std::wstring& ext, std::wstring* error, bool keep_open = true, const Job* job = nullptr);
     bool open(const Job& job, std::wstring* error, bool keep_open = true); // named after the input
     const std::wstring& temp_path() const { return temp_; }
 
@@ -79,6 +84,7 @@ private:
     bool flush();
     bool keep(bool yes);
     HANDLE h_ = INVALID_HANDLE_VALUE;
+    const Job* job_ = nullptr;
     std::wstring folder_, stem_, ext_, temp_;
     std::unique_ptr<uint8_t[]> buf_;
     size_t used_ = 0;
