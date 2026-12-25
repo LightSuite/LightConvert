@@ -37,5 +37,6 @@ struct Mp3Gaps {
     int frame = 0;               // samples in each frame; 0 when the file does not say anything
     int before = 0, after = 0;   // samples to throw away
     int64_t samples = 0;         // of the original sound
+    bool joined = false;         // more files follow the first one, and samples is a guess
 };
 Mp3Gaps read_mp3_gaps(const ReadAt& read, uint64_t size);

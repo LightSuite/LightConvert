@@ -37,6 +37,21 @@ Resampler::Resampler(int from, int to, int channels) : channels_(channels), hist
     const double ratio = std::min(1.0, (double)to / from);
     const int half = std::min(4096, (int)std::ceil(32 / ratio));
     taps_ = half * 2;
+    // Strange rates would need a table of hundreds of MB. The closest ones that are in proportion
+    // differ in less than a millisecond after a day.
+    const int most = (8 << 20) / taps_;
+    if (up_ > most) {
+        double best = 1;
+        const double want = (double)from / to;
+        for (int up = most; up > most / 2; up--) {
+            const double down = std::round(want * up), wrong = std::fabs(down / up / want - 1);
+            if (wrong < best && down >= 1) {
+                best = wrong;
+                up_ = up;
+                down_ = (int)down;
+            }
+        }
+    }
     const double cut = ratio * 0.945, beta = 9.0;
     table_.resize((size_t)up_ * taps_);
     for (int p = 0; p < up_; p++) {
@@ -159,7 +174,10 @@ void mix_channels(const float* in, size_t frames, int from, uint32_t mask, int t
         case 3: break;
         case 6: l = 1; break; // front left and right of center
         case 7: r = 1; break;
-        case 8: l = r = 0.5f; break; // back center
+        case 8: // back center, and the ones over the middle
+        case 11:
+        case 13:
+        case 16: l = r = 0.5f; break;
         default:
             if (bit < 32) {
                 const bool left = bit == 4 || bit == 9 || bit == 12 || bit == 15;

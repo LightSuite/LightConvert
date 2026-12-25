@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "files.h"
+#include "media_facts.h"
 #include "mp4_edits.h"
 #include "song_tags.h"
 
@@ -51,8 +52,9 @@ struct MfSession {
 
 // Text for the user, also for the errors of Media Foundation.
 std::wstring media_error(HRESULT hr);
-// What is missing to read a kind of sound or picture.
-std::wstring codec_error(const GUID& subtype, HRESULT hr);
+std::wstring writer_error(HRESULT hr); // of the encoders
+// What is missing to read a kind of sound or picture of a file.
+std::wstring codec_error(Fmt from, const GUID& subtype, HRESULT hr);
 
 Com<IMFMediaType> new_type(const GUID& major, const GUID& subtype);
 inline UINT32 get_u32(IMFAttributes* a, REFGUID key, UINT32 none = 0)
@@ -70,10 +72,31 @@ inline void get_pair(IMFAttributes* a, REFGUID key, UINT32* x, UINT32* y)
 }
 inline void set_pair(IMFAttributes* a, REFGUID key, UINT32 x, UINT32 y) { a->SetUINT64(key, (UINT64)x << 32 | y); }
 
-// Opens a file. The extension of its real format is what Windows sees, whatever its name says.
-HRESULT open_reader(const std::wstring& path, Fmt format, bool video, Com<IMFSourceReader>* out);
-double reader_seconds(IMFSourceReader* r); // length; 0 when it does not say
-bool reader_seek(IMFSourceReader* r, double seconds);
+// Reads the samples of a file. With a damaged one Windows may never answer, so it answers in
+// its own thread, and here the user can stop and the wait has an end.
+class MediaReader {
+public:
+    MediaReader();
+    ~MediaReader();
+    HRESULT open(const Job& job, bool video);
+    // E_ABORT when the user stops. After that, or without an answer, only opening again works.
+    HRESULT read(DWORD stream, DWORD* flags, LONGLONG* time, Com<IMFSample>* s);
+    double seconds() const; // length; 0 when it does not say
+    bool seek(double seconds);
+    IMFSourceReader* operator->() const { return reader_.get(); }
+
+private:
+    const Job* job_ = nullptr;
+    Com<IMFSourceReader> reader_;
+    Com<IMFByteStream> file_;
+    Com<class ReadAnswer> answer_;
+    int64_t start_ = 0; // the times of the file begin here
+    bool lost_ = false;
+};
+static const HRESULT kNoAnswer = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+
+MediaFacts facts_of(const Job& job);
+static const wchar_t kCutNote[] = L"The file is incomplete: its end is missing";
 
 // What MP4 and MOV files say about the start of each track, that Windows does not apply.
 Mp4Edits edits_of(const Job& job);
@@ -91,9 +114,11 @@ public:
     uint32_t mask = 0;      // speakers; 0 for the usual ones
     int bits = 16;          // worth keeping: 16 or 24
     double seconds = 0;     // 0 when it is not known
+    bool guess = false;     // seconds can be far from the truth
     std::wstring error;     // set when it fails
-    std::wstring note;
-    Tags tags;              // only when reading them was free
+    Result lost;            // only its notes
+    Tags tags;              // only of the formats that LightConvert reads by itself
+    bool has_tags = false;  // it was one of those
 
     // The next block, and the position of its first frame. False at the end or on errors.
     virtual bool next(std::vector<float>* block, int64_t* at) = 0;
@@ -108,15 +133,17 @@ std::unique_ptr<AudioSource> open_audio(const Job& job, std::wstring* error, boo
 // From a source to the rate, channels and times of the output.
 class AudioTrack {
 public:
-    AudioTrack(std::unique_ptr<AudioSource> source, int rate, int channels, double start, double end);
+    // With the times that the job asks for.
+    AudioTrack(const Job& job, std::unique_ptr<AudioSource> source, int rate, int channels);
     ~AudioTrack();
-    bool read(std::vector<float>* block); // false at the end or on errors
+    bool read(std::vector<float>* block); // false at the end, on errors, or when the user stops
     const std::wstring& error() const { return source_->error; }
     AudioSource& source() const { return *source_; }
     int rate() const { return rate_; }
     int channels() const { return channels_; }
 
 private:
+    const Job& job_;
     std::unique_ptr<AudioSource> source_;
     std::unique_ptr<class Resampler> resampler_;
     int rate_, channels_;
@@ -138,7 +165,7 @@ bool plan_audio(Fmt to, const AudioSource& in, const Options& o, AudioPlan* out,
 class MediaWriter {
 public:
     ~MediaWriter();
-    HRESULT open(const std::wstring& path, REFGUID container, bool hardware);
+    HRESULT open(const std::wstring& path, REFGUID container, bool only_sound, bool hardware = false);
     HRESULT add_audio(const AudioPlan& plan);
     HRESULT write_audio(const std::vector<float>& block);
     HRESULT write(DWORD stream, IMFSample* s) { return writer_->WriteSample(stream, s); }
@@ -156,7 +183,7 @@ private:
     int64_t audio_frames_ = 0;
     int audio_rate_ = 0, audio_channels_ = 0, audio_bits_ = 16;
     // The MP3 and WMA encoders of Windows lose the end of the sound when it is not whole frames.
-    bool flac_ = false;
+    bool flac_ = false, only_sound_ = false;
     size_t unit_ = 1, spare_ = 0;
     int64_t mp3_samples_ = 0; // without the silence of the end
     std::wstring path_;
@@ -168,7 +195,8 @@ private:
 // Writes over a part of a closed file, or after its end.
 bool overwrite(const std::wstring& path, uint64_t at, const void* data, size_t size);
 
-Tags read_tags(const Job& job);
+// They cannot be read when the path is too long for Windows, and a note says it.
+Tags read_tags(const Job& job, Result* r);
 bool write_tags(const std::wstring& path, Fmt format, const Tags& tags);
 
 // ---- Engines ----

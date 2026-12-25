@@ -49,7 +49,7 @@ Result video_to_gif(const Job& job)
         last = f.time + f.duration;
         if (!picker.take(&f))
             continue;
-        if (!shape.to_bgra(FramePixels(f, video), video, pixels.data(), shape.width * 4))
+        if (!shape.to_bgra(FramePixels(f), pixels.data(), shape.width * 4))
             return fail(L"The video could not be decoded");
         good = gif.add(pixels.data(), shape.width * 4, hundredths(f.time));
         if (seconds > 0)
@@ -67,12 +67,12 @@ Result video_to_gif(const Job& job)
 // ---- One picture ----
 
 // How interesting a picture is: black and flat ones have nearly nothing.
-static double interest(const FramePixels& p, const VideoSource& v)
+static double interest(const FramePixels& p)
 {
     double sum = 0, squares = 0;
     int n = 0;
-    for (int y = 0; p.y && y < v.height; y += 8)
-        for (int x = 0; x < v.width; x += 8, n++) {
+    for (int y = 0; p.y && y < p.height; y += 8)
+        for (int x = 0; x < p.width; x += 8, n++) {
             const double l = p.y[(ptrdiff_t)y * p.stride + x];
             sum += l;
             squares += l * l;
@@ -104,7 +104,7 @@ Result video_to_picture(const Job& job)
                 return fail(error);
             break;
         }
-        const double i = interest(FramePixels(f, *v), *v);
+        const double i = interest(FramePixels(f));
         if (i > most) {
             most = i;
             best = std::move(v);
@@ -125,7 +125,7 @@ Result video_to_picture(const Job& job)
     b.width = shape.width;
     b.height = shape.height;
     b.pixels.allocate((size_t)b.stride() * b.height);
-    if (!shape.to_bgra(FramePixels(frame, *best), *best, b.pixels.data.get(), b.stride()))
+    if (!shape.to_bgra(FramePixels(frame), b.pixels.data.get(), b.stride()))
         return fail(L"The video could not be decoded");
     Picture p;
     p.pixels = from_bitmap(b);
@@ -220,7 +220,7 @@ Result gif_to_video(const Job& job)
     PlaneScaler scaler;
     FramePicker picker(o.fps && o.fps < fps ? o.fps : 0);
     const uint8_t back = o.black_background ? 0 : 255;
-    int64_t time = 0;
+    int64_t time = 0, last = 0;
     UINT old_dispose = 0;
     RECT old = {};
     bool see_through = false;
@@ -261,7 +261,10 @@ Result gif_to_video(const Job& job)
         at.time = std::max<int64_t>(0, time - start) * (kSecond / 100);
         at.duration = (std::min(end, time + (int64_t)delays[i]) - std::max(time, start)) * (kSecond / 100);
         time += delays[i];
-        if (at.duration <= 0 || !picker.take(&at))
+        if (at.duration <= 0)
+            continue;
+        last = at.time + at.duration;
+        if (!picker.take(&at))
             continue;
         for (size_t p = 0; p < bytes; p += 4) {
             const bool clear = !canvas[p + 3];
@@ -290,11 +293,11 @@ Result gif_to_video(const Job& job)
         job.report(std::min(1.0, (double)at.time / kSecond / seconds));
     }
     if (SUCCEEDED(hr))
-        hr = writer.finish(0);
+        hr = writer.finish(last);
     if (job.cancelled())
         return stopped();
     if (FAILED(hr)) {
-        r.error = media_error(hr);
+        r.error = writer_error(hr);
         return r;
     }
     if (see_through)
