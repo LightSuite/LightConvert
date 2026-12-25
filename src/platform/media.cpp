@@ -31,8 +31,12 @@ static Result convert_media(const Job& job)
 static Result run(const Job& job)
 {
     Result r = convert_media(job);
-    if (r.ok && facts_of(job).cut)
-        r.note(kCutNote);
+    if (!r.cancelled && !job.cancelled() && facts_of(job).cut) {
+        if (r.ok)
+            r.note(kCutNote);
+        else
+            r.error = std::wstring(kCutNote) + L". " + r.error;
+    }
     if (r.ok && edits_of(job).parts)
         r.note(L"The file has cuts made with an editor, and Windows does not apply them. The result can have parts that the original does not show");
     return r;

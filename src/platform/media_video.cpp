@@ -408,8 +408,8 @@ HRESULT VideoWriter::flush(int64_t until, bool keep)
     for (bool parts = held_.get() != nullptr; parts;) {
         // When a picture lasts long, Windows makes the sound wait for the next one, nearly a
         // second for each second. It goes several times then.
-        parts = until - held_time_ > kSecond * 3 / 2 && audio_ && !sound_done_;
-        const int64_t lasts = parts ? kSecond : std::max<int64_t>(1, until - held_time_);
+        parts = until - held_time_ > kSecond / 2 && audio_ && !sound_done_;
+        const int64_t lasts = parts ? kSecond / 4 : std::max<int64_t>(1, until - held_time_);
         HRESULT hr = sound_until(held_time_ + kSecond / 2);
         if (FAILED(hr))
             return hr;
