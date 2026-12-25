@@ -23,13 +23,15 @@ A converter opens files from anywhere, so every file is treated as hostile.
 - **No network.** LightConvert makes no connections. What a document links to is not downloaded or opened.
 - **No administrator rights.** It runs, and installs, as the current user.
 - **System DLLs only from the Windows folder.** A DLL next to the exe or to your files is not loaded.
-- **Own parsers with limits.** ZIP, TAR, gzip, the container of 7Z, and the text and office formats are read by code of this project that checks each length and count before using it, and limits how much a file can expand. The tests include cut and altered files.
+- **Own parsers with limits.** ZIP, TAR, gzip, the container of 7Z, the text of PDF, and the text and office formats are read by code of this project that checks each length and count before using it, and limits how much a file can expand. The tests include cut and altered files.
 - **Your files are not replaced.** A result is written with a temporary name and then gets the first free one. A conversion that fails or stops deletes it.
 
 ### Documents
 
 - A document can ask for images that are next to it. Only the ones in its own folder or below are read, never through a link to another place, and a note says which ones are inside the result.
 - Links that run something (`javascript:`, `file:` and others) are removed.
+- To take the text of a PDF, LightConvert reads it with its own code and runs nothing that is inside: no scripts, actions or attached files. A page that would need too much work or memory is cut, and a note says so.
+- The password of a PDF is only used for that conversion and is not saved. If the author does not allow to copy the text, LightConvert respects it.
 
 ### Archives
 

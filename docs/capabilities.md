@@ -50,6 +50,8 @@ says what is missing.
 | PDF to image (`Windows.Data.Pdf`) | works, also with a software target |
 | Microsoft Print to PDF without a dialog | not reliable (`0x80070003`), so the app writes PDF itself |
 | Font subsets (`fontsub.dll`) | works |
+| Text and tables of a PDF | Windows has nothing for it, so the app reads the PDF itself, with the ciphers of `bcrypt.dll` |
+| JPEG 2000 and JBIG2 pictures inside a PDF | no, a note says that they were left out |
 
 ## Archives (`tar.exe`)
 

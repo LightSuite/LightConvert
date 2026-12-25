@@ -696,10 +696,11 @@ int App::options_view(Ui& ui, const RECT& r, uint32_t id, Fmt from, Fmt to, Opti
         numbers("dpi", L"Resolution", {72, 96, 150, 200, 300, 400, 600}, L"", L" dpi", &Options::dpi);
         if (to == Fmt::Jpg)
             quality();
-        field("pages", L"Pages", o.pages, L"All, or 1-3, 5", [](Options& o, const std::wstring& v) { o.pages = v; });
-        if (from == Fmt::Pdf)
-            field("password", L"Password", o.password, L"Only if the file has one", [](Options& o, const std::wstring& v) { o.password = v; }, true);
     }
+    if (from == Fmt::Pdf || (engine == Engine::Document && image_out))
+        field("pages", L"Pages", o.pages, L"All, or 1-3, 5", [](Options& o, const std::wstring& v) { o.pages = v; });
+    if (from == Fmt::Pdf)
+        field("password", L"Password", o.password, L"Only if the file has one", [](Options& o, const std::wstring& v) { o.password = v; }, true);
     if (from == Fmt::Csv || from == Fmt::Tsv) {
         static const char marks[] = {0, ',', ';', '\t', '|'};
         int now = 0;

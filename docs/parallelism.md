@@ -25,6 +25,7 @@ and the most memory that the program and its processes used. The best of 2 runs;
 | 24 CSV of 6 MB to XLSX | 5.92 | 1.58 | 0.89 | 0.69 | 0.49 |
 | 24 documents to PDF | 1.80 | 0.61 | 0.42 | 0.40 | 0.36 |
 | 12 PDF of 12 pages to PNG | 2.04 | 1.08 | 0.95 | 0.85 | |
+| 24 PDF of 771 pages to DOCX | 6.00 | 1.82 | 1.08 | 0.84 | 0.79 |
 | 24 songs of 4 minutes, WAV to MP3 | 20.17 | 5.79 | 3.51 | 2.73 | 2.04 |
 | 24 songs of 4 minutes, MP3 to WAV | 7.76 | 2.27 | 1.45 | 1.23 | 1.25 |
 | 24 songs of 4 minutes, WAV to FLAC | 13.64 | 4.63 | 3.47 | 4.01 | 3.21 |

@@ -5,6 +5,7 @@
 // Order of the cards. For documents it is the order people ask for; the rest goes from the
 // same family to the others.
 static const Fmt kDocumentOrder[] = {Fmt::Pdf, Fmt::Html, Fmt::Docx, Fmt::Md, Fmt::Txt, Fmt::Png, Fmt::Xlsx, Fmt::Csv, Fmt::Tsv, Fmt::Json, Fmt::Jpg};
+static const Fmt kPdfOrder[] = {Fmt::Docx, Fmt::Xlsx, Fmt::Jpg, Fmt::Png, Fmt::Txt, Fmt::Md, Fmt::Html, Fmt::Csv, Fmt::Tsv, Fmt::Json};
 static const Fmt kSheetOrder[] = {Fmt::Xlsx, Fmt::Csv, Fmt::Json, Fmt::Html, Fmt::Pdf, Fmt::Md, Fmt::Tsv, Fmt::Ndjson, Fmt::Txt, Fmt::Docx};
 static const Fmt kImageOrder[] = {Fmt::Jpg, Fmt::Png, Fmt::Webp, Fmt::Pdf, Fmt::Gif, Fmt::Ico, Fmt::Tiff, Fmt::Bmp, Fmt::Dds, Fmt::Mp4, Fmt::Wmv};
 static const Fmt kAudioOrder[] = {Fmt::Mp3, Fmt::M4a, Fmt::Wav, Fmt::Flac, Fmt::Wma};
@@ -31,9 +32,9 @@ static Engine engine_for(Fmt from, Fmt to)
             return Engine::Media;
         return b.family == Family::Image ? Engine::Image : Engine::None;
     case Family::Document:
-        if (from == Fmt::Pdf)
-            return to == Fmt::Png || to == Fmt::Jpg ? Engine::PdfRender : Engine::None;
-        if (from == Fmt::Html && one_of(to, {Fmt::Xlsx, Fmt::Csv, Fmt::Tsv, Fmt::Json}))
+        if (from == Fmt::Pdf && (to == Fmt::Png || to == Fmt::Jpg))
+            return Engine::PdfRender;
+        if ((from == Fmt::Html || from == Fmt::Pdf) && one_of(to, {Fmt::Xlsx, Fmt::Csv, Fmt::Tsv, Fmt::Json}))
             return Engine::Document;
         return (b.family == Family::Document && from != to) || to == Fmt::Png || to == Fmt::Jpg ? Engine::Document : Engine::None;
     case Family::Sheet:
@@ -83,7 +84,7 @@ std::vector<Fmt> route_targets(Fmt from)
 {
     switch (format_info(from).family) {
     case Family::Image: return pick(from, kImageOrder);
-    case Family::Document: return pick(from, kDocumentOrder);
+    case Family::Document: return from == Fmt::Pdf ? pick(from, kPdfOrder) : pick(from, kDocumentOrder);
     case Family::Sheet: return pick(from, kSheetOrder);
     case Family::Audio: return pick(from, kAudioOrder);
     case Family::Video: return pick(from, kVideoOrder);

@@ -21,7 +21,7 @@
   <a href="#building">Building</a>
 </p>
 
-LightConvert turns a file into another format with what Windows already has, plus a little code of its own: the exe has 1.5 MB, opens in the blink of an eye and uses 3 MB of memory while it waits. Open a file, choose the format and save. Your original file is never changed or replaced: if the name exists, the new file gets a number.
+LightConvert turns a file into another format with what Windows already has, plus a little code of its own: the exe has 1.7 MB, opens in the blink of an eye and uses 3 MB of memory while it waits. Open a file, choose the format and save. Your original file is never changed or replaced: if the name exists, the new file gets a number.
 
 <p align="center">
   <img src="docs/screenshots/main-window.png" alt="A photo in the list, with a preview, the size and a Save button for each format" width="900">
@@ -36,7 +36,7 @@ LightConvert turns a file into another format with what Windows already has, plu
 |---|---|
 | PNG, JPG, GIF, BMP, TIFF, ICO, DDS, DNG, WebP\*, AVIF\*, HEIC\* | PNG, JPG, WebP, GIF, BMP, TIFF, ICO, DDS, PDF. Animated GIF also to MP4 and WMV |
 | SVG | PNG, JPG, WebP, BMP, ICO, PDF |
-| PDF | PNG, JPG (each page is an image) |
+| PDF | DOCX, TXT, Markdown, HTML, and its tables to XLSX, CSV, TSV and JSON. PNG, JPG (each page is an image) |
 | HTML, Markdown, TXT, DOCX | PDF, HTML, Markdown, TXT, DOCX, PNG, JPG. The tables of HTML also to XLSX, CSV, TSV and JSON |
 | XLSX, CSV, TSV, JSON, NDJSON | XLSX, CSV, TSV, JSON, NDJSON, HTML, Markdown, TXT, PDF, DOCX |
 | MP3, WAV, FLAC, OGG, Opus, M4A, AAC, WMA, AIFF | MP3, WAV, FLAC, M4A, WMA |
@@ -69,7 +69,7 @@ Your settings are in `%APPDATA%\LightConvert`, also with the portable version. D
 Formats are different, and a conversion cannot keep what the new one does not have. When LightConvert knows that it lost something, it says so next to the result. The usual cases:
 
 - **JPG** has no transparency (white behind it, or black if you choose) and loses some detail each time. **GIF** has 256 colors. **DDS** is compressed for textures.
-- **PDF** can only become images: its text is not extracted.
+- **PDF** only says where each letter goes, so the paragraphs, headings, lists, columns and tables are found by looking at the page. Check the result, above all the tables without lines. Headers, footers and page numbers that repeat are left out, and so are drawings and charts. A scanned page has no text to convert. If the author does not allow to copy the text, it needs the password of the author.
 - **Documents** keep the text, headings, lists, tables, links and images, not the exact design. Complex web pages and Word files will look different. A PDF made here is a new document, not a copy of what Word prints.
 - **Spreadsheets** keep the values, not the formulas, charts or styles. CSV has no types: what is not clearly a number or a date stays as text, so codes such as `00123` do not change.
 - **Audio and video** are encoded again, which loses some quality, except to WAV and FLAC. Those do not bring back what an MP3 already lost.

@@ -8,6 +8,7 @@
 #include "image.h"
 #include "jpeg_info.h"
 #include "markdown.h"
+#include "pdf_text.h"
 #include "plain.h"
 #include "table_io.h"
 #include "zip.h"
@@ -16,6 +17,7 @@ static const uint64_t kMostText = 160u << 20;   // bytes of a Markdown, HTML or 
 static const uint64_t kMostDocx = 1024u << 20;
 static const uint64_t kMostImage = 64u << 20;   // bytes of each image next to the document
 static const uint64_t kMostWritten = 768u << 20; // bytes of a document
+static const wchar_t kTooBig[] = L"The document is too big: it has too much text, or millions of paragraphs, cells or pieces of text. Split it and try again";
 
 // ---- Images next to the document ----
 
@@ -120,14 +122,20 @@ static std::string decode_page(const Buffer& data, Encoding wanted)
 
 static bool read_document(const Job& job, Doc* doc, std::wstring* error)
 {
+    DocInput in(*doc);
+    in.stop = [&job] { return job.cancelled(); };
+    if (job.from == Fmt::Pdf) {
+        const bool good = read_pdf_document(job, in, error);
+        if (in.too_big)
+            *error = kTooBig;
+        return good && !in.too_big;
+    }
     Buffer data;
     if (!read_file(job.input, &data, error, job.from == Fmt::Docx ? kMostDocx : kMostText))
         return false;
-    DocInput in(*doc);
     if (job.from == Fmt::Docx) // a small file that expands to a lot of images is not a document
         in.image_room = std::min<uint64_t>(in.image_room, (192u << 20) + 2 * (uint64_t)data.size);
     const std::wstring folder = file_folder(job.input);
-    in.stop = [&job] { return job.cancelled(); };
     std::vector<std::wstring> near_names;
     in.load = [&](const std::string& path, std::vector<uint8_t>* out) {
         if (!load_near(folder, path, in.image_room, out))
@@ -155,7 +163,7 @@ static bool read_document(const Job& job, Doc* doc, std::wstring* error)
         in.note((L"Images of the folder of the document are inside the result: " + list).c_str());
     }
     if (in.too_big)
-        *error = L"The document is too big: it has too much text, or millions of paragraphs, cells or pieces of text. Split it and try again";
+        *error = kTooBig;
     return !in.too_big;
 }
 
@@ -205,12 +213,12 @@ static Result save_page_tables(const Job& job, Doc& doc)
         }
     }
     if (t.sheets.empty())
-        return fail(L"The page has no tables. Convert it to PDF, Word or text instead");
+        return fail(job.from == Fmt::Pdf ? L"No tables were found in the PDF. Convert it to Word or text instead" : L"The page has no tables. Convert it to PDF, Word or text instead");
     if (t.sheets.size() == 1)
         t.sheets[0].name = "Table";
     if (left_out) {
         std::string note;
-        cat(note, {"Only the first ", most, " tables of the page were converted: ", left_out, " were left out", job.to == Fmt::Xlsx ? "" : ". XLSX and JSON have room for more"});
+        cat(note, {"Only the first ", most, " tables were converted: ", left_out, " were left out", job.to == Fmt::Xlsx ? "" : ". XLSX and JSON have room for more"});
         t.notes.push_back(widen(note));
     }
     if (merged)
