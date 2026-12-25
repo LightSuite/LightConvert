@@ -426,6 +426,28 @@ std::string UniqueNames::add(const std::string& name)
     }
 }
 
+std::string one_line(const std::string& name)
+{
+    std::string out;
+    for (const char *p = name.data(), *end = p + name.size(); p < end;) {
+        const uint32_t c = next_utf8(p, end);
+        append_utf8(out, c < 32 || (c >= 0x7F && c < 0xA0) || c == 0x2028 || c == 0x2029 ? ' ' : c);
+    }
+    return out;
+}
+
+void add_name(std::wstring* list, const std::string& name)
+{
+    static const wchar_t more[] = L", \x2026";
+    if (list->size() > 200) {
+        if (list->compare(list->size() - 3, 3, more))
+            *list += more;
+        return;
+    }
+    const size_t n = fitting(name.data(), name.size(), 40);
+    *list += (list->empty() ? L"" : L", ") + widen(name.data(), n) + (n < name.size() ? L"\x2026" : L"");
+}
+
 int next_width(const char*& p, const char* end)
 {
     if ((uint8_t)*p < 0x80) {

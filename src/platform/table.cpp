@@ -9,7 +9,8 @@
 #include "table_text.h"
 #include "xlsx.h"
 
-static const size_t kDocCells = 1000000; // a document needs much more memory for each cell
+// A document needs much more memory for each cell, and its own copy of the text.
+static const size_t kDocCells = 1000000, kDocText = 64 << 20;
 
 static bool one_of(Fmt f, std::initializer_list<Fmt> list)
 {
@@ -53,6 +54,8 @@ Result engine_table(const Job& job)
         bool damaged = false;
         std::string text = decode_text(data.data.get(), data.size, job.options.encoding, nullptr, false, &damaged);
         data = Buffer();
+        if (text.size() > UINT32_MAX) // the most that a cell can have
+            return fail(L"The file is too big");
         if (damaged)
             table.notes.push_back(kDamagedText);
         const bool json = one_of(job.from, {Fmt::Json, Fmt::Ndjson});
@@ -95,7 +98,8 @@ static std::wstring name_for_file(const std::string& name)
 {
     std::wstring s = widen(name);
     for (wchar_t& c : s)
-        if (c < 32 || wcschr(L"<>:\"/\\|?*", c))
+        // Some characters change the order of what is read: "a<U+202E>gpj.exe" would show as "aexe.jpg".
+        if (c < 32 || wcschr(L"<>:\"/\\|?*", c) || (c >= 0x7F && c < 0xA0) || c == 0x61C || c == 0x200E || c == 0x200F || (c >= 0x2028 && c < 0x202F) || (c >= 0x2066 && c < 0x206A))
             c = L'_';
     while (!s.empty() && (s.back() == L'.' || s.back() == L' '))
         s.pop_back();
@@ -113,7 +117,7 @@ static Doc make_doc(const Table& table, const TablePlans& plans, const std::stri
             h.kind = BlockKind::Heading;
             h.level = 2;
             h.spans.emplace_back();
-            h.spans.back().text = s.name;
+            h.spans.back().text = one_line(s.name);
             doc.blocks.push_back(std::move(h));
         }
         doc.blocks.emplace_back();
@@ -184,8 +188,12 @@ void save_table(const Job& job, Table& table, Result* result)
             result->note(n);
     };
     if (job.to == Fmt::Pdf || job.to == Fmt::Docx) {
-        if (cells > kDocCells) {
-            result->error = L"The table is too big for this format: more than 1,000,000 cells. Convert it to XLSX or CSV";
+        size_t text = 0;
+        for (const Sheet& s : table.sheets)
+            for (const Cell& c : s.cells)
+                text += c.size;
+        if (cells > kDocCells || text > kDocText) {
+            result->error = L"The table is too big for this format: more than 1,000,000 cells or 64 MB of text. Convert it to XLSX or CSV";
             return;
         }
         Doc doc = make_doc(table, plans, stem);
@@ -219,13 +227,16 @@ void save_table(const Job& job, Table& table, Result* result)
                 const char d = job.to == Fmt::Tsv ? '\t' : job.options.delimiter && job.from != Fmt::Tsv ? job.options.delimiter : ',';
                 ok = write_csv(sheets[i], d, out, each, &formulas);
             }
-            if (!ok && job.cancelled())
+            if (!ok && (job.cancelled() || file.write("", 0))) { // as below
+                result->error = L"The table is too big for this format";
                 return;
+            }
             if (!file.commit(&one)) {
                 result->error = one.error;
                 return;
             }
         }
+        // From one text with separators to another nothing changes: what is a formula now already was one.
         if (formulas && !one_of(job.from, {Fmt::Csv, Fmt::Tsv}))
             notes.push_back(L"Some texts start with = + - or @, and a spreadsheet can take them for formulas when it opens this file");
         finish();

@@ -143,24 +143,35 @@ ZipStatus ZipReader::open(ReadAt read, uint64_t size)
     return ZipStatus::Ok;
 }
 
+static bool same_ignoring_case(const std::string& x, const std::string& y)
+{
+    if (x.size() != y.size())
+        return false;
+    for (size_t i = 0; i < x.size(); i++) {
+        char a = x[i], b = y[i];
+        a = a >= 'A' && a <= 'Z' ? (char)(a + 32) : a;
+        b = b >= 'A' && b <= 'Z' ? (char)(b + 32) : b;
+        if (a != b)
+            return false;
+    }
+    return true;
+}
+
 const ZipEntry* ZipReader::find(const std::string& name) const
 {
-    for (const ZipEntry& e : entries_) {
-        if (e.name.size() != name.size())
-            continue;
-        size_t i = 0;
-        while (i < name.size()) {
-            char a = e.name[i], b = name[i];
-            a = a >= 'A' && a <= 'Z' ? (char)(a + 32) : a;
-            b = b >= 'A' && b <= 'Z' ? (char)(b + 32) : b;
-            if (a != b)
-                break;
-            i++;
-        }
-        if (i == name.size())
+    for (const ZipEntry& e : entries_)
+        if (same_ignoring_case(e.name, name))
             return &e;
-    }
     return nullptr;
+}
+
+bool ZipReader::same_name(const ZipEntry& e) const
+{
+    uint8_t h[30];
+    if (!read_(e.offset, h, 30) || u32(h) != 0x04034B50)
+        return false;
+    std::string name(u16(h + 26), 0);
+    return (name.empty() || read_(e.offset + 30, &name[0], name.size())) && same_ignoring_case(entry_name((const uint8_t*)name.data(), name.size(), u16(h + 6) & 0x800), e.name);
 }
 
 ZipStatus ZipReader::extract(const ZipEntry& e, const ByteSink& out, uint64_t limit) const

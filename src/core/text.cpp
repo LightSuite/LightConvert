@@ -134,6 +134,8 @@ static bool valid_utf8(const uint8_t* d, size_t size, bool cut)
     return true;
 }
 
+bool valid_utf8(const char* data, size_t size) { return valid_utf8((const uint8_t*)data, size, false); }
+
 Encoding detect_encoding(const uint8_t* d, size_t size, bool cut)
 {
     if (size >= 3 && d[0] == 0xEF && d[1] == 0xBB && d[2] == 0xBF)

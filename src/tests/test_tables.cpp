@@ -1,13 +1,16 @@
 #include <cstring>
+#include <new>
 
 #include "csv.h"
 #include "engines.h"
 #include "files.h"
 #include "json.h"
+#include "table_io.h"
 #include "table_text.h"
 #include "test_util.h"
 #include "text.h"
 #include "xlsx.h"
+#include "xml.h"
 
 using Grid = std::vector<std::vector<std::string>>;
 
@@ -25,8 +28,9 @@ static bool has(const std::vector<std::wstring>& notes, const wchar_t* what)
 static Grid grid(const Sheet& s)
 {
     Grid g(s.rows());
+    const size_t columns = s.columns();
     for (size_t r = 0; r < s.rows(); r++)
-        for (size_t i = 0; i < s.columns(); i++)
+        for (size_t i = 0; i < columns; i++)
             g[r].push_back(i < s.row_size(r) ? s.row(r)[i].str() : "");
     return g;
 }
@@ -606,6 +610,218 @@ static std::string slurp(const std::wstring& path)
     return read_file(path, &b, &error) ? std::string((const char*)b.data.get(), b.size) : "?";
 }
 
+TEST_GROUP(tables_big_texts)
+{
+    // Many cells with the same long text, that a workbook writes once.
+    Table t;
+    Sheet s;
+    const Cell text = t.make(CellType::Text, std::string(300000, 'x'));
+    s.row_start = {0, 200};
+    s.cells.assign(400, text);
+    s.header = false;
+    s.name = "S";
+    t.sheets.push_back(s);
+    const TablePlans p = plans(t);
+    using Write = std::function<bool(const ByteSink&, const TableStep&)>;
+    bool flag = false;
+    std::vector<std::wstring> notes;
+    const Write writers[] = {
+        [&](const ByteSink& o, const TableStep& step) { return write_csv(t.sheets[0], ',', o, step, &flag); },
+        [&](const ByteSink& o, const TableStep& step) { return write_json(t, p, false, o, step); },
+        [&](const ByteSink& o, const TableStep& step) { return write_table_html(t, p, "t", o, step); },
+        [&](const ByteSink& o, const TableStep& step) { return write_table_markdown(t, p, o, step); },
+        [&](const ByteSink& o, const TableStep& step) { return write_table_text(t, p, o, step, &flag); },
+        [&](const ByteSink& o, const TableStep& step) { return write_xlsx(t, p, o, [](uint64_t, const void*, size_t) { return true; }, fold, step, &notes); }};
+    for (size_t i = 0; i < sizeof writers / sizeof *writers; i++) {
+        size_t most = 0, all = 0, steps = 0;
+        CHECK(writers[i]([&](const uint8_t*, size_t n) { all += n; most = n > most ? n : most; return true; }, [&](double) { steps++; return true; }));
+        CHECK_MSG(most < 1000000 && steps > 10, std::to_string(i) + ": " + std::to_string(most) + " " + std::to_string(steps));
+        // It ends at the first piece that nobody takes.
+        for (const int good : {0, 4}) {
+            int pieces = 0;
+            const bool ok = writers[i]([&](const uint8_t*, size_t) { return ++pieces <= good; }, go);
+            CHECK_MSG(!ok && pieces == good + 1, std::to_string(i) + ": " + std::to_string(pieces));
+        }
+    }
+#ifdef _WIN64
+    bool thrown = false;
+    try {
+        t.make(CellType::Text, "", (size_t)1 << 32); // the size of a cell has 32 bits
+    } catch (const std::bad_alloc&) {
+        thrown = true;
+    }
+    CHECK(thrown);
+#endif
+    size_t given = 0;
+    std::wstring error;
+    CHECK(!rewrite_json("[\"" + std::string(3000000, 'x') + "\"]", false, true, [&](const uint8_t*, size_t n) { given += n; return false; }, go, &error) && given < 300000);
+
+    t.sheets[0].header = true; // now they are names
+    size_t written = 0;
+    CHECK(!write_json(t, p, false, [&](const uint8_t*, size_t n) { written += n; return true; }, go) && !written);
+
+    Job job;
+    job.input = L"big.xlsx";
+    job.from = Fmt::Xlsx;
+    job.output_dir = test_folder();
+    for (const Fmt to : {Fmt::Pdf, Fmt::Docx}) {
+        job.to = to;
+        Table copy;
+        copy.sheets = t.sheets;
+        Result r;
+        save_table(job, copy, &r);
+        CHECK(!r.ok && r.error.find(L"64 MB of text") != std::wstring::npos);
+    }
+    // A writer that ends by itself leaves no file either.
+    for (const Fmt to : {Fmt::Json, Fmt::Ndjson}) {
+        job.to = to;
+        Table copy;
+        copy.sheets = t.sheets;
+        copy.sheets[0].cells[0] = t.make(CellType::Text, "other"); // the first row is of names
+        Result r;
+        save_table(job, copy, &r);
+        CHECK_MSG(!r.ok && r.files.empty() && r.error.find(L"too big") != std::wstring::npos, narrow(r.error));
+    }
+}
+
+TEST_GROUP(tables_xlsx_hostile)
+{
+    std::wstring error;
+    const std::string start = "<worksheet><sheetData>", end = "</sheetData></worksheet>", none = "<sst/>", plain = "<styleSheet/>";
+    const auto open = [&](const std::string& z, std::vector<std::wstring>* notes = nullptr) {
+        Table t;
+        error.clear();
+        const bool ok = read(t, z, true, &error);
+        CHECK(ok == error.empty());
+        if (notes)
+            *notes = t.notes;
+        return ok ? show(grid(t.sheets[0])) : "";
+    };
+    const auto rows = [&](const std::string& r, std::vector<std::wstring>* notes = nullptr) { return open(book(start + r + end, none, plain), notes); };
+    std::string many;
+    for (int i = 0; i < 60; i++)
+        many += "<x:sheet name='" + std::to_string(i) + "' r:id='rId1'/>";
+
+    // Rows without anything take memory too, and the limit is for all the sheets.
+    const std::string last = "<row r='1048576'><c><v>1</v></c></row>";
+    CHECK(rows(last).size() > 1048576);
+    CHECK(open(book(start + last + end, none, plain, "", many)).empty() && error.find(L"too far") != std::wstring::npos);
+    // Excel opens sheets that share a part.
+    Table same;
+    CHECK(read(same, book(start + "<row><c><v>1</v></c></row>" + end, none, plain, "", many), true, &error) && same.sheets.size() == 60);
+    std::string comments;
+    while (comments.size() < 3000000)
+        comments += "<!-- nothing at all, but it is read again for each sheet -->";
+    CHECK(open(book(start + comments + "<row><c><v>1</v></c></row>" + end, none, plain, "", many)).empty() && error.find(L"too much data") != std::wstring::npos);
+    std::string sparse = "{";
+    for (int i = 0; i < 8; i++) {
+        sparse += (i ? ",\"" : "\"") + std::to_string(i) + "\":[{}";
+        for (int k = 0; k < 2500; k++)
+            sparse += ",{\"" + std::to_string(k) + "\":1}";
+        sparse += ']';
+    }
+    Table lists;
+    CHECK(!read_json(lists, sparse + "}", false, go, &error) && error.find(L"too different") != std::wstring::npos);
+
+    // Attributes.
+    const auto tag = [](int n) {
+        std::string s = "<a><b";
+        for (int i = 0; i < n; i++)
+            s += " a" + std::to_string(i) + "='1'";
+        return s + "/>x</a>";
+    };
+    const std::string good = tag(4096), bad = tag(4097);
+    XmlReader x(good), y(bad);
+    CHECK(x.next() == XmlReader::Open && x.next() == XmlReader::Open && x.attributes().size() == 4096 && x.next() == XmlReader::Close && x.next() == XmlReader::Text);
+    CHECK(y.next() == XmlReader::Open && y.next() == XmlReader::End && y.next() == XmlReader::End && y.depth() == 1);
+    CHECK(open(book(start + end, none, plain, tag(4097).substr(3, tag(4097).size() - 8))).empty());
+
+    // What is cut or does not close in order. Excel does not open any of these.
+    const std::string whole = "<?xml version='1.0'?>" + start + "<row r='1'><c><v>1</v></c></row><row r='2'><c><v>2</v></c></row>" + end;
+    CHECK(open(book(whole + " \n<!-- end -->", none, plain)) == "1|\n2|\n" && open(book("\xEF\xBB\xBF" + whole, none, plain)) == "1|\n2|\n");
+    for (size_t n = 0; n < whole.size(); n++)
+        CHECK_MSG(open(book(whole.substr(0, n), none, plain)).empty(), whole.substr(0, n));
+    for (const char* tail : {"x", "</row>", "<worksheet/>", "<"})
+        CHECK_MSG(open(book(whole + tail, none, plain)).empty(), tail);
+    CHECK(rows("<row><c><v>1</c></v></row>").empty() && rows("</row><row><c><v>1</v></c>").empty());
+    const std::string shared = "<sst><si><t>a</t></si></sst>", uses = start + "<row><c t='s'><v>0</v></c></row>" + end;
+    CHECK(open(book(uses, shared, plain)) == "a|\n" && open(book(uses, shared.substr(0, shared.size() - 6), plain)).empty() && open(book(whole, none, "<styleSheet><cellXfs>")).empty());
+
+    // The order of rows and cells.
+    const std::string one = "<c><v>1</v></c>", two = "<c><v>2</v></c>";
+    for (const std::string& r : {"<row r='2'>" + one + "</row><row r='1'>" + two + "</row>", "<row r='0'>" + one + "</row>", std::string("<row r='1'><c r='B1'><v>1</v></c><c r='A1'><v>2</v></c></row>"),
+                                 std::string("<row r='1'><c r='B1'><v>1</v></c><c r='B1'><v>2</v></c></row>"), std::string("<row r='1'><c r='A7'><v>1</v></c></row>")})
+        CHECK_MSG(rows(r).empty() && error.find(L"not in order") != std::wstring::npos, r);
+    // Excel joins a row that comes again, and the last value wins.
+    std::vector<std::wstring> notes;
+    CHECK(rows("<row r='1'>" + one + "</row><row r='1'><c r='B1'><v>2</v></c></row><row>" + one + "</row>", &notes) == "1|2|\n1||\n" && !has(notes, L"more than once"));
+    CHECK(rows("<row r='3'>" + one + one + "</row><row r='3'>" + two + "</row>", &notes) == "||\n||\n2|1|\n" && has(notes, L"more than once"));
+    CHECK(rows("<row r='x'><c r='11'><v>1</v></c></row>") == "1|\n" && rows("<row><c r='AAAA1'><v>1</v></c></row>") == "1|\n");
+    CHECK(rows("<row><c><v>1</v></c></roW>").empty());
+
+    // Bytes that are not UTF-8, and other encodings.
+    const auto text = [&](const std::string& s) { return start + "<row><c t='inlineStr'><is><t>" + s + "</t></is></c></row>" + end; };
+    for (const char* s : {"a\xFF", "\xC3(", "\xC0\xAF", "\xED\xA0\x80"}) {
+        CHECK_MSG(open(book(text(s), none, plain)).empty() && error.find(L"not valid") != std::wstring::npos, s);
+        CHECK_MSG(open(book(uses, "<sst><si><t>" + std::string(s) + "</t></si></sst>", plain)).empty(), s);
+    }
+    CHECK(open(book("<?xml version='1.0' encoding='ISO-8859-1'?>" + text("\xE9"), none, plain)) == "\xC3\xA9|\n" && open(book("<?xml version='1.0' encoding=\"UTF-8\"?>" + text("\xC3\xA9"), none, plain)) == "\xC3\xA9|\n");
+    CHECK(open(book("<?xml version='1.0' encoding='koi8-r'?>" + text("\xE9"), none, plain)).empty() && error.find(L"encoding") != std::wstring::npos);
+    std::string wide = "\xFF\xFE";
+    for (const char c : text("ab"))
+        wide += {c, '\0'};
+    CHECK(open(book(wide, none, plain)) == "ab|\n" && open(book(wide.substr(2), none, plain)) == "ab|\n");
+    CHECK(open(book(text("a_xD800_b"), none, plain), &notes) == "a\xEF\xBF\xBD" "b|\n" && has(notes, L"damaged"));
+
+    // The names inside of the ZIP.
+    const std::string z = book(whole, none, plain);
+    const auto with = [&](const char* name) {
+        std::string out;
+        ZipReader r;
+        r.open(z.data(), z.size());
+        ZipWriter w(into(out), [&](uint64_t at, const void* p, size_t n) { out.replace((size_t)at, n, (const char*)p, n); return true; });
+        for (const ZipEntry& e : r.entries())
+            w.add(e.name, part(z, e.name.c_str()));
+        w.add(name, "");
+        w.add(name, "");
+        w.finish();
+        return out;
+    };
+    CHECK(open(with("xl/")) == "1|\n2|\n" && open(with("other.txt")).empty() && error.find(L"same name") != std::wstring::npos);
+    const auto local = [&](const char* name) {
+        std::string s = z;
+        return open(s.replace(s.find("xl/s.xml"), 8, name));
+    };
+    CHECK(local("xl/t.xml").empty() && local("XL\\S.xml") == "1|\n2|\n");
+
+    // Names from the file in the notes.
+    Table list;
+    const std::string item = "<x:sheet name='" + std::string(5000, 'n') + "' state='hidden' r:id='rId1'/>";
+    std::string sheets = "<x:sheet name='ok' r:id='rId1'/>";
+    for (int i = 0; i < 50; i++)
+        sheets += item;
+    CHECK(read(list, book(whole, none, plain, "", sheets), true, &error) && list.notes.size() == 1 && list.notes[0].size() < 300 && list.notes[0].find(std::wstring(40, 'n') + L"\x2026, n") != std::wstring::npos && list.notes[0].back() == L'\x2026');
+    std::string json = "{\"a\":[{\"x\":1}]";
+    for (int i = 0; i < 50; i++)
+        json += ",\"" + std::string(5000, 'k') + "\":1";
+    Table left;
+    CHECK(read_json(left, json + "}", false, go, &error) && left.notes.size() == 1 && left.notes[0].size() < 300 && left.notes[0].find(std::wstring(41, 'k')) == std::wstring::npos);
+}
+
+TEST_GROUP(tables_names_in_text)
+{
+    Table t;
+    csv(t, "a,b\n1,2\n").name = "ok";
+    csv(t, "a,b\n1,2\n").name = "<img src=\"x\">\r\n\n# Title\x1B[2J [l](u) *b* #\xE2\x80\xA8z#";
+    std::string html, md, txt;
+    bool joined = false;
+    const TablePlans p = plans(t);
+    CHECK(write_table_html(t, p, "t", into(html), go) && write_table_markdown(t, p, into(md), go) && write_table_text(t, p, into(txt), go, &joined));
+    CHECK_MSG(md.find("\n## &lt;img src=\"x\">   \\# Title \\[2J \\[l\\](u) \\*b\\* \\# z\\#\n\n|") != std::string::npos, md);
+    CHECK_MSG(txt.find("\r\n<img src=\"x\">   # Title [2J [l](u) *b* # z#\r\n\r\na") != std::string::npos, txt);
+    CHECK_MSG(html.find("<h2>&lt;img src=\"x\"&gt;   # Title [2J [l](u) *b* # z#</h2>") != std::string::npos, html);
+}
+
 TEST_GROUP(tables_files)
 {
     const std::wstring folder = test_folder();
@@ -659,6 +875,13 @@ TEST_GROUP(tables_files)
     put(L"short.csv", std::string("a\0,\0b\0\n\0" "1\0,\0" "2\0", 14));
     r = run(L"short.csv", Fmt::Json);
     CHECK_MSG(r.ok && slurp(r.files[0]) == "[\n{\"a\":1,\"b\":2}\n]\n", narrow(r.error));
+
+    // Characters that change the order of a name in Explorer.
+    put(L"order.json", "{\"a\\u202egpj.exe\":[{\"x\":\"=1+1\"}],\"b\\u2066\\u200f\":[{\"x\":1}]}");
+    r = run(L"order.json", Fmt::Csv);
+    CHECK(r.ok && r.files.size() == 2 && file_name(r.files[0]) == L"order - a_gpj.exe.csv" && file_name(r.files[1]) == L"order - b__.csv" && has(r.notes, L"formulas"));
+    put(L"formula.csv", "a,b\n=1+1,2\n");
+    CHECK(run(L"formula.csv", Fmt::Tsv).notes.empty()); // it was a formula before
 
     put(L"none.csv", "\r\n\r\n");
     CHECK(run(L"none.csv", Fmt::Xlsx).error == L"The file has no data");

@@ -290,7 +290,7 @@ static char* read_value(char* p, Cell* c, bool* damaged)
 namespace {
 class Rows {
 public:
-    Rows(Table& table, Sheet& sheet, const char* begin, const char* end, const TableStep& step, bool* damaged) : table_(table), sheet_(sheet), begin_(begin), end_(end), step_(step), damaged_(damaged) {}
+    Rows(Table& table, Sheet& sheet, const char* begin, const char* end, const TableStep& step, TableSize* size, bool* damaged) : table_(table), sheet_(sheet), begin_(begin), end_(end), step_(step), size_(*size), damaged_(damaged) {}
 
     // The elements of a list from after its bracket, or the values until the end of the text.
     char* read(char* p, bool list, bool* stopped)
@@ -332,7 +332,10 @@ public:
                 row.emplace_back();
                 p = read_value(p, &row.back(), damaged_);
             }
-            if (sheet_.cells.size() + row.size() > kMostCells)
+            if (!objects)
+                size_.filled += row.size();
+            size_.empty_rows += row.empty();
+            if (size_.too_big())
                 throw TooMuch{L"This JSON has too many values for a table: more than 200 million"};
             sheet_.cells.insert(sheet_.cells.end(), row.begin(), row.end());
             p = spaces(p);
@@ -403,10 +406,10 @@ private:
                 throw TooMuch{L"The objects of this JSON have too many different names for the columns of a table"};
         }
         next_ = i + 1;
-        filled_++;
+        size_.filled++;
         if (row->size() <= i) {
-            empty_ += i - row->size();
-            if (too_sparse(empty_, filled_))
+            size_.empty += i - row->size();
+            if (size_.sparse())
                 throw TooMuch{L"The objects of this JSON have names too different from each other for one table"};
             row->resize(i + 1);
         }
@@ -438,7 +441,8 @@ private:
     const TableStep& step_;
     NameIndex index_;
     std::string path_;
-    size_t next_ = 0, empty_ = 0, filled_ = 0, names_size_ = 0;
+    size_t next_ = 0, names_size_ = 0;
+    TableSize& size_;
     bool repeated_ = false;
     bool* damaged_;
 };
@@ -454,6 +458,7 @@ static bool read_tables(Table& table, std::string text, bool lines, const TableS
     if (!check(p, end, lines || (first < end && *first == '{'), error))
         return false;
     p = spaces(p);
+    TableSize size;
     bool stopped = false;
     const auto add = [&](const std::string& name) -> Sheet& {
         table.sheets.emplace_back();
@@ -463,11 +468,11 @@ static bool read_tables(Table& table, std::string text, bool lines, const TableS
 
     const bool alone = !*spaces(skip_value(p));
     if (*p == '[' && alone && !lines) {
-        Rows(table, add(""), p, end, step, damaged).read(p + 1, true, &stopped);
+        Rows(table, add(""), p, end, step, &size, damaged).read(p + 1, true, &stopped);
         return !stopped;
     }
     if (*p != '{' || !alone || lines) {
-        Rows(table, add(""), p, end, step, damaged).read(p, false, &stopped);
+        Rows(table, add(""), p, end, step, &size, damaged).read(p, false, &stopped);
         return !stopped;
     }
 
@@ -482,7 +487,7 @@ static bool read_tables(Table& table, std::string text, bool lines, const TableS
         q = spaces(skip_value(q));
     }
     if (!lists && !(rows && rows == members)) {
-        Rows(table, add(""), p, end, step, damaged).read_object(p);
+        Rows(table, add(""), p, end, step, &size, damaged).read_object(p);
         return true;
     }
     const bool all_lists = lists + rows == members;
@@ -493,13 +498,12 @@ static bool read_tables(Table& table, std::string text, bool lines, const TableS
         Cell key;
         p = spaces(spaces(read_string(p, &key, damaged)) + 1);
         if (*p == '[' && (*spaces(p + 1) == '{' || all_lists)) {
-            p = Rows(table, add(key.str()), all.data(), end, step, damaged).read(p + 1, true, &stopped);
+            p = Rows(table, add(key.str()), all.data(), end, step, &size, damaged).read(p + 1, true, &stopped);
             if (stopped)
                 return false;
             p++;
         } else {
-            if (left_out.size() < 200)
-                left_out += (left_out.empty() ? L"" : L", ") + widen(key.data, key.size);
+            add_name(&left_out, key.str());
             p = skip_value(p);
         }
         p = spaces(p);
@@ -546,6 +550,11 @@ bool rewrite_json(std::string text, bool lines, bool to_lines, const ByteSink& o
             b += to_lines ? "\n" : ",\n";
         bool quoted = false;
         for (const char* const after = skip_value(p); p < after; p++) {
+            if (b.size() > 200000) {
+                if (!out((const uint8_t*)b.data(), b.size()) || !step((double)(p - text.data()) / (double)text.size()))
+                    return false;
+                b.clear();
+            }
             if (*p == '"')
                 quoted = !quoted;
             if ((uint8_t)*p > 32 || (quoted && *p == ' ')) {
@@ -556,11 +565,6 @@ bool rewrite_json(std::string text, bool lines, bool to_lines, const ByteSink& o
                 add_format(b, "\\u00%zu", (size_t)(*p >> 4));
                 b += "0123456789abcdef"[*p & 15];
             }
-        }
-        if (b.size() > 200000) {
-            if (!out((const uint8_t*)b.data(), b.size()))
-                return false;
-            b.clear();
         }
         p = spaces(p);
         p = spaces(p + (list && *p == ','));
@@ -606,6 +610,18 @@ bool write_json(const Table& table, const std::vector<std::vector<Column>>& colu
         total += s.rows();
     const bool several = table.sheets.size() > 1 && !lines;
     UniqueNames sheets(1 << 30, [](const std::string& s) { return s; });
+    // The names of the columns are copied, and in a workbook many can be the same long text.
+    size_t names = 0;
+    for (const Sheet& s : table.sheets)
+        for (size_t i = 0; s.header && i < s.row_size(0); i++)
+            names += s.row(0)[i].size;
+    if (names > kMostNames)
+        return false;
+    const auto flush = [&] {
+        const bool ok = out((const uint8_t*)b.data(), b.size()) && step((double)done / (double)total);
+        b.clear();
+        return ok;
+    };
     if (several)
         b += "{\n";
     for (size_t t = 0; t < table.sheets.size(); t++) {
@@ -630,6 +646,8 @@ bool write_json(const Table& table, const std::vector<std::vector<Column>>& colu
             const size_t n = sheet.row_size(r);
             const Cell* row = sheet.row(r);
             const size_t most = sheet.header ? keys.size() : n;
+            if (b.size() > 200000 && !flush())
+                return false;
             b += sheet.header ? '{' : '[';
             for (size_t i = 0; i < most; i++) {
                 if (i)
@@ -637,14 +655,11 @@ bool write_json(const Table& table, const std::vector<std::vector<Column>>& colu
                 if (sheet.header)
                     b += keys[i];
                 append_value(b, i < n ? row[i] : Cell(), columns[t][i].kind);
+                if (b.size() > 200000 && !flush())
+                    return false;
             }
             b += sheet.header ? '}' : ']';
             b += !lines && r + 1 < sheet.rows() ? ",\n" : "\n";
-            if (b.size() > 200000) {
-                if (!out((const uint8_t*)b.data(), b.size()))
-                    return false;
-                b.clear();
-            }
         }
         if (!lines)
             b += "]";
