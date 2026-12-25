@@ -214,14 +214,29 @@ TEST_GROUP(tables_points)
     std::vector<std::wstring> notes;
     CHECK(column("311.704 1.072.390", kDayFirst, &notes).kind == ColumnKind::Points && notes.empty() && column("311.704", kDayFirst, &notes).kind == ColumnKind::Text && notes.size() == 1);
 
+    // A clear column is enough for all the table, but not for what has another meaning.
+    const auto kinds = [&notes](const std::string& text) {
+        Table t;
+        std::string all;
+        notes.clear();
+        for (const Column& c : plan_columns(csv(t, text, ';'), kFindNumbers, &notes))
+            all += "TNCPBD"[(int)c.kind];
+        return all;
+    };
+    const std::string mixed = kinds("a;b;c;d;e;f;g;h\n1.072.390;311.704;1,234;192.168.100.101;0.5;5;007;1.234\n5;25.990;2;192.168.100.102;1.234;12;1.234;500,253\n");
+    CHECK_MSG(mixed == "PPPTNNTP", mixed);
+    CHECK(notes.size() == 1 && has(notes, L"were read as thousands"));
+    CHECK(kinds("a;b\n6.200.000;5\n") == "PN" && notes.empty());
+    CHECK(kinds("a;b\n311.704;25.990\n") == "TT" && has(notes, L"stay as text") && kinds("a;b\n311.704;45,90\n") == "TC" && kinds("a;b\n311.704;192.168.100.101\n") == "TT");
+
     // In Excel and JSON they are values, and the text can come back.
     Table t;
-    csv(t, "a;b;c\n6.200.000;1.234,50;311.704\n-311.704;500,2;25.990\n5;-12;1.000\n;1.000.000;2.000\n");
+    csv(t, "a;b;c\n6.200.000;1.234,50;311.704\n-311.704;500,2;25.990\n5;-12;1.000\n;1.000.000;2.000\n", ';');
     std::string json;
     CHECK(write_json(t, {plan_columns(t.sheets[0], kFindNumbers, nullptr)}, true, into(json), go));
-    CHECK_MSG(json == "{\"a\":6200000,\"b\":1234.50,\"c\":\"311.704\"}\n{\"a\":-311704,\"b\":500.2,\"c\":\"25.990\"}\n{\"a\":5,\"b\":-12,\"c\":\"1.000\"}\n{\"a\":null,\"b\":1000000,\"c\":\"2.000\"}\n", json);
+    CHECK_MSG(json == "{\"a\":6200000,\"b\":1234.50,\"c\":311704}\n{\"a\":-311704,\"b\":500.2,\"c\":25990}\n{\"a\":5,\"b\":-12,\"c\":1000}\n{\"a\":null,\"b\":1000000,\"c\":2000}\n", json);
     const std::string z = xlsx(t), xml = part(z, "xl/worksheets/sheet1.xml");
-    for (const char* v : {"<v>6200000</v>", "<v>1234.50</v>", "<v>-311704</v>", "<v>500.2</v>", ">311.704<"})
+    for (const char* v : {"<v>6200000</v>", "<v>1234.50</v>", "<v>-311704</v>", "<v>500.2</v>", "<v>25990</v>"})
         CHECK_MSG(xml.find(v) != std::string::npos, v);
     CHECK(part(z, "xl/styles.xml").find("#,##0.00;\\-#,##0.00;0.00") != std::string::npos);
     Table shown, values;
@@ -229,7 +244,7 @@ TEST_GROUP(tables_points)
     CHECK(read(shown, z, true, &error) && read(values, z, false, &error));
     const Grid a = grid(t.sheets[0]), b = grid(shown.sheets[0]);
     CHECK_MSG(a == b, show(a) + "---\n" + show(b));
-    CHECK(values.sheets[0].row(1)[0].type == CellType::Number && values.sheets[0].row(1)[0].str() == "6200000" && values.sheets[0].row(1)[2].type == CellType::Text);
+    CHECK(values.sheets[0].row(1)[0].type == CellType::Number && values.sheets[0].row(1)[0].str() == "6200000" && values.sheets[0].row(1)[2].str() == "311704");
 }
 
 TEST_GROUP(tables_xlsx_limits)

@@ -187,6 +187,7 @@ namespace {
 struct Guess {
     bool dot = true, comma = true, points = true, logic = true;
     bool clear = false;     // the points can only be of thousands
+    bool address = false;   // some text is like 192.168.100.101
     bool date[2] = {};      // with the day first, and with the month first
     bool any = false;       // some text was read
     bool fraction = false;  // some number has decimals
@@ -232,6 +233,7 @@ static void look_at(Guess* g, const Cell& c)
         bool clear = false;
         g->points = scan_points(s, n, &decimals, &clear);
         g->clear |= clear;
+        g->address |= g->points && !clear && std::count(s, s + n, '.') > 1;
     }
     g->logic = g->logic && ((n == 4 && !memcmp(s, "TRUE", 4)) || (n == 5 && !memcmp(s, "FALSE", 5)));
     for (int k = 0; k < 2; k++) {
@@ -275,20 +277,24 @@ std::vector<Column> plan_columns(const Sheet& sheet, unsigned find, std::vector<
             }
         }
     }
+    // One column that is clear says what a point is in all the table.
+    const bool proof = std::any_of(guess.begin(), guess.end(), [](const Guess& g) { return g.any && g.points && g.clear && !g.comma; });
     std::vector<Column> out(count);
-    bool thousands = false, either = false;
+    bool thousands = false, taken = false, either = false;
     for (size_t i = 0; i < count; i++) {
         const Guess& g = guess[i];
         Column& c = out[i];
         if (g.any) {
-            if ((g.dot || g.comma) && g.fraction && !g.sure) {
+            const bool doubt = (g.dot || g.comma) && g.fraction && !g.sure;
+            if (doubt && !proof) {
                 thousands = true;
+            } else if (g.points && (doubt || (!g.dot && !g.comma && (g.clear || (proof && !g.address))))) {
+                c.kind = ColumnKind::Points;
+                taken |= !g.clear;
             } else if (g.dot) {
                 c.kind = ColumnKind::Number;
             } else if (g.comma) {
                 c.kind = ColumnKind::Comma;
-            } else if (g.points && g.clear) {
-                c.kind = ColumnKind::Points;
             } else if (g.logic) {
                 c.kind = ColumnKind::Bool;
             } else if (g.date[0] && g.date[1] && !g.look[0].year_first) {
@@ -305,6 +311,8 @@ std::vector<Column> plan_columns(const Sheet& sheet, unsigned find, std::vector<
     }
     if (thousands && notes)
         notes->push_back(L"Some numbers like 1.234 or 1,234 can be thousands or decimals, so they stay as text");
+    if (taken && notes)
+        notes->push_back(L"Numbers like 1.234 were read as thousands, because another column of the table shows that they are. Check them if the table also has decimals with a point");
     if (either && notes)
         notes->push_back(L"Some dates like 03/04/2026 can have the day or the month first, so they stay as text. Choose the order in the options to get real dates");
     return out;

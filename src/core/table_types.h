@@ -48,7 +48,8 @@ struct Column {
 enum : unsigned { kFindNumbers = 1, kFindDates = 2, kDayFirst = 4, kMonthFirst = 8 };
 
 // A column has a type only if all its cells are of that type and can be written back exactly
-// as they were. Any doubt leaves it as text.
+// as they were. Any doubt leaves it as text, except 1.234 when another column shows that the point
+// is of thousands.
 std::vector<Column> plan_columns(const Sheet& sheet, unsigned find, std::vector<std::wstring>* notes);
 
 // True when the first row looks like the names of the columns.
