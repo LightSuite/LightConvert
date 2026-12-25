@@ -253,8 +253,9 @@ public:
     void stop() { TerminateJobObject(group_.h, 1); }
 
     // Without input it reads what is written to run->to. The arguments are always ours, never
-    // a name or anything else from a file.
-    bool start(const wchar_t* arguments, HANDLE input, Run* run)
+    // a name or anything else from a file. Only the long work has low priority: when other programs
+    // keep every core busy, that can make a file of some bytes wait for half a minute.
+    bool start(const wchar_t* arguments, HANDLE input, uint64_t size, Run* run)
     {
         if (!limited_)
             return false;
@@ -275,18 +276,19 @@ public:
         si.StartupInfo.hStdInput = handles[0];
         si.StartupInfo.hStdOutput = handles[1];
         si.StartupInfo.hStdError = handles[2];
-        SIZE_T size = 0;
-        InitializeProcThreadAttributeList(nullptr, 2, 0, &size);
-        const std::unique_ptr<uint8_t[]> list(new uint8_t[size]);
+        SIZE_T room = 0;
+        InitializeProcThreadAttributeList(nullptr, 2, 0, &room);
+        const std::unique_ptr<uint8_t[]> list(new uint8_t[room]);
         si.lpAttributeList = (LPPROC_THREAD_ATTRIBUTE_LIST)list.get();
-        if (!InitializeProcThreadAttributeList(si.lpAttributeList, 2, 0, &size))
+        if (!InitializeProcThreadAttributeList(si.lpAttributeList, 2, 0, &room))
             return false;
         PROCESS_INFORMATION pi = {};
         // Only these handles, and in the job from the first moment.
+        const DWORD priority = size > 4 << 20 ? BELOW_NORMAL_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS;
         const bool ok = UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles, sizeof handles, nullptr, nullptr) &&
                         UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &group_.h, sizeof group_.h, nullptr, nullptr) && !job_.cancelled() &&
                         CreateProcessW(exe.c_str(), &line[0], nullptr, nullptr, TRUE,
-                                       CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT | BELOW_NORMAL_PRIORITY_CLASS, &environment()[0], folder_.c_str(), &si.StartupInfo, &pi);
+                                       CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT | priority, &environment()[0], folder_.c_str(), &si.StartupInfo, &pi);
         DeleteProcThreadAttributeList(si.lpAttributeList);
         if (!ok)
             return false;
@@ -329,7 +331,7 @@ public:
             return true;
         }
         Run run;
-        if (!start(L"--format 7zip --options 7zip:compression=lzma2,7zip:compression-level=3 -cf - @-", nullptr, &run))
+        if (!start(L"--format 7zip --options 7zip:compression=lzma2,7zip:compression-level=3 -cf - @-", nullptr, p.data.size(), &run))
             return false;
         TarWriter tar([&run](const uint8_t* d, size_t n) { return run.write(d, n); });
         ArchiveEntry e;
@@ -1192,7 +1194,7 @@ static bool read_with_tar(const Job& job, TarTool& tool, HANDLE file, const Seve
     tar.on_end = [&] { return (!h.files[given - 1].has_crc || h.files[given - 1].crc == crc) && end(); };
 
     TarTool::Run run;
-    if (!tool.start(L"-P -cf - @-", file, &run))
+    if (!tool.start(L"-P -cf - @-", file, h.unpacked, &run))
         return false;
     const std::unique_ptr<uint8_t[]> buf(new uint8_t[1 << 18]);
     while (const size_t n = run.read(buf.get(), 1 << 18))
