@@ -32,6 +32,8 @@ std::wstring error_text(HRESULT hr)
     case 0x88982F63:  // WINCODEC_ERR_BADMETADATAHEADER
         return L"The file is damaged or incomplete";
     case 0x88982F50: return L"This Windows cannot open this kind of file"; // WINCODEC_ERR_COMPONENTNOTFOUND
+    case 0xC00D5212:  // MF_E_TOPO_CODEC_NOT_FOUND, that HEIC gives when only half of what it needs is there
+        return L"Windows does not have the decoder for this file. HEIC photos need HEVC Video Extensions from Microsoft Store";
     case 0x80070013: return L"The disk is write-protected";
     case 0x800700CE: return L"The path is too long. Choose a folder with a shorter path";
     }
