@@ -68,7 +68,8 @@ extern const wchar_t kCutPicture[];
 // a quarter of the memory of the computer; one alone always goes on.
 class PixelMemory {
 public:
-    PixelMemory(const Job& job, int width, int height);
+    PixelMemory(const Job& job, int width, int height) : PixelMemory(job, (uint64_t)width * height * 8) {}
+    PixelMemory(const Job& job, uint64_t bytes);
     ~PixelMemory();
     PixelMemory(const PixelMemory&) = delete;
     PixelMemory& operator=(const PixelMemory&) = delete;
@@ -103,7 +104,7 @@ struct JpegInfo;
 // A JPEG goes in as it is, without losing quality.
 int add_jpeg(PdfWriter& pdf, const uint8_t* data, size_t size, const JpegInfo& info);
 // photo stores it as JPEG with the quality of the options; the rest is stored without loss.
-int add_picture(PdfWriter& pdf, const Picture& p, const Options& o, bool photo, std::wstring* error);
+int add_picture(PdfWriter& pdf, const Picture& p, const Job& job, bool photo, std::wstring* error);
 
 // Size on paper in points: the one the file says, but never bigger than A4.
 void picture_points(int width, int height, double dpi_x, double dpi_y, double* w, double* h);

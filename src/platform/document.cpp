@@ -265,27 +265,20 @@ static bool save_pdf(const Job& job, const Doc& doc, Result* result)
 // Windows draws PDF files only from the disk, so there is one for a moment.
 static void save_images(const Job& job, const Doc& doc, Result* result)
 {
-    std::string pdf;
     std::vector<std::wstring> notes;
-    if (!write_doc_pdf(job, doc, [&pdf](const uint8_t* d, size_t n) { pdf.append((const char*)d, n); return true; }, &notes, &result->error))
-        return;
-    for (const std::wstring& n : notes)
-        result->note(n);
     OutputFile f; // never committed, so it always disappears
     if (!f.open(job.output_dir, file_stem(job.input), L"pdf", &result->error, false))
         return;
     const HANDLE h = CreateFileW(long_path(f.temp_path()).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY, nullptr);
-    bool ok = h != INVALID_HANDLE_VALUE;
-    for (size_t at = 0; ok && at < pdf.size();) {
-        DWORD n = 0;
-        ok = WriteFile(h, pdf.data() + at, (DWORD)std::min<size_t>(pdf.size() - at, 1u << 28), &n, nullptr) && n;
-        at += n;
-    }
-    if (!ok)
+    if (h == INVALID_HANDLE_VALUE) {
         result->error = last_error_text();
-    if (h != INVALID_HANDLE_VALUE)
-        CloseHandle(h);
-    pdf = std::string();
+        return;
+    }
+    DWORD done = 0; // in pieces smaller than 4 GB, because each one is an object of the PDF
+    const bool ok = write_doc_pdf(job, doc, [&](const uint8_t* d, size_t n) { return WriteFile(h, d, (DWORD)n, &done, nullptr) && done == n; }, &notes, &result->error);
+    CloseHandle(h);
+    for (const std::wstring& n : notes)
+        result->note(n);
     if (ok)
         render_pdf(job, f.temp_path(), result);
 }

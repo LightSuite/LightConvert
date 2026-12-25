@@ -1015,7 +1015,7 @@ static SRWLOCK s_memory_lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE s_memory_free = CONDITION_VARIABLE_INIT;
 static uint64_t s_memory_used = 0;
 
-PixelMemory::PixelMemory(const Job& job, int width, int height) : bytes_((uint64_t)width * height * 8)
+PixelMemory::PixelMemory(const Job& job, uint64_t bytes) : bytes_(bytes)
 {
     static const uint64_t most = [] {
         MEMORYSTATUSEX m;

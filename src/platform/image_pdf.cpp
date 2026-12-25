@@ -54,8 +54,9 @@ int add_jpeg(PdfWriter& pdf, const uint8_t* data, size_t size, const JpegInfo& j
                       data, size, false);
 }
 
-int add_picture(PdfWriter& pdf, const Picture& p, const Options& o, bool photo, std::wstring* error)
+int add_picture(PdfWriter& pdf, const Picture& p, const Job& job, bool photo, std::wstring* error)
 {
+    const Options& o = job.options;
     Com<IWICBitmapSource> s = p.alpha ? flatten(p.pixels.get(), o.black_background) : to_format(p.pixels.get(), p.gray ? GUID_WICPixelFormat8bppGray : GUID_WICPixelFormat24bppBGR);
     if (!s) {
         *error = error_text(WINCODEC_ERR_BADIMAGE);
@@ -89,6 +90,8 @@ int add_picture(PdfWriter& pdf, const Picture& p, const Options& o, bool photo, 
         },
         5);
     for (UINT y = 0; y < h; y += strip) {
+        if (job.cancelled())
+            return 0;
         // The last row of the strip before is the one above the first of this.
         const UINT n = std::min(strip, h - y);
         if (y)
@@ -189,7 +192,7 @@ Result engine_image_pdf(const Job& job)
         if (!in.load(i, job.options.max_side, false, &p, &r.error))
             return r;
         const PixelMemory memory(job, p.width, p.height);
-        const int id = add_picture(pdf, p, job.options, photo && !p.alpha, &r.error);
+        const int id = add_picture(pdf, p, job, photo && !p.alpha, &r.error);
         if (!id)
             return r;
         add_page(pdf, id, 1, p.width, p.height, p.dpi_x, p.dpi_y);
