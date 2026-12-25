@@ -187,6 +187,40 @@ bool read_start(const std::wstring& path, Buffer* out, size_t most)
     return !out->size || f.read_at(0, out->data.get(), out->size);
 }
 
+bool FileView::map(const std::wstring& path)
+{
+    wchar_t volume[MAX_PATH + 1];
+    LARGE_INTEGER n;
+    if (!GetVolumePathNameW(path.c_str(), volume, MAX_PATH) || GetDriveTypeW(volume) != DRIVE_FIXED)
+        return false;
+    file_ = CreateFileW(long_path(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
+    if (file_ == INVALID_HANDLE_VALUE || !GetFileSizeEx(file_, &n) || !n.QuadPart)
+        return false;
+    map_ = CreateFileMappingW(file_, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    view_ = map_ ? MapViewOfFile(map_, FILE_MAP_READ, 0, 0, 0) : nullptr;
+    size_ = (size_t)n.QuadPart;
+    return view_;
+}
+
+FileView::~FileView()
+{
+    if (view_)
+        UnmapViewOfFile(view_);
+    if (map_)
+        CloseHandle(map_);
+    if (file_ != INVALID_HANDLE_VALUE)
+        CloseHandle(file_);
+}
+
+bool FileView::open(const std::wstring& path, std::wstring* error, uint64_t limit)
+{
+    if (!map(path))
+        return read_file(path, &copy_, error, std::min<uint64_t>(limit, 2ull << 30));
+    if (size_ > limit)
+        *error = L"The file is too big for this conversion";
+    return size_ <= limit;
+}
+
 Fmt detect_file(const std::wstring& path)
 {
     Buffer head;

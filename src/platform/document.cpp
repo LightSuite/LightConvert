@@ -4,6 +4,7 @@
 #include "document_io.h"
 #include "docx.h"
 #include "engines.h"
+#include "epub.h"
 #include "html.h"
 #include "image.h"
 #include "jpeg_info.h"
@@ -14,7 +15,7 @@
 #include "zip.h"
 
 static const uint64_t kMostText = 160u << 20;   // bytes of a Markdown, HTML or text file
-static const uint64_t kMostDocx = 1024u << 20;
+static const uint64_t kMostDocx = 1024u << 20;   // and of a book
 static const uint64_t kMostImage = 64u << 20;   // bytes of each image next to the document
 static const uint64_t kMostWritten = 768u << 20; // bytes of a document
 static const wchar_t kTooBig[] = L"The document is too big: it has too much text, or millions of paragraphs, cells or pieces of text. Split it and try again";
@@ -89,20 +90,19 @@ static UINT code_page(const std::string& name)
     return windows >= 1250 && windows <= 1258 ? (UINT)windows : iso >= 2 && iso <= 15 ? 28590 + (UINT)iso : 0;
 }
 
-static std::string decode_page(const Buffer& data, Encoding wanted)
+static std::string decode_page(const uint8_t* d, size_t size, Encoding wanted)
 {
     if (wanted != Encoding::Auto)
-        return decode_text(data.data.get(), data.size, wanted);
-    const uint8_t* d = data.data.get();
-    const bool mark = data.size > 2 && ((d[0] == 0xEF && d[1] == 0xBB) || (d[0] == 0xFF && d[1] == 0xFE) || (d[0] == 0xFE && d[1] == 0xFF));
-    const std::string name = mark ? "" : html_charset(d, data.size);
+        return decode_text(d, size, wanted);
+    const bool mark = size > 2 && ((d[0] == 0xEF && d[1] == 0xBB) || (d[0] == 0xFF && d[1] == 0xFE) || (d[0] == 0xFE && d[1] == 0xFF));
+    const std::string name = mark ? "" : html_charset(d, size);
     if (name == "iso-8859-1" || name == "windows-1252" || name == "us-ascii" || name == "latin1")
-        return decode_text(d, data.size, Encoding::Windows1252);
+        return decode_text(d, size, Encoding::Windows1252);
     if (name == "utf-8" || name == "utf8") {
         // One bad character must not change all the others. But if most are bad, the page says
         // something that is not true.
         bool damaged = false;
-        std::string text = decode_text(d, data.size, Encoding::Utf8, nullptr, false, &damaged);
+        std::string text = decode_text(d, size, Encoding::Utf8, nullptr, false, &damaged);
         size_t bad = 0, all = 0;
         for (size_t at = 0; damaged && (at = text.find("\uFFFD", at)) != std::string::npos; at += 3)
             bad++;
@@ -112,11 +112,11 @@ static std::string decode_page(const Buffer& data, Encoding wanted)
             return text;
     }
     const UINT page = code_page(name);
-    const int n = page && data.size ? MultiByteToWideChar(page, 0, (const char*)d, (int)data.size, nullptr, 0) : 0;
+    const int n = page && size ? MultiByteToWideChar(page, 0, (const char*)d, (int)size, nullptr, 0) : 0;
     if (n <= 0)
-        return decode_text(d, data.size);
+        return decode_text(d, size);
     std::wstring wide((size_t)n, 0);
-    MultiByteToWideChar(page, 0, (const char*)d, (int)data.size, &wide[0], n);
+    MultiByteToWideChar(page, 0, (const char*)d, (int)size, &wide[0], n);
     return narrow(wide);
 }
 
@@ -130,11 +130,24 @@ static bool read_document(const Job& job, Doc* doc, std::wstring* error)
             *error = kTooBig;
         return good && !in.too_big;
     }
+    if (job.from == Fmt::Docx || job.from == Fmt::Epub) {
+        FileView file;
+        if (!file.open(job.input, error, kMostDocx))
+            return false;
+        // A small file that expands to a lot of images is not a document.
+        in.image_room = std::min<uint64_t>(in.image_room, (192u << 20) + 2 * (uint64_t)file.size());
+        EpubRead what;
+        what.decode = [](const uint8_t* d, size_t n) { return decode_page(d, n, Encoding::Auto); };
+        what.breaks = job.to != Fmt::Txt && job.to != Fmt::Md;
+        what.progress = [&job](double done) { job.report(done / 2); };
+        const bool good = job.from == Fmt::Docx ? read_docx(file.data(), file.size(), in, error) : read_epub(file.data(), file.size(), what, in, error);
+        if (in.too_big)
+            *error = kTooBig;
+        return good && !in.too_big;
+    }
     Buffer data;
-    if (!read_file(job.input, &data, error, job.from == Fmt::Docx ? kMostDocx : kMostText))
+    if (!read_file(job.input, &data, error, kMostText))
         return false;
-    if (job.from == Fmt::Docx) // a small file that expands to a lot of images is not a document
-        in.image_room = std::min<uint64_t>(in.image_room, (192u << 20) + 2 * (uint64_t)data.size);
     const std::wstring folder = file_folder(job.input);
     std::vector<std::wstring> near_names;
     in.load = [&](const std::string& path, std::vector<uint8_t>* out) {
@@ -145,14 +158,9 @@ static bool read_document(const Job& job, Doc* doc, std::wstring* error)
             near_names.push_back(name);
         return true;
     };
-    if (job.from == Fmt::Docx) {
-        if (!read_docx(data.data.get(), data.size, in, error))
-            return false;
-    } else {
-        const std::string text = job.from == Fmt::Html ? decode_page(data, job.options.encoding) : decode_text(data.data.get(), data.size, job.options.encoding);
-        data = Buffer();
-        (job.from == Fmt::Html ? read_html : job.from == Fmt::Md ? read_markdown : read_plain)(text, in);
-    }
+    const std::string text = job.from == Fmt::Html ? decode_page(data.data.get(), data.size, job.options.encoding) : decode_text(data.data.get(), data.size, job.options.encoding);
+    data = Buffer();
+    (job.from == Fmt::Html ? read_html : job.from == Fmt::Md ? read_markdown : read_plain)(text, in);
     // The document chooses them, and can show them so small that nobody sees them.
     if (!near_names.empty() && job.to != Fmt::Txt && format_info(job.to).family != Family::Sheet) {
         std::wstring list;

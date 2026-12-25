@@ -37,7 +37,7 @@ LightConvert turns a file into another format with what Windows already has, plu
 | PNG, JPG, GIF, BMP, TIFF, ICO, DDS, DNG, WebP\*, AVIF\*, HEIC\* | PNG, JPG, WebP, GIF, BMP, TIFF, ICO, DDS, PDF. Animated GIF also to MP4 and WMV |
 | SVG | PNG, JPG, WebP, BMP, ICO, PDF |
 | PDF | DOCX, TXT, Markdown, HTML, and its tables to XLSX, CSV, TSV and JSON. PNG, JPG (each page is an image) |
-| HTML, Markdown, TXT, DOCX | PDF, HTML, Markdown, TXT, DOCX, PNG, JPG. The tables of HTML also to XLSX, CSV, TSV and JSON |
+| HTML, Markdown, TXT, DOCX, EPUB | PDF, HTML, Markdown, TXT, DOCX, PNG, JPG. The tables of HTML also to XLSX, CSV, TSV and JSON |
 | XLSX, CSV, TSV, JSON, NDJSON | XLSX, CSV, TSV, JSON, NDJSON, HTML, Markdown, TXT, PDF, DOCX |
 | MP3, WAV, FLAC, OGG, Opus, M4A, AAC, WMA, AIFF | MP3, WAV, FLAC, M4A, WMA |
 | MP4, MOV, MKV (and WebM), AVI, WMV, 3GP | MP4, WMV, GIF, PNG, JPG (one picture), or only the sound: MP3, WAV, FLAC, M4A, WMA |
@@ -71,6 +71,7 @@ Formats are different, and a conversion cannot keep what the new one does not ha
 - **JPG** has no transparency (white behind it, or black if you choose) and loses some detail each time. **GIF** has 256 colors. **DDS** is compressed for textures.
 - **PDF** only says where each letter goes, so the paragraphs, headings, lists, columns and tables are found by looking at the page. Check the result, above all the tables without lines. Headers, footers and page numbers that repeat are left out, and so are drawings and charts. A scanned page has no text to convert. If the author does not allow to copy the text, it needs the password of the author.
 - **Documents** keep the text, headings, lists, tables, links and images, not the exact design. Complex web pages and Word files will look different. A PDF made here is a new document, not a copy of what Word prints.
+- **Books** (EPUB) keep the order of their pages, their pictures, and the bold and italics of simple styles. The ones that a shop protects against copies (DRM) are not opened.
 - **Spreadsheets** keep the values, not the formulas, charts or styles. CSV has no types: what is not clearly a number or a date stays as text, so codes such as `00123` do not change.
 - **Audio and video** are encoded again, which loses some quality, except to WAV and FLAC. Those do not bring back what an MP3 already lost.
 - **Archives** keep names, folders, dates and contents. Links and special files are skipped. ZIP keeps dates to two seconds and no Unix permissions. Names that are dangerous or not valid in Windows are changed. Archives with a password are not opened.

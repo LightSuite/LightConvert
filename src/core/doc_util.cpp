@@ -88,8 +88,10 @@ int find_name(const char* const* names, int count, const char* s, size_t n)
     while (lo <= hi) {
         const int mid = (lo + hi) / 2;
         int c = strncmp(names[mid], s, n);
-        if (!c && names[mid][n])
-            c = 1;
+        if (!c) { // s can have a zero in the middle, where strncmp ends
+            const size_t size = strlen(names[mid]);
+            c = size > n ? 1 : size < n ? -1 : 0;
+        }
         if (!c)
             return mid;
         if (c < 0)

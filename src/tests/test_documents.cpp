@@ -7,6 +7,7 @@
 #include "document_io.h"
 #include "docx.h"
 #include "engines.h"
+#include "epub.h"
 #include "files.h"
 #include "html.h"
 #include "jpeg_info.h"
@@ -364,8 +365,81 @@ static double seconds()
 }
 
 // Files made to be slow, to nest without end or to ask for too much memory.
+// A book with the files that are given, and the ones that all have.
+struct BookFile { const char* name; std::string data; };
+static std::string book_file(const std::vector<BookFile>& files, const std::string& order = "<itemref idref='a'/><itemref idref='b'/>", const std::string& more = "")
+{
+    std::string z;
+    ZipWriter w([&](const uint8_t* p, size_t n) { z.append((const char*)p, n); return true; }, [&](uint64_t at, const void* p, size_t n) { z.replace((size_t)at, n, (const char*)p, n); return true; });
+    w.add("mimetype", "application/epub+zip", 0);
+    w.add("META-INF/container.xml", "<container><rootfiles><rootfile full-path='OPS/book.opf'/></rootfiles></container>");
+    w.add("OPS/book.opf", "<package><metadata><dc:title>A &amp; B</dc:title></metadata><manifest><item id='a' href='text/one%201.xhtml' media-type='application/xhtml+xml'/><item id='b' href='text/two.xhtml' media-type='application/xhtml+xml'/>"
+                          "<item id='c' href='a.css' media-type='text/css'/><item id='n' href='nav.xhtml' media-type='application/xhtml+xml' properties='nav'/>" + more + "</manifest><spine>" + order + "</spine></package>");
+    for (const BookFile& f : files)
+        w.add(f.name, f.data);
+    w.finish();
+    return z;
+}
+
+static Doc read_book(const std::string& z, std::wstring* error = nullptr, bool breaks = false)
+{
+    Doc d;
+    DocInput in(d);
+    std::wstring e;
+    EpubRead what;
+    what.breaks = breaks;
+    what.decode = [](const uint8_t* p, size_t n) { return decode_text(p, n); };
+    const bool ok = read_epub(z.data(), z.size(), what, in, &e);
+    CHECK_MSG(ok == e.empty(), narrow(e));
+    if (error)
+        *error = e;
+    return d;
+}
+
+TEST_GROUP(books)
+{
+    // Tags that end in "/>", links between the files, places with the same name in two of them.
+    const std::string one = "<?xml version='1.0'?><html><head><title/><script src='x.js'/></head><body><h1 id='x'><a id='y'/>One</h1><p>Go to <a href='two.xhtml#x'>two</a>, <a href='../text/two.xhtml'>its start</a>, <a href='#x'>here</a> or <a href='https://example.com/a?b=1&amp;c=2'>out</a>.<br/>Next</p></body></html>";
+    const std::string two = "<html><body><h1>Two</h1><h2 id='x'>End</h2><p>Bye</p></body></html>";
+    Doc d = read_book(book_file({{"OPS/text/one 1.xhtml", one}, {"OPS/text/two.xhtml", two}}));
+    CHECK_MSG(d.title == "A & B" && write_markdown(d) == "# One\n\nGo to [two](#end), [its start](#two), [here](#one) or [out](https://example.com/a?b=1&c=2).\\\nNext\n\n# Two\n\n## End\n\nBye\n", write_markdown(d));
+    d = read_book(book_file({{"OPS/text/one 1.xhtml", one}, {"OPS/text/two.xhtml", two}}), nullptr, true);
+    CHECK(d.blocks.size() == 6 && d.blocks[2].kind == BlockKind::PageBreak);
+
+    // The order is the one of the list, and the menu of the reading app is not a page.
+    d = read_book(book_file({{"OPS/text/one 1.xhtml", "<p>1</p>"}, {"OPS/text/two.xhtml", "<p>2</p>"}, {"OPS/nav.xhtml", "<p>menu</p>"}}, "<itemref idref='n'/><itemref idref='b'/><itemref idref='a'/>"));
+    CHECK_MSG(write_markdown(d) == "2\n\n1\n", write_markdown(d));
+
+    // Bold, italics and hidden text that come from classes.
+    const std::string css = "@import 'b.css'; @font-face { src: url(x) } /* .a { font-weight: bold } */ .i, .j { font-style: italic } p.b { font-weight: bold !important } @media print { p { font-weight: bold } } .no{display:none} h1{font-weight:bold;text-align:center} .x .a{font-weight:bold} .t{text-align:left}";
+    d = read_book(book_file({{"OPS/a.css", css}, {"OPS/text/one 1.xhtml", "<h1>T</h1><p class='a t'>a <span class='z i'>b</span> <span class='b'>c</span><span class='no'>d</span></p><p class='b'>e</p>"}}, "<itemref idref='a'/>"));
+    CHECK_MSG(write_markdown(d) == "# T\n\na *b* c\n\n**e**\n" && d.blocks[0].align == 1, write_markdown(d));
+
+    // A cover inside of a drawing, and pictures from other folder.
+    const std::string gif("GIF89a\1\0\1\0\x80\0\0\0\0\0\xFF\xFF\xFF,\0\0\0\0\1\0\1\0\0\2\2D\1\0;", 35);
+    d = read_book(book_file({{"OPS/img/a b.gif", gif}, {"OPS/text/one 1.xhtml", "<div><svg><image xlink:href='../img/a%20b.gif'/></svg></div><p><img src='../img/a%20b.gif' alt='x'/></p><p><img src='../../../etc/none.gif' alt='lost'/></p>"}}, "<itemref idref='a'/>"));
+    CHECK(d.images.size() == 1 && d.blocks.size() == 3 && d.blocks[0].spans[0].image == 0 && d.blocks[1].spans[0].image == 0 && plain_text(d.blocks[2].spans) == "lost");
+
+    // Books of a shop, and damaged ones.
+    std::wstring error;
+    const auto locked = [&](const char* kind, const char* file) {
+        read_book(book_file({{"META-INF/encryption.xml", std::string("<encryption><EncryptedData><EncryptionMethod Algorithm='") + kind + "'/><CipherData><CipherReference URI='" + file + "'/></CipherData></EncryptedData></encryption>"}, {"OPS/text/one 1.xhtml", one}}), &error);
+        return error.find(L"DRM") != std::wstring::npos;
+    };
+    CHECK(locked("http://www.w3.org/2001/04/xmlenc#aes128-cbc", "OPS/text/one%201.xhtml") && !locked("http://www.idpf.org/2008/embedding", "OPS/a.otf"));
+    CHECK(!locked("http://www.w3.org/2001/04/xmlenc#aes128-cbc", "OPS/a.mp3"));
+    d = read_book(book_file({{"OPS/text/two.xhtml", two}}), &error);
+    CHECK(error.empty() && d.notes.size() == 1 && d.blocks.size() == 3);
+    read_book(book_file({}), &error);
+    CHECK(error.find(L"none of its pages") != std::wstring::npos);
+    read_book("PK\5\6" + std::string(18, '\0'), &error);
+    CHECK(!error.empty());
+}
+
 TEST_GROUP(hostile_documents)
 {
+    static const char* const names[] = {"a", "b", "tr"};
+    CHECK(find_name(names, 3, "tr", 2) == 2 && find_name(names, 3, "t", 1) == -1 && find_name(names, 3, "tr\0\0\0x", 6) == -1 && find_name(names, 3, "a\0", 2) == -1);
     const char* const pieces[] = {"[", "]", "*", "_", "**a ", "*a _b ", "`", "``a`", "<", "<a ", "<!--", "<b", "> ", "- ", "- a\n", "1. ", "![", "[a](", "[a](b", "[a]: ", "&", "&#", "\\", "~~", "|a", "|-", "a@", "http://", "www.a", "(", "[^", "<a href=\"", "\n\n>", "\n    ", "\t",
                                   "<div>", "<p><b>", "<table><tr><td>", "<ul><li>", "</b>", "<nav>", "<svg>", "<pre>", "<blockquote>", "<td rowspan=60000 colspan=1000>", "<a href=x>", "&amp;", "<img src=x>", "<h1>", "</", "]]>", "<![CDATA[", "<title>", "<q>", "<!", "<ol start=99999999999>", "<b style='x"};
     for (const char* p : pieces) {

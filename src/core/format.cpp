@@ -26,6 +26,7 @@ static const FormatInfo kFormats[] = {
     {Fmt::Md, Family::Document, true, true, Need::None, L"md", L"md markdown mdown mkd", L"Markdown"},
     {Fmt::Txt, Family::Document, true, true, Need::None, L"txt", L"txt text log", L"Plain text"},
     {Fmt::Docx, Family::Document, true, true, Need::None, L"docx", L"docx", L"Word document"},
+    {Fmt::Epub, Family::Document, true, false, Need::None, L"epub", L"epub", L"Electronic book"},
 
     {Fmt::Xlsx, Family::Sheet, true, true, Need::None, L"xlsx", L"xlsx", L"Excel workbook"},
     {Fmt::Csv, Family::Sheet, true, true, Need::None, L"csv", L"csv", L"Comma-separated values"},
@@ -209,6 +210,9 @@ static bool zip_has(const uint8_t* d, size_t size, const char* start)
 // Office files are ZIP files. Their first entries tell what they are.
 static Fmt detect_zip(const uint8_t* d, size_t size, Fmt by_name)
 {
+    // The first entry of a book is a file with what it is, and it must not be compressed.
+    if (CONTAINS("application/epub+zip") || (by_name == Fmt::Epub && CONTAINS("META-INF/container.xml")))
+        return Fmt::Epub;
     if (zip_has(d, size, "word/"))
         return Fmt::Docx;
     if (zip_has(d, size, "xl/"))

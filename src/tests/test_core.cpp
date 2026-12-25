@@ -317,6 +317,7 @@ TEST_GROUP(names_and_text_that_look_like_formats)
     CHECK(kind(std::string("\0\0\0\x08wide\0\0\0\0mdat", 16), L"a.mov") == Fmt::Mov);
     const std::string head = std::string("PK\3\4", 4) + std::string(26, '\0');
     CHECK(kind(head + "password/a.txt", L"a.zip") == Fmt::Zip && kind(head + "word/document.xml", L"a.zip") == Fmt::Docx && kind(head + "xl/workbook.xml", L"a.zip") == Fmt::Xlsx);
+    CHECK(kind(head + "mimetypeapplication/epub+zip", L"a.zip") == Fmt::Epub && kind(head + "META-INF/container.xml", L"a.epub") == Fmt::Epub && kind(head + "META-INF/container.xml", L"a.zip") == Fmt::Zip);
 }
 
 TEST_GROUP(pdf_size)

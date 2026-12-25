@@ -38,6 +38,27 @@ bool read_file(const std::wstring& path, Buffer* out, std::wstring* error, uint6
 bool read_start(const std::wstring& path, Buffer* out, size_t most); // the first bytes
 Fmt detect_file(const std::wstring& path);
 
+// The file as memory that Windows reads when it is looked at, so a big one does not use as much.
+// Only for the disks that nobody can take out, because looking at one that is gone ends the
+// program: from the others it reads all.
+class FileView {
+public:
+    FileView() = default;
+    ~FileView();
+    FileView(const FileView&) = delete;
+    FileView& operator=(const FileView&) = delete;
+    bool open(const std::wstring& path, std::wstring* error, uint64_t limit = UINT64_MAX);
+    const uint8_t* data() const { return view_ ? (const uint8_t*)view_ : copy_.data.get(); }
+    size_t size() const { return view_ ? size_ : copy_.size; }
+
+private:
+    bool map(const std::wstring& path);
+    HANDLE file_ = INVALID_HANDLE_VALUE, map_ = nullptr;
+    const void* view_ = nullptr;
+    size_t size_ = 0;
+    Buffer copy_;
+};
+
 // Reads a file at any position, for files that do not fit in memory.
 class InputFile {
 public:

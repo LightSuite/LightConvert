@@ -47,46 +47,10 @@ const PdfHelp& windows_pdf_help()
     return help;
 }
 
-// The file as memory that Windows reads when it is looked at, so a big one does not use as much.
-// Only for the disks that nobody can take out: without them, looking there ends the program.
-namespace {
-struct FileView {
-    HANDLE file = INVALID_HANDLE_VALUE, map = nullptr;
-    const void* data = nullptr;
-    size_t size = 0;
-
-    explicit FileView(const std::wstring& path)
-    {
-        wchar_t volume[MAX_PATH + 1];
-        LARGE_INTEGER n;
-        if (!GetVolumePathNameW(path.c_str(), volume, MAX_PATH) || GetDriveTypeW(volume) != DRIVE_FIXED)
-            return;
-        file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
-        if (file == INVALID_HANDLE_VALUE || !GetFileSizeEx(file, &n) || !n.QuadPart)
-            return;
-        map = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
-        data = map ? MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0) : nullptr;
-        size = (size_t)n.QuadPart;
-    }
-    ~FileView()
-    {
-        if (data)
-            UnmapViewOfFile(data);
-        if (map)
-            CloseHandle(map);
-        if (file != INVALID_HANDLE_VALUE)
-            CloseHandle(file);
-    }
-    FileView(const FileView&) = delete;
-    FileView& operator=(const FileView&) = delete;
-};
-} // namespace
-
 bool read_pdf_document(const Job& job, DocInput& in, std::wstring* error)
 {
-    const FileView view(job.input);
-    Buffer copy;
-    if (!view.data && !read_file(job.input, &copy, error))
+    FileView file;
+    if (!file.open(job.input, error))
         return false;
     PdfRead what;
     what.password = narrow(job.options.password);
@@ -94,5 +58,5 @@ bool read_pdf_document(const Job& job, DocInput& in, std::wstring* error)
     what.pictures = job.to != Fmt::Txt;
     what.tables = format_info(job.to).family == Family::Sheet;
     what.progress = [&job](double done) { job.report(done / 2); };
-    return read_pdf(view.data ? (const char*)view.data : (const char*)copy.data.get(), view.data ? view.size : copy.size, what, windows_pdf_help(), in, error);
+    return read_pdf((const char*)file.data(), file.size(), what, windows_pdf_help(), in, error);
 }

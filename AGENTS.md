@@ -29,7 +29,7 @@ Native Windows file converter of the LightSuite. One portable exe, no DLLs of it
 | `src/platform/queue` | Conversions at the same time, with a limit for each kind |
 | `src/platform/files` | Reading, and safe outputs |
 | `src/core/table*`, `csv`, `json`, `xlsx` | Tables: reading, types and writing |
-| `src/core/doc*`, `markdown`, `html`, `plain` | Documents: every reader makes a `Doc`, every writer takes one |
+| `src/core/doc*`, `markdown`, `html`, `epub`, `plain` | Documents: every reader makes a `Doc`, every writer takes one |
 | `src/core/pdf_file`, `pdf_font`, `pdf_page`, `pdf_picture` | Reading a PDF: its objects, letters, what a page paints, and pictures |
 | `src/core/pdf_read`, `src/platform/pdf_text` | From what a page paints to a `Doc`: paragraphs, columns and tables |
 | `src/platform/doc_pdf`, `pdf_fonts`, `pdf_render` | `Doc` to PDF, and pages of a PDF to images |

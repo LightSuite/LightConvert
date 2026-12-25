@@ -8,7 +8,7 @@
 enum class Fmt : uint8_t {
     None,
     Png, Jpg, Gif, Bmp, Tiff, Ico, Webp, Svg, Avif, Heic, Dds, Dng,
-    Pdf, Html, Md, Txt, Docx,
+    Pdf, Html, Md, Txt, Docx, Epub,
     Xlsx, Csv, Tsv, Json, Ndjson,
     Mp3, Wav, Flac, Ogg, Opus, M4a, Aac, Wma, Aiff,
     Mp4, Mov, Mkv, Avi, Wmv, ThreeGp,
