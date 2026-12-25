@@ -41,7 +41,7 @@ LightConvert turns a file into another format with what Windows already has, plu
 | XLSX, CSV, TSV, JSON, NDJSON | XLSX, CSV, TSV, JSON, NDJSON, HTML, Markdown, TXT, PDF, DOCX |
 | MP3, WAV, FLAC, OGG, Opus, M4A, AAC, WMA, AIFF | MP3, WAV, FLAC, M4A, WMA |
 | MP4, MOV, MKV (and WebM), AVI, WMV, 3GP | MP4, WMV, GIF, PNG, JPG (one picture), or only the sound: MP3, WAV, FLAC, M4A, WMA |
-| ZIP, TAR, TAR.GZ, 7Z | ZIP, TAR, TAR.GZ, 7Z, or a list of the files: TXT, CSV, JSON |
+| ZIP, TAR, TAR.GZ, 7Z, RAR | ZIP, TAR, TAR.GZ, 7Z, or a list of the files: TXT, CSV, JSON |
 
 \* Windows opens these with free or paid extensions of Microsoft Store. To write WebP nothing is needed:
 
@@ -51,7 +51,7 @@ LightConvert turns a file into another format with what Windows already has, plu
 | HEIC | HEIF Image Extensions and HEVC Video Extensions |
 | AVIF | HEIF Image Extensions and AV1 Video Extension |
 
-Audio and video use the codecs of Windows, so what opens inside a MOV, MKV or AVI depends on them; HEVC video needs HEVC Video Extensions. Windows N editions need the Media Feature Pack. 7Z needs the `tar.exe` of a recent Windows 11; ZIP, TAR and TAR.GZ do not.
+Audio and video use the codecs of Windows, so what opens inside a MOV, MKV or AVI depends on them; HEVC video needs HEVC Video Extensions. Windows N editions need the Media Feature Pack. 7Z and RAR need the `tar.exe` of a recent Windows 11; ZIP, TAR and TAR.GZ do not. There is no way to write RAR: its compression belongs to WinRAR.
 
 ## Download
 
@@ -120,4 +120,4 @@ Needs MinGW-w64 UCRT64 (`g++` and `windres`) in the `PATH`, and libwebp: for exa
 
 MIT. See [LICENSE](LICENSE). Part of [LightSuite](https://github.com/LightSuite).
 
-The code of others inside is [stb_vorbis](http://nothings.org/stb_vorbis/), by Sean Barrett and others (MIT or public domain), to read OGG, and the encoder of [libwebp](https://chromium.googlesource.com/webm/libwebp), of Google (BSD), to write WebP. See [THIRD-PARTY.txt](THIRD-PARTY.txt). The rest uses the image, media, PDF and drawing components of Windows, and its `tar.exe` ([libarchive](https://www.libarchive.org)) to compress and decompress 7Z.
+The code of others inside is [stb_vorbis](http://nothings.org/stb_vorbis/), by Sean Barrett and others (MIT or public domain), to read OGG, and the encoder of [libwebp](https://chromium.googlesource.com/webm/libwebp), of Google (BSD), to write WebP. See [THIRD-PARTY.txt](THIRD-PARTY.txt). The rest uses the image, media, PDF and drawing components of Windows, and its `tar.exe` ([libarchive](https://www.libarchive.org)) to compress and decompress 7Z and to decompress RAR.

@@ -6,6 +6,7 @@
 #include "archive_path.h"
 #include "engines.h"
 #include "files.h"
+#include "rar.h"
 #include "sevenz.h"
 #include "tar.h"
 #include "test_util.h"
@@ -271,6 +272,105 @@ TEST_GROUP(archive_engine)
     CHECK(left == 0);
 }
 
+// ---- RAR ----
+
+// Made with RAR 7.11: a.txt, dir/empty, dir/ñ 日.txt that is a copy of the first one, and dir.
+static const char kRar[] =
+    "Rar!\x1A\x07\x01\x00\x33\x92\xB5\xE5\x0A\x01\x05\x06\x00\x05\x01\x01\x80\x80\x00[\xFF\xAE_\x19\x02\x02\x96\x00\x06\xA3\x00 V,vg"
+    "W7b\x85\x80\x03\x00\x05\x61.txt\xC7\x8E\x13\x33\x32\xFC\x32J\x8B\x92\x43\x8D \xFFG\xE4\x95\xE2\xBB\x35\x0F\x1F\x7F\xE6k\xA2\x1D"
+    "\x02\x02\x80\x00\x06\x80\x00 V,vg\x00\x00\x00\x00\x80\x00\x00\x09\x64ir/empty\xFA\xDD\x1E$+\x02\x03\x0A\x00\x06#"
+    " V,vg\x00\x00\x00\x00\x80\x00\x00\x0E\x64ir/\xC3\xB1 \xE6\x97\xA5.txt\x09\x05\x05\x00\x05\x61.txt\xEDY\xBB"
+    "\xC6\x11\x02\x02\x00\x03\x00\x10V,vg\x80\x00\x00\x03\x64ir\x1DwVQ\x03\x05\x04\x00";
+// In the format before version 5: dir, a.txt, dir/ñ 日.txt and dir/empty.
+static const char kOldRar[] =
+    "Rar!\x1A\x07\x00\xCF\x90s\x00\x00\x0D\x00\x00\x00\x00\x00\x00\x00n\xAEt\xE0\x80#\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00"
+    "@l\x8AZ\x1D\x30\x03\x00\x10\x00\x00\x00\x64ir*\x86t\x00\x80%\x00\x09\x00\x00\x00\x09\x00\x00\x00\x02(2\xD5\xD1@l\x8AZ\x1D"
+    "0\x05\x00 \x00\x00\x00\x61.txthello old\x13\xFAt\x00\x82\x46\x00\x06\x00\x00\x00\x06\x00\x00\x00\x02i\x11\x1F"
+    "\xB6@l\x8AZ\x1D\x30&\x00 \x00\x00\x00\x64ir\x5C\xA4 _.txt\x00\x00\xAA\x64\x00i\x00r\x00\x5C\x00\xAA\xF1\x00 \x00"
+    "\xE5\x65.\x00\xAAt\x00x\x00t\x00secondM\xB5t\x00\x80)\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00@l\x8A"
+    "Z\x1D\x30\x09\x00 \x00\x00\x00\x64ir\x5C\x65mpty\xC4={\x00@\x07\x00";
+
+static bool list_rar(const std::string& s, RarList* out)
+{
+    return read_rar_list([&s](uint64_t at, void* to, size_t n) { return at <= s.size() && n <= s.size() - at && memcpy(to, s.data() + at, n); }, s.size(), out);
+}
+
+// Puts again the sums of the headers, up to the first one that is not whole.
+static void sum_headers(std::string& s)
+{
+    const auto at = [&s](size_t i) { return (size_t)(uint8_t)s[i]; };
+    for (size_t i = s[6] ? 8 : 7; i + 8 < s.size();) {
+        const size_t from = s[6] ? 4 : 2, n = s[6] ? 5 + at(i + 4) : at(i + 5) | at(i + 6) << 8;
+        if (n < 7 || n > s.size() - i)
+            return;
+        const uint32_t sum = crc32(0, s.data() + i + from, n - from);
+        for (size_t k = 0; k < from; k++)
+            s[i + k] = (char)(sum >> (8 * k));
+        // In these files the size of the data is in only one byte.
+        i += n + (s[6] ? at(i + 5) == 2 ? at(i + 7 + (at(i + 6) & 1)) & 127 : 0 : at(i + 2) == 0x74 ? at(i + 7) : 0);
+    }
+}
+
+TEST_GROUP(rar_container)
+{
+    const std::string good(kRar, sizeof kRar - 1), old(kOldRar, sizeof kOldRar - 1);
+    const std::string special = "dir/\xC3\xB1 \xE6\x97\xA5.txt";
+    RarList l;
+    CHECK(list_rar(good, &l) && !l.old && !l.solid && !l.plain && l.end && !l.extra && l.files.size() == 4);
+    if (l.files.size() == 4) {
+        const RarFile &a = l.files[0], &empty = l.files[1], &copy = l.files[2], &dir = l.files[3];
+        CHECK(a.name == "a.txt" && a.size == 35 && a.packed == 22 && a.has_crc && a.crc == crc32(0, "hello hello hello hello hello hello", 35) && !a.folder && !a.link && !a.copy && a.time);
+        CHECK(empty.name == "dir/empty" && !empty.size && !empty.packed && !empty.folder);
+        CHECK(copy.name == special && copy.copy && !copy.link && copy.at == a.at && copy.size == a.size && copy.crc == a.crc);
+        CHECK(dir.name == "dir" && dir.folder);
+    }
+    CHECK(list_rar(old, &l) && l.old && !l.plain && l.end && l.files.size() == 4);
+    if (l.files.size() == 4)
+        CHECK(l.files[0].name == "dir" && l.files[0].folder && l.files[1].name == "a.txt" && l.files[1].size == 9 && l.files[1].packed == 9 && l.files[2].name == special && l.files[3].name == "dir/empty" && l.files[3].dos.date == 0x5A8A);
+    CHECK(list_rar(good + "x", &l) && l.extra && list_rar(old + "x", &l) && l.extra);
+
+    // What tar.exe gets is a RAR too.
+    for (const std::string& s : {good, old}) {
+        CHECK(list_rar(s, &l));
+        const RarFile f = l.files[s == old];
+        RarList again;
+        CHECK(list_rar(rar_start(l) + rar_file(l, f, 12) + s.substr((size_t)f.at, (size_t)f.packed) + rar_end(l), &again) && again.old == l.old && again.plain && again.end && !again.extra && again.files.size() == 1);
+        if (again.files.size() == 1)
+            CHECK(again.files[0].name == "12" && again.files[0].size == f.size && again.files[0].packed == f.packed && again.files[0].crc == f.crc && again.files[0].method == f.method);
+    }
+
+    // One part of many, and passwords.
+    std::string s = good;
+    s[16] = 1; // flags of the archive
+    sum_headers(s);
+    CHECK(!list_rar(s, &l) && l.part);
+    s = good;
+    s[13] = 4; // kind of header
+    sum_headers(s);
+    CHECK(!list_rar(s, &l) && l.encrypted);
+    s = old;
+    s[10] = 1;
+    sum_headers(s);
+    CHECK(!list_rar(s, &l) && l.part);
+    s[10] = (char)0x80;
+    sum_headers(s);
+    CHECK(!list_rar(s, &l) && l.encrypted);
+
+    for (const std::string& from : {good, old}) {
+        for (size_t n = 0; n < from.size(); n++)
+            CHECK(!list_rar(from.substr(0, n), &l) || !l.end);
+        for (size_t i = 7; i < from.size(); i++)
+            for (const int v : {0, 1, 0x7F, 0x80, 0xFF}) {
+                s = from;
+                s[i] = (char)v;
+                sum_headers(s);
+                if (list_rar(s, &l))
+                    for (const RarFile& f : l.files)
+                        CHECK(f.at <= s.size() && f.packed <= s.size() - f.at);
+            }
+    }
+}
+
 // ---- Hostile files ----
 
 static std::string make_tar(const std::string& name, const std::string& data, uint32_t nanos = 0)
@@ -348,6 +448,21 @@ TEST_GROUP(archive_attacks)
         made = r.ok ? r.files[0] : L"";
         return r;
     };
+
+    // A RAR, and the same one with something wrong in the data. The list needs no tar.exe.
+    const std::string rars[] = {std::string(kRar, sizeof kRar - 1), std::string(kOldRar, sizeof kOldRar - 1)};
+    const std::string special = "dir/\xC3\xB1 \xE6\x97\xA5.txt", hello = "hello hello hello hello hello hello";
+    const Files inside[] = {{{"a.txt", hello}, {special, hello}, {"dir/", ""}, {"dir/empty", ""}}, {{"a.txt", "hello old"}, {special, "second"}, {"dir/", ""}, {"dir/empty", ""}}};
+    for (int i = 0; i < 2; i++) {
+        const Result r = run(rars[i], Fmt::Rar, Fmt::Zip);
+        if (r.ok)
+            CHECK(read_zip(made) == inside[i] && r.notes.empty());
+        else
+            CHECK_MSG(r.error.find(L"tar.exe") != std::wstring::npos, narrow(r.error)); // an old Windows
+        std::string bad = rars[i];
+        bad[bad.find(i ? "second" : "\x1F\x7F\xE6k") + 1] ^= 1;
+        CHECK(!run(bad, Fmt::Rar, Fmt::Zip).ok && run(rars[i], Fmt::Rar, Fmt::Csv).ok);
+    }
 
     // Names: too many folders one inside another, and what a terminal would obey.
     std::string deep = "f";

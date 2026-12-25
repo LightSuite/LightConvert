@@ -12,7 +12,7 @@ enum class Fmt : uint8_t {
     Xlsx, Csv, Tsv, Json, Ndjson,
     Mp3, Wav, Flac, Ogg, Opus, M4a, Aac, Wma, Aiff,
     Mp4, Mov, Mkv, Avi, Wmv, ThreeGp,
-    Zip, Tar, Tgz, SevenZ,
+    Zip, Tar, Tgz, SevenZ, Rar,
     Count
 };
 

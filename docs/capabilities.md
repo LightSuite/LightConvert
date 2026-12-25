@@ -57,3 +57,9 @@ says what is missing.
 
 Windows 11 has bsdtar with libarchive. It reads and writes TAR, TAR.GZ, ZIP and 7Z. Older
 versions of Windows 10 cannot write 7Z.
+
+It also reads RAR, of version 5 and before, without passwords. It crashes with names that the code
+page of Windows does not have, in 7Z and in RAR, so then it gets a copy with numbers for names.
+Tested with files of RAR 7.11: every level, solid, BLAKE2, recovery data, copies and hard links;
+and with files of the old format made by hand, stored and compressed. The old compression for text
+(PPMd) is not tested, and neither are dictionaries of more than 4 GB.

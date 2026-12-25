@@ -8,6 +8,7 @@
 #include "archive_path.h"
 #include "engines.h"
 #include "files.h"
+#include "rar.h"
 #include "sevenz.h"
 #include "table_io.h"
 #include "tar.h"
@@ -1094,25 +1095,31 @@ static bool read_tgz(const Job& job, const InputFile& in, Flow& flow, Result* re
 
 namespace {
 
-// A small 7z made by us for tar.exe, because its input must be a file. Windows deletes it when
+// A small 7z or RAR made by us for tar.exe, because its input must be a file. Windows deletes it when
 // the last program that uses it closes it, whatever happens.
 struct SevenTemp {
     OutputFile name;
     Handle file;
+    std::unique_ptr<uint8_t[]> buf;
 
     bool make(const Job& job, const InputFile& in, uint64_t at, uint64_t size, const std::string& header, Flow& flow)
     {
+        const std::string start = make_7z_start(size, header);
+        return open(job, flow) && write(start.data(), start.size(), flow) && copy(job, in, at, size, flow) && write(header.data(), header.size(), flow) && rewind();
+    }
+    bool open(const Job& job, Flow& flow)
+    {
         std::wstring error;
-        if (!name.open(job.output_dir, L"x", L"7z", &error, false))
+        if (!name.open(job.output_dir, L"x", L"tmp", &error, false))
             return flow.fail(error);
         file.h = CreateFileW(long_path(name.temp_path()).c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, CREATE_NEW,
                              FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
-        if (file.h == INVALID_HANDLE_VALUE)
-            return flow.fail(last_error_text());
-        const std::string start = make_7z_start(size, header);
-        if (!write(start.data(), start.size(), flow))
-            return false;
-        const std::unique_ptr<uint8_t[]> buf(new uint8_t[1 << 20]);
+        return file.h != INVALID_HANDLE_VALUE || flow.fail(last_error_text());
+    }
+    bool copy(const Job& job, const InputFile& in, uint64_t at, uint64_t size, Flow& flow)
+    {
+        if (!buf)
+            buf.reset(new uint8_t[1 << 20]);
         while (size) {
             const size_t n = (size_t)std::min<uint64_t>(size, 1 << 20);
             if (job.cancelled())
@@ -1124,8 +1131,12 @@ struct SevenTemp {
             at += n;
             size -= n;
         }
+        return true;
+    }
+    bool rewind()
+    {
         const LARGE_INTEGER zero = {};
-        return write(header.data(), header.size(), flow) && SetFilePointerEx(file.h, zero, nullptr, FILE_BEGIN);
+        return SetFilePointerEx(file.h, zero, nullptr, FILE_BEGIN);
     }
     bool write(const void* data, size_t size, Flow& flow)
     {
@@ -1268,6 +1279,115 @@ static bool read_7z(const Job& job, const InputFile& in, Flow& flow, TarTool& to
     return finish_tar(tar, flow, result);
 }
 
+static uint64_t add_sizes(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
+
+static bool read_rar(const Job& job, const InputFile& in, Flow& flow, TarTool* tool, Result* result)
+{
+    RarList l;
+    if (!read_rar_list([&in](uint64_t at, void* to, size_t n) { return in.read_at(at, to, n); }, in.size(), &l)) {
+        if (l.too_many)
+            return flow.too_many();
+        if (l.encrypted)
+            return flow.fail(zip_error(ZipStatus::Encrypted));
+        if (l.part)
+            return flow.fail(L"This is one part of a RAR that is in several files. Extract it with the program that made it");
+        return l.unknown ? flow.fail(L"This kind of RAR cannot be read") : flow.damaged();
+    }
+    if (!l.end)
+        result->note(L"The archive has no end mark. If it was cut, some files are missing");
+    flow.extra = l.extra;
+
+    size_t next = 0, copies = 0;
+    const auto put = [&](ArchiveEntry& e) {
+        const RarFile& f = l.files[next++];
+        e = ArchiveEntry();
+        e.name = f.name;
+        e.size = f.size;
+        e.packed = f.copy ? 0 : f.packed;
+        e.time = l.old ? from_zip_time(f.dos) : f.time;
+        e.nanos = f.nanos;
+        e.mode = f.mode;
+        e.kind = f.link ? ArchiveEntry::Link : f.folder ? ArchiveEntry::Folder : ArchiveEntry::File;
+        return flow.begin(e);
+    };
+    // The ones without data, up to the number that is given.
+    const auto put_empty = [&](size_t end) {
+        ArchiveEntry e;
+        while (next < end) {
+            if (l.files[next].link && l.files[next].copy && !flow.list) {
+                copies++;
+                next++;
+            } else if (!put(e) || !flow.end()) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (flow.list)
+        return put_empty(l.files.size());
+
+    // tar.exe gets the file as it is, or a copy, still compressed, with only the files that have
+    // data and with numbers for names. It crashes with the names that the code page of this
+    // Windows does not have.
+    SevenHeader h;
+    std::vector<size_t> sent;
+    uint64_t packed = 0;
+    for (size_t i = 0; i < l.files.size(); i++) {
+        const RarFile& f = l.files[i];
+        if (!l.plain && (f.folder || !f.packed)) {
+            if (f.size && !f.link) // they are not the size of nothing
+                return flow.damaged();
+            continue;
+        }
+        SevenFile s;
+        s.name = f.name;
+        s.size = f.folder ? 0 : f.size;
+        s.crc = f.crc;
+        s.has_crc = f.has_crc && !f.folder;
+        s.folder = f.folder;
+        h.files.push_back(s);
+        h.unpacked = add_sizes(h.unpacked, s.size);
+        packed = add_sizes(packed, f.packed);
+        sent.push_back(i);
+        if (f.size && !f.has_crc && f.hash.empty())
+            result->note(L"The RAR has no checksums, so it is not possible to know if it is damaged");
+    }
+    // Many copies of the same data also fill the disk.
+    if (!flow.expands(std::max(h.unpacked, packed)))
+        return false;
+    if (!sent.empty()) {
+        SevenTemp temp;
+        Handle direct;
+        if (l.plain) {
+            direct.h = CreateFileW(long_path(job.input).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (direct.h == INVALID_HANDLE_VALUE)
+                return flow.fail(last_error_text());
+        } else {
+            const auto write = [&](const std::string& s) { return temp.write(s.data(), s.size(), flow); };
+            if (!temp.open(job, flow) || !write(rar_start(l)))
+                return false;
+            for (size_t i = 0; i < sent.size(); i++) {
+                const RarFile& f = l.files[sent[i]];
+                if (!write(rar_file(l, f, i)) || !temp.copy(job, in, f.at, f.packed, flow))
+                    return false;
+            }
+            if (!write(rar_end(l)) || !temp.rewind())
+                return false;
+        }
+        TarReader tar;
+        connect(tar, flow);
+        size_t skipped = 0, given = 0;
+        tar.on_entry = [&](ArchiveEntry& e) { return put_empty(sent[given++]) && put(e); };
+        if (!read_with_tar(job, *tool, l.plain ? direct.h : temp.file.h, h, !l.plain, tar, &skipped))
+            return !flow.error.empty() || job.cancelled() ? false : flow.fail(L"The file is damaged, or it uses a compression that the tar.exe of this Windows does not know");
+    }
+    if (!put_empty(l.files.size()))
+        return false;
+    if (copies)
+        result->note(L"Files skipped, because the RAR only says that they are a copy of another one: " + std::to_wstring(copies));
+    return true;
+}
+
 // ---- Engine ----
 
 Result engine_archive(const Job& job)
@@ -1282,7 +1402,7 @@ Result engine_archive(const Job& job)
     OutputFile out;
     std::unique_ptr<TarTool> tool;
     std::unique_ptr<Target> target;
-    if (job.from == Fmt::SevenZ || job.to == Fmt::SevenZ) {
+    if (job.from == Fmt::SevenZ || job.to == Fmt::SevenZ || (job.from == Fmt::Rar && !list)) {
         tool.reset(new TarTool(job));
         if (job.to == Fmt::SevenZ && !tool->works())
             return fail(need_text(Need::Tar));
@@ -1293,7 +1413,7 @@ Result engine_archive(const Job& job)
         s.name = "Files";
         s.header = true;
         s.row_start.push_back(0);
-        flow.packed_known = job.from == Fmt::Zip;
+        flow.packed_known = job.from == Fmt::Zip || job.from == Fmt::Rar;
         for (const char* title : {"Name", "Size", "Packed", "Date", "Kind"})
             if (flow.packed_known || strcmp(title, "Packed"))
                 s.cells.push_back(table.make(CellType::Text, title));
@@ -1326,6 +1446,7 @@ Result engine_archive(const Job& job)
     case Fmt::Zip: ok = read_zip(job, in, flow, &r); break;
     case Fmt::Tar: ok = read_tar(job, in, flow, &r); break;
     case Fmt::Tgz: ok = read_tgz(job, in, flow, &r); break;
+    case Fmt::Rar: ok = read_rar(job, in, flow, tool.get(), &r); break;
     default: ok = read_7z(job, in, flow, *tool, &r); break;
     }
     if (flow.extra)

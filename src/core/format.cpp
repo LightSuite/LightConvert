@@ -55,6 +55,7 @@ static const FormatInfo kFormats[] = {
     {Fmt::Tar, Family::Archive, true, true, Need::None, L"tar", L"tar", L"Tar archive"},
     {Fmt::Tgz, Family::Archive, true, true, Need::None, L"tar.gz", L"tar.gz tgz taz", L"Gzipped tar archive"},
     {Fmt::SevenZ, Family::Archive, true, true, Need::Tar, L"7z", L"7z", L"7-Zip archive"},
+    {Fmt::Rar, Family::Archive, true, false, Need::Tar, L"rar", L"rar", L"RAR archive"},
 };
 static_assert(sizeof(kFormats) / sizeof(kFormats[0]) == (size_t)Fmt::Count, "one row per format");
 
@@ -318,6 +319,8 @@ Fmt detect_format(const uint8_t* d, size_t size, uint64_t total, const std::wstr
         return detect_zip(d, size, by_name);
     if (HAS(0, "7z\xBC\xAF\x27\x1C"))
         return Fmt::SevenZ;
+    if (HAS(0, "Rar!\x1A\7"))
+        return Fmt::Rar;
     if (HAS(0, "\x1F\x8B"))
         return Fmt::Tgz;
     if (HAS(257, "ustar"))
