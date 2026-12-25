@@ -23,11 +23,12 @@
 
 LightConvert turns a file into another format with what Windows already has, plus a little code of its own. Open a file, choose the format and save. Your original file is never changed or replaced: if the name exists, the new file gets a number.
 
-<!-- SCREENSHOTS: put the images in docs/screenshots and replace this comment. Use only sample files, without personal data.
 <p align="center">
-  <img src="docs/screenshots/main-window.png" alt="LightConvert main window" width="900">
+  <img src="docs/screenshots/main-window.png" alt="A photo in the list, with a preview, the size and a Save button for each format" width="900">
 </p>
--->
+<p align="center">
+  <img src="docs/screenshots/options.png" alt="The options of JPG next to a big preview, in the dark theme" width="900">
+</p>
 
 ## Formats
 
