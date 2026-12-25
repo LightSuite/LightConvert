@@ -1,5 +1,7 @@
 #include "pdf_process.h"
 
+#include <algorithm>
+
 #include "files.h"
 
 const wchar_t kPdfChild[] = L"--pdf-child";
@@ -10,7 +12,7 @@ static void close(HANDLE h)
         CloseHandle(h);
 }
 
-bool PdfProcess::start(std::wstring* error)
+bool PdfProcess::start(std::wstring* error, int seconds)
 {
     // The job ends the child when its last handle closes, so also when this program is killed.
     job_ = CreateJobObjectW(nullptr, nullptr);
@@ -21,6 +23,10 @@ bool PdfProcess::start(std::wstring* error)
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
     limit.BasicLimitInformation.ActiveProcessLimit = 1;
     limit.ProcessMemoryLimit = (SIZE_T)kPdfMostGigabytes << 30;
+    if (seconds) {
+        limit.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_TIME;
+        limit.BasicLimitInformation.PerProcessUserTimeLimit.QuadPart = seconds * 10000000ll;
+    }
     JOBOBJECT_ASSOCIATE_COMPLETION_PORT tell{nullptr, port_};
     bool ok = job_ && port_ && event_ && SetInformationJobObject(job_, JobObjectExtendedLimitInformation, &limit, sizeof limit) &&
               SetInformationJobObject(job_, JobObjectAssociateCompletionPortInformation, &tell, sizeof tell);
@@ -66,9 +72,15 @@ bool PdfProcess::start(std::wstring* error)
         ok = false;
     }
     if (!ok)
-        *error = L"Windows did not let LightConvert start the process that draws PDF files. If LightConvert.exe was moved, open it again. " + last_error_text();
+        *error = L"Windows did not let LightConvert start the process that draws this file. If LightConvert.exe was moved, open it again. " + last_error_text();
     close(end); // now the pipe breaks when the child ends
     return ok;
+}
+
+HANDLE PdfProcess::give(HANDLE h) const
+{
+    HANDLE there = nullptr;
+    return DuplicateHandle(GetCurrentProcess(), h, process_, &there, FILE_MAP_READ | FILE_MAP_WRITE, FALSE, 0) ? there : nullptr;
 }
 
 PdfProcess::~PdfProcess()
@@ -144,7 +156,31 @@ bool PdfProcess::too_big()
     DWORD what = 0;
     ULONG_PTR key = 0;
     OVERLAPPED* who = nullptr;
-    while (port_ && GetQueuedCompletionStatus(port_, &what, &key, &who, 0))
+    while (port_ && GetQueuedCompletionStatus(port_, &what, &key, &who, 0)) {
         too_big_ = too_big_ || what == JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT;
+        too_slow_ = too_slow_ || what == JOB_OBJECT_MSG_END_OF_PROCESS_TIME;
+    }
     return too_big_;
+}
+
+// ---- For the child ----
+
+bool pipe_read(HANDLE pipe, void* to, size_t size)
+{
+    char* p = static_cast<char*>(to);
+    for (DWORD n = 0; size; p += n, size -= n)
+        if (!ReadFile(pipe, p, (DWORD)std::min<size_t>(size, 1 << 20), &n, nullptr) || !n)
+            return false;
+    return true;
+}
+
+void pipe_reply(HANDLE pipe, uint32_t kind, uint32_t number, uint32_t dpi, const std::wstring& text)
+{
+    PdfReply r{};
+    DWORD n = 0;
+    r.kind = kind;
+    r.number = number;
+    r.dpi = dpi;
+    lstrcpynW(r.text, text.c_str(), sizeof r.text / sizeof(wchar_t));
+    WriteFile(pipe, &r, sizeof r, &n, nullptr); // a whole message each time
 }
