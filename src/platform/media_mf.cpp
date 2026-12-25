@@ -67,7 +67,7 @@ std::wstring codec_error(Fmt from, const GUID& subtype, HRESULT hr)
     if (hr != MF_E_TOPO_CODEC_NOT_FOUND && hr != MF_E_INVALIDMEDIATYPE && hr != MF_E_UNSUPPORTED_BYTESTREAM_TYPE && hr != E_FAIL)
         return media_error(hr);
     if (subtype == MFVideoFormat_HEVC || subtype == MFVideoFormat_HEVC_ES || subtype.Data1 == 0x31637668 || subtype.Data1 == 0x31766568)
-        return L"Needs HEVC Video Extensions from Microsoft Store";
+        return L"Needs a graphics card that decodes this kind of HEVC video, or HEVC Video Extensions from Microsoft Store";
     if (subtype == MFVideoFormat_AV1)
         return L"Needs AV1 Video Extension from Microsoft Store";
     if (subtype == MFVideoFormat_H264 || subtype == MFVideoFormat_H264_ES)

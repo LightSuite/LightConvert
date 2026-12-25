@@ -218,6 +218,7 @@ Result engine_image_pdf(const Job& job)
             r.note(std::wstring(L"Transparent areas are now ") + (job.options.black_background ? L"black" : L"white"));
         if (!job.options.strip_metadata && in.has_metadata(i))
             r.note(kNoCamera);
+        in.add_notes(&r);
         job.report((i + 1.0) / count);
     }
     if (check.damaged(job))

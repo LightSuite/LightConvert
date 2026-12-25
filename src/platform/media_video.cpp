@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
+#include "hevc_card.h"
 #include "image.h"
 
 // ---- Reading ----
@@ -11,6 +13,7 @@ static const DWORD kVideo = (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM;
 
 HRESULT VideoSource::start(double at)
 {
+    const HevcHere here;
     HRESULT hr = reader_.open(*job_, true);
     if (FAILED(hr))
         return hr;
@@ -19,7 +22,8 @@ HRESULT VideoSource::start(double at)
         return MF_E_INVALIDSTREAMNUMBER;
     native_->GetGUID(MF_MT_SUBTYPE, &codec);
     reader_->SetStreamSelection(kVideo, TRUE);
-    hr = reader_->SetCurrentMediaType(kVideo, nullptr, new_type(MFMediaType_Video, MFVideoFormat_NV12).get());
+    // Asking for the other one, Windows looks 6 seconds for somebody who changes it.
+    hr = reader_->SetCurrentMediaType(kVideo, nullptr, new_type(MFMediaType_Video, is_deep_hevc(native_.get()) ? MFVideoFormat_P010 : MFVideoFormat_NV12).get());
     if (SUCCEEDED(hr))
         hr = read_type();
     if (SUCCEEDED(hr) && at > 0)
@@ -79,10 +83,19 @@ HRESULT VideoSource::read_type()
     if (fps > 1000 || fps < 0.01)
         fps = 0;
     bitrate = get_u32(native_.get(), MF_MT_AVG_BITRATE);
-    hdr = transfer == MFVideoTransFunc_2084 || transfer == MFVideoTransFunc_HLG;
-    const UINT32 matrix = either(MF_MT_YUV_MATRIX);
+    hdr_ = transfer == MFVideoTransFunc_2084 || transfer == MFVideoTransFunc_HLG;
+    const UINT32 matrix = either(MF_MT_YUV_MATRIX), primaries = either(MF_MT_VIDEO_PRIMARIES);
     l.color.bt709 = matrix ? matrix != MFVideoTransferMatrix_BT601 : usual_bt709(l.height);
     l.color.full = range == MFNominalRange_0_255;
+    // With the numbers of the standard, that are not the ones of Windows.
+    const int colors[4] = {primaries == MFVideoPrimaries_BT2020 ? 9 : primaries == MFVideoPrimaries_DCI_P3 ? 11 : 1, transfer == MFVideoTransFunc_2084 ? 16 : transfer == MFVideoTransFunc_HLG ? 18 : 1,
+                           matrix == MFVideoTransferMatrix_BT2020_10 || matrix == MFVideoTransferMatrix_BT2020_12 ? 9 : l.color.bt709 ? 1 : 6, l.color.full};
+    if (l.deep && ColorMap::needed(colors[0], colors[1])) {
+        l.map = layout_.map;
+        if (!l.map || memcmp(colors, map_of_, sizeof(colors)))
+            l.map = std::make_shared<FrameMap>(colors[0], colors[1], colors[2], l.color.full);
+        memcpy(map_of_, colors, sizeof(colors));
+    }
     degrees = (int)(get_u32(native_.get(), MF_MT_VIDEO_ROTATION) % 360 / 90 * 90);
     layout_ = l;
     return S_OK;
@@ -122,6 +135,8 @@ bool VideoSource::read(VideoFrame* f)
             f->time = time - start_;
             f->duration = d > 0 ? d : (int64_t)(kSecond / (fps > 0 ? fps : 25));
             any_ = true;
+            if (get_u32(s.get(), kDamagedPicture))
+                note = L"The file is damaged: some pictures are missing or look wrong";
             return true;
         }
         if (flags & MF_SOURCE_READERF_ENDOFSTREAM)
@@ -201,6 +216,12 @@ bool VideoSource::open(const Job& job, double at, std::wstring* error, bool* mis
     return true;
 }
 
+void VideoSource::color_note(Result* r) const
+{
+    if (hdr_)
+        r->note(layout_.map ? L"The video has HDR colors, and the result has the usual ones" : L"The video has HDR colors and the result does not: its colors look paler");
+}
+
 bool VideoSource::next(VideoFrame* f)
 {
     if (!waiting_)
@@ -212,6 +233,24 @@ bool VideoSource::next(VideoFrame* f)
     waiting_--;
     return true;
 }
+
+// The colors of an HDR frame of 2160p take 23 ms of one processor, more than everything else.
+struct MapBands {
+    const FrameMap& map;
+    const uint8_t *y, *uv;
+    int stride, width, height;
+    uint8_t *to_y, *to_uv;
+    int to_stride;
+    volatile LONG next;
+
+    void run()
+    {
+        const int rows = 128;
+        for (int row; (row = (InterlockedIncrement(&next) - 1) * rows) < height;)
+            map.frame(y + (ptrdiff_t)row * stride, uv + (ptrdiff_t)(row / 2) * stride, stride, width, std::min(rows, height - row), to_y + (ptrdiff_t)row * to_stride, to_uv + (ptrdiff_t)(row / 2) * to_stride, to_stride);
+    }
+    static void CALLBACK worker(PTP_CALLBACK_INSTANCE, void* p, PTP_WORK) { ((MapBands*)p)->run(); }
+};
 
 FramePixels::FramePixels(const VideoFrame& f)
 {
@@ -241,7 +280,23 @@ FramePixels::FramePixels(const VideoFrame& f)
     stride = (int)pitch;
     y = p + (ptrdiff_t)l.top * pitch + left;
     uv = p + (ptrdiff_t)(l.rows + l.top / 2) * pitch + left;
-    if (l.deep) {
+    if (l.map) {
+        const int w = (width + 1) & ~1, h = (height + 1) & ~1;
+        eight_.resize((size_t)w * (h + h / 2));
+        MapBands bands = {*l.map, y, uv, stride, width, height, eight_.data(), eight_.data() + (size_t)w * h, w, 0};
+        const PTP_WORK work = height > 512 ? CreateThreadpoolWork(MapBands::worker, &bands, nullptr) : nullptr;
+        for (int i = 0; work && i < 3; i++)
+            SubmitThreadpoolWork(work);
+        bands.run();
+        if (work) {
+            WaitForThreadpoolWorkCallbacks(work, TRUE);
+            CloseThreadpoolWork(work);
+        }
+        stride = w;
+        y = eight_.data();
+        uv = y + (size_t)w * h;
+        color = YuvColor();
+    } else if (l.deep) {
         // The high byte of each number is the picture of 8 bits.
         const int w = (width + 1) & ~1, h = height, half = (h + 1) / 2;
         eight_.resize((size_t)w * (h + half));
@@ -499,8 +554,7 @@ static Result encode_video(const Job& job, bool allow_hardware)
     bool missing = false;
     if (!video.open(job, o.start, &r.error, &missing))
         return r;
-    if (video.hdr)
-        r.note(L"The video has HDR colors and the result does not: its colors look paler");
+    video.color_note(&r);
     const double seconds = wanted_seconds(o, video.seconds);
     const int64_t end = o.end > 0 ? std::llround((o.end - o.start) * kSecond) : INT64_MAX;
 

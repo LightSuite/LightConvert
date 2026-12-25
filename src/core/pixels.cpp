@@ -2,6 +2,8 @@
 // Runs for every frame of a video. Against -Os it takes 70% of the time to make pixels, for 3 KB.
 #include "pixels.h"
 
+#include "color_map.h"
+
 #include <emmintrin.h>
 
 #include <algorithm>
@@ -187,6 +189,51 @@ void yuv_to_bgra(const uint8_t* y, int y_stride, const uint8_t* uv, int uv_strid
             o[3] = 255;
         }
     }
+}
+
+PhotoRows::PhotoRows(int matrix, bool full, bool deep) : deep_(deep), base_(full ? 0 : deep ? 4096 : 16)
+{
+    double kr, kb;
+    yuv_weights(matrix, &kr, &kb);
+    // P010 has its 10 bits above, and 65535 has to be white.
+    const double kg = 1 - kr - kb, top = deep ? 65535 / 65472.0 : 1, ys = full ? top : deep ? 65535 / 56064.0 : 255 / 219.0, cs = full ? top : deep ? 65535 / 57344.0 : 255 / 224.0;
+    const auto fix = [](double v) { return (int64_t)std::llround(v * 65536); };
+    light_ = fix(ys);
+    red_ = fix(2 * (1 - kr) * cs / 16); // the mix has 16 parts
+    blue_ = fix(2 * (1 - kb) * cs / 16);
+    green_u_ = fix(2 * (1 - kb) * kb / kg * cs / 16);
+    green_v_ = fix(2 * (1 - kr) * kr / kg * cs / 16);
+}
+
+template <class T> void PhotoRows::any(const T* y, const T* near_uv, const T* far_uv, int width, T* to)
+{
+    const int half = (width + 1) / 2, middle = sizeof(T) == 1 ? 128 * 16 : 32768 * 16, white = sizeof(T) == 1 ? 255 : 65535;
+    const int blue = sizeof(T) == 1 ? 0 : 2, red = 2 - blue;
+    mixed_.resize((size_t)half * 2 + 4);
+    int* const m = &mixed_[2]; // with one more at each side
+    for (int i = 0; i < half * 2; i++)
+        m[i] = near_uv[i] * 3 + far_uv[i];
+    for (int c = 0; c < 2; c++) {
+        m[c - 2] = m[c];
+        m[half * 2 + c] = m[half * 2 - 2 + c];
+    }
+    const auto put = [white](int64_t v) { return (T)std::min<int64_t>(white, std::max<int64_t>(0, v >> 16)); };
+    for (int x = 0; x < width; x++, to += 3) {
+        const int *here = m + (x & ~1), *side = x & 1 ? here + 2 : here - 2;
+        const int64_t l = (y[x] - base_) * light_ + 32768;
+        const int u = here[0] * 3 + side[0] - middle, v = here[1] * 3 + side[1] - middle;
+        to[blue] = put(l + blue_ * u);
+        to[1] = put(l - green_u_ * u - green_v_ * v);
+        to[red] = put(l + red_ * v);
+    }
+}
+
+void PhotoRows::row(const uint8_t* y, const uint8_t* near_uv, const uint8_t* far_uv, int width, uint8_t* to)
+{
+    if (deep_)
+        any((const uint16_t*)y, (const uint16_t*)near_uv, (const uint16_t*)far_uv, width, (uint16_t*)to);
+    else
+        any(y, near_uv, far_uv, width, to);
 }
 
 void bgra_to_nv12(const uint8_t* src, int stride, int width, int height, bool bt709, uint8_t* y, uint8_t* uv, int to_stride)

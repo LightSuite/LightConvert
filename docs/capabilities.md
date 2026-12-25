@@ -1,6 +1,7 @@
 # What Windows can do
 
-LightConvert brings only two codecs: a reader of Ogg Vorbis and a writer of WebP. This is what a probe (`src/probe/probe.cpp`) found on
+LightConvert brings only two codecs: a reader of Ogg Vorbis and a writer of WebP. For HEVC it
+reads the headers and the graphics card does the rest. This is what a probe (`src/probe/probe.cpp`) found on
 Windows 11, by writing and reading real files, and what the app does with it. Codecs change with
 the edition of Windows and with extensions from the Microsoft Store, so the app asks again when
 it needs one.
@@ -13,7 +14,7 @@ it needs one.
 | ICO | yes | own writer | WIC only reads it |
 | DNG | yes | no | |
 | WebP | with Webp Image Extensions | with libwebp | WIC has no encoder for it |
-| HEIC | with HEIF and HEVC Video Extensions | no | HEIF alone opens the container and fails with `0xC00D5212` |
+| HEIC | with the graphics card, or with HEIF and HEVC Video Extensions | no | HEIF alone opens the container and fails with `0xC00D5212` |
 | AVIF | with HEIF and AV1 Video Extensions | no | see below |
 | JPEG XL | with JPEG XL Image Extension | also with it | the app only reads it. Of an animated one, the first frame |
 | JPEG XR | yes | yes | not in the app |
@@ -21,6 +22,26 @@ it needs one.
 AVIF: the decoder of Windows ignores the color matrix that the file declares. A file with the
 BT.601 matrix gives slightly different colors (200, 40, 40 becomes 214, 56, 38). The app does not
 correct it.
+
+## HEVC (Direct3D 11)
+
+Windows sells its decoder of HEVC apart, but the driver of the graphics card already has one.
+`src/core/hevc` reads the headers and says which pictures each one needs, `src/platform/hevc_card`
+gives them to the card, and `src/platform/hevc_mft` is the decoder that Media Foundation sees. The
+HEIF decoder of WIC does not use it, so `src/core/heif` and `src/platform/heic` read those photos.
+
+- 18 videos of all kinds (8 and 10 bits, wavefronts, without loss, in layers, only with key pictures) gave
+  the same numbers as FFmpeg in a card of NVIDIA and in one of AMD.
+- 300 frames of 2160p: 1.2 s and 1.3 s of processor. H.264 with the decoder of Windows, that does
+  not use the card: 1.5 s and 11.7 s.
+- NVIDIA does not accept less than 144 pixels on a side. The next card of the computer is asked.
+- Media Foundation forgets a decoder registered with `MFTRegisterLocal` when its last user calls
+  `MFShutdown`, so each video registers it. Only the thread that opens the video gets it: what
+  reads the tags of a file found it too, and with some damaged files it asked again for ever.
+- Only 4:2:0. No card can say that the data inside of a picture is damaged.
+
+HDR (PQ and HLG) and the colors of phones (Display P3) go to sRGB: white of paper is 203 nits,
+half of the light stays as it is, and what is brighter gets closer to white up to 1000 nits.
 
 ## SVG (Direct2D)
 
@@ -38,7 +59,7 @@ software target: Direct3D is not needed.
 | AIFF, Ogg | not the container | no |
 | MP4, WMV | yes | yes, H.264 and WMV |
 | MOV, MKV, AVI, 3GP | yes | no |
-| HEVC | with HEVC Video Extensions | no |
+| HEVC | with the graphics card, or with HEVC Video Extensions | no |
 
 The app reads the AIFF and Ogg containers itself. Windows N has no Media Foundation until the
 Media Feature Pack is installed: the DLLs load only when a conversion needs them, and the app

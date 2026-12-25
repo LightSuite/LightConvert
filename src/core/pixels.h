@@ -39,6 +39,22 @@ struct YuvColor {
 // Brightness and color planes of the same size to 32 bits, blue first.
 void yuv_to_bgra(const uint8_t* y, int y_stride, const uint8_t* uv, int uv_stride, int width, int height, YuvColor color, uint8_t* to, int to_stride);
 
+// Rows of a photo in NV12 or P010 to 24 bits, blue first, or to 48, red first. The color, that
+// has half the size, is smooth between its points.
+class PhotoRows {
+public:
+    PhotoRows(int matrix, bool full, bool deep);
+    // The color of the half row that is closest, and of the other one around.
+    void row(const uint8_t* y, const uint8_t* near_uv, const uint8_t* far_uv, int width, uint8_t* to);
+
+private:
+    template <class T> void any(const T* y, const T* near_uv, const T* far_uv, int width, T* to);
+    const bool deep_;
+    int64_t light_, red_, blue_, green_u_, green_v_;
+    int base_;
+    std::vector<int> mixed_;
+};
+
 // Opaque pixels to NV12 with the usual range. width and height are even.
 void bgra_to_nv12(const uint8_t* src, int stride, int width, int height, bool bt709, uint8_t* y, uint8_t* uv, int to_stride);
 

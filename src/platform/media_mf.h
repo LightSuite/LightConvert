@@ -94,6 +94,8 @@ private:
     bool lost_ = false;
 };
 static const HRESULT kNoAnswer = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+// In the samples of our decoder, when something before was missing or wrong.
+static const GUID kDamagedPicture = {0x4c8f2f0e, 0x7c0b, 0x4d8e, {0x9a, 0x51, 0x3e, 0x0d, 0x62, 0x7b, 0x11, 0xc4}};
 
 MediaFacts facts_of(const Job& job);
 static const wchar_t kCutNote[] = L"The file is incomplete: its end is missing";

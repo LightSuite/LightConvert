@@ -6,6 +6,7 @@
 
 #include "deflate.h"
 #include "engines.h"
+#include "heic.h"
 #include "jpeg_info.h"
 #include "png_writer.h"
 #include "webp.h"
@@ -444,6 +445,9 @@ bool ImageFile::open(const std::wstring& path, Fmt format, std::wstring* error, 
 {
     format_ = format;
     job_ = job;
+    tags_ = format;
+    turn_ = 0;
+    heic_ = nullptr;
     decoder_.reset();
     if (format == Fmt::Png) {
         JpegInfo exif;
@@ -451,11 +455,22 @@ bool ImageFile::open(const std::wstring& path, Fmt format, std::wstring* error, 
         InputFile f;
         lace_ = f.open(path, nullptr) && f.read_at(28, &lace, 1) && lace;
         png_exif_ = read_png(path, &exif, [&] { return job && job->cancelled(); });
-        png_turn_ = exif.orientation;
+        turn_ = exif.orientation;
     }
     if (!wic()) {
         *error = L"Windows Imaging Component is not available";
         return false;
+    }
+    if (format == Fmt::Heic) {
+        const Com<HeicPhoto> own = HeicPhoto::open(path, job);
+        if (own) {
+            heic_ = own.get();
+            decoder_ = own.as<IWICBitmapDecoder>();
+            decoder_->GetFrameCount(&count_);
+            turn_ = own->turn();
+            tags_ = Fmt::Jpg;
+            return true;
+        }
     }
     HRESULT hr = E_FAIL;
     bool known = true;
@@ -680,7 +695,7 @@ bool ImageFile::load(int index, int max_side, bool keep_deep, Picture* out, std:
         return false;
     }
     const FormatTraits t = traits(format);
-    const int turn = format_ == Fmt::Png ? png_turn_ : orientation(frame.get(), format_);
+    const int turn = turn_ ? turn_ : orientation(frame.get(), format_);
     const Com<IWICColorContext> profile = other_profile(frame.get());
     const bool shrink = max_side > 0 && (int)std::max(w, h) > max_side;
 
@@ -796,11 +811,19 @@ bool ImageFile::size(int index, int* width, int* height) const
     UINT w = 0, h = 0;
     if (!frame || FAILED(frame->GetSize(&w, &h)) || !w || !h)
         return false;
-    if ((format_ == Fmt::Png ? png_turn_ : orientation(frame.get(), format_)) > 4)
+    if ((turn_ ? turn_ : orientation(frame.get(), format_)) > 4)
         std::swap(w, h);
     *width = (int)w;
     *height = (int)h;
     return true;
+}
+
+void ImageFile::add_notes(Result* r) const
+{
+    if (heic_ && heic_->cut())
+        r->note(kCutPicture);
+    if (heic_ && heic_->facts().transparent)
+        r->note(L"The transparency of the photo is not kept");
 }
 
 uint64_t ImageFile::memory(int index, int max_side) const
@@ -839,7 +862,7 @@ bool ImageFile::has_metadata(int index) const
         return false;
     HRESULT hr;
     const Com<IWICBitmapFrameDecode> frame = frame_at(decoder_.get(), format_, (UINT)index, &hr);
-    const std::wstring ifd = ifd_path(format_);
+    const std::wstring ifd = ifd_path(tags_);
     std::vector<std::wstring> names = {ifd + L"/exif", ifd + L"/gps"};
     if (format_ != Fmt::Tiff) // scanners write their own name in every TIFF
         for (const int tag : kKeptTags)
@@ -866,7 +889,7 @@ void ImageFile::copy_metadata(int index, IWICBitmapFrameEncode* to, Fmt format) 
     Com<IWICMetadataQueryWriter> w;
     if (!r || FAILED(to->GetMetadataQueryWriter(w.put())))
         return;
-    const std::wstring a = ifd_path(format_), b = ifd_path(format);
+    const std::wstring a = ifd_path(tags_), b = ifd_path(format);
     const auto copy = [&](const std::wstring& name) {
         PROPVARIANT v;
         PropVariantInit(&v);
@@ -1478,6 +1501,7 @@ Result engine_image(const Job& job)
             r.note(L"The camera data of the photo is not kept");
         if (!job.options.strip_metadata && in.has_labels(i))
             r.note(L"Titles, tags and ratings that photo programs added are not kept");
+        in.add_notes(&r);
         if (job.to == Fmt::Gif && !p.indexed)
             r.note(L"GIF has only 256 colors, and its pixels are either solid or transparent");
         if (p.lost_depth)

@@ -66,6 +66,10 @@ Result convert(const Job& asked)
         r.too_big = true;
         r.error = L"The result is bigger than " + std::to_wstring(job.most_output >> 20) + L" MB";
     }
+    // HEIC and AVIF open when only half of what they need is there, and fail when they are drawn.
+    const Need need = format_info(job.from).read_need;
+    if (!r.ok && need != Need::None && r.error == error_text((HRESULT)0xC00D5212)) // MF_E_TOPO_CODEC_NOT_FOUND
+        r.error = need_text(need);
     r.error = clean(r.error);
     for (std::wstring& n : r.notes)
         n = clean(n);

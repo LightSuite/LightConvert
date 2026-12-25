@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include "color_map.h"
 #include "media_mf.h"
 #include "pixels.h"
 
@@ -13,6 +14,7 @@ struct FrameLayout {
     int stride = 0, rows = 0, left = 0, top = 0;
     bool deep = false; // 16 bits for each number
     YuvColor color;
+    std::shared_ptr<const FrameMap> map; // for the colors that need it
 };
 
 struct VideoFrame {
@@ -34,8 +36,8 @@ public:
     int degrees = 0;                       // clockwise turn that it needs
     double fps = 0, seconds = 0, bitrate = 0; // 0 when they are not known
 
-    bool hdr = false;
     std::wstring note;
+    void color_note(Result* r) const;
 
     uint64_t pixels() const { return pixels_; }
 
@@ -47,6 +49,8 @@ private:
     MediaReader reader_;
     Com<IMFMediaType> native_;
     HRESULT failed_ = S_OK;
+    bool hdr_ = false;
+    int map_of_[4] = {}; // what the map of the layout is made for
     FrameLayout layout_; // of the next one
     uint64_t pixels_ = 0; // that the decoder keeps for each picture
     double aspect_ = 1; // width of a pixel

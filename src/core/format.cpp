@@ -76,7 +76,7 @@ const wchar_t* need_text(Need n)
     switch (n) {
     case Need::Webp: return L"Needs WebP Image Extensions from Microsoft Store";
     case Need::Heif: return L"Needs HEIF Image Extensions from Microsoft Store";
-    case Need::Hevc: return L"Needs HEIF Image Extensions and HEVC Video Extensions from Microsoft Store";
+    case Need::Hevc: return L"Needs a graphics card that decodes HEVC, or HEIF Image Extensions and HEVC Video Extensions from Microsoft Store";
     case Need::Av1: return L"Needs HEIF Image Extensions and AV1 Video Extension from Microsoft Store";
     case Need::Jxl: return L"Needs JPEG XL Image Extension from Microsoft Store";
     case Need::MediaFoundation: return L"Needs the Media Feature Pack. This Windows edition (N) does not include it";

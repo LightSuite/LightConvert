@@ -37,6 +37,9 @@ Native Windows file converter of the LightSuite. One portable exe, no DLLs of it
 | `src/platform/pdf_process` | The process without rights that draws PDF pages and slow SVG |
 | `src/platform/crt` | Number functions of Windows instead of the ones of MinGW, that make threads wait |
 | `src/platform/media*`, `src/core/pcm`, `ogg`, `gif_writer` | Sound and video |
+| `src/core/hevc`, `src/platform/hevc_card`, `hevc_mft` | HEVC with the graphics card: headers, drawing, and the decoder for Media Foundation |
+| `src/core/heif`, `src/platform/heic` | HEIC photos, as a decoder of WIC that draws with the card |
+| `src/core/color_map` | HDR and wide colors to sRGB |
 | `src/platform/archive`, `src/core/zip`, `tar`, `sevenz`, `rar` | Archives, that go from one to another without extracting |
 | `third_party` | Code of others, with where it comes from and its license |
 | `src/platform/cli` | `LightConvert.exe --to png files...` |

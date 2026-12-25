@@ -36,8 +36,7 @@ std::wstring error_text(HRESULT hr)
         return L"The file is damaged or incomplete";
     case 0x88982F50: return L"This Windows cannot open this kind of file"; // WINCODEC_ERR_COMPONENTNOTFOUND
     case 0x88982F51: return L"Windows does not accept the size of this picture. It may be damaged"; // WINCODEC_ERR_IMAGESIZEOUTOFRANGE
-    case 0xC00D5212:  // MF_E_TOPO_CODEC_NOT_FOUND, that HEIC and AVIF give when only half of what they need is there
-        return L"Windows does not have the decoder for this file. HEIC photos need HEVC Video Extensions from Microsoft Store, and AVIF images need AV1 Video Extension";
+    case 0xC00D5212: return L"Windows does not have the decoder for this file"; // MF_E_TOPO_CODEC_NOT_FOUND
     case 0x80070013: return L"The disk is write-protected";
     case 0x800700CE: return L"The path is too long. Choose a folder with a shorter path";
     }

@@ -12,7 +12,7 @@
   <a href="#building"><img src="https://img.shields.io/badge/C%2B%2B-17-00599C?style=for-the-badge&logo=c%2B%2B&logoColor=white" alt="C++17"></a>
   <a href="#building"><img src="https://img.shields.io/badge/Framework-Win32-24292F?style=for-the-badge" alt="Win32"></a>
   <a href="#formats"><img src="https://img.shields.io/badge/Formats-44-0891B2?style=for-the-badge" alt="44 formats"></a>
-  <a href="#speed"><img src="https://img.shields.io/badge/Exe-1.7%20MB-7C3AED?style=for-the-badge" alt="One exe of 1.7 MB"></a>
+  <a href="#speed"><img src="https://img.shields.io/badge/Exe-1.8%20MB-7C3AED?style=for-the-badge" alt="One exe of 1.8 MB"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/LightSuite/LightConvert?style=for-the-badge&color=blue" alt="MIT License"></a>
 </p>
 <p align="center">
@@ -26,7 +26,7 @@
   <a href="#building">Building</a>
 </p>
 
-LightConvert turns a file into another format with what Windows already has, plus a little code of its own: the exe has 1.7 MB, opens in the blink of an eye and uses 3 MB of memory while it waits. Open a file, choose the format and save. Your original file is never changed or replaced: if the name exists, the new file gets a number.
+LightConvert turns a file into another format with what Windows already has, plus a little code of its own: the exe has 1.8 MB, opens in the blink of an eye and uses 3 MB of memory while it waits. Open a file, choose the format and save. Your original file is never changed or replaced: if the name exists, the new file gets a number.
 
 <p align="center">
   <img src="docs/screenshots/main-window.png" alt="A photo in the list, with a preview, the size and a Save button for each format" width="900">
@@ -62,16 +62,18 @@ LightConvert turns a file into another format with what Windows already has, plu
 | MP4, MOV, MKV (and WebM), AVI, WMV, 3GP | MP4, WMV, GIF, PNG, JPG (one picture), or only the sound: MP3, WAV, FLAC, M4A, WMA |
 | ZIP, TAR, TAR.GZ, 7Z, RAR | ZIP, TAR, TAR.GZ, 7Z, or a list of the files: TXT, CSV, JSON |
 
-\* Windows opens these with free or paid extensions of Microsoft Store. To write WebP nothing is needed:
+\* These need something more to open. To write WebP nothing is needed:
 
 | Format | Needs |
 |---|---|
+| HEIC | A graphics card that decodes HEVC, as almost all since 2016. Without it, HEIF Image Extensions and HEVC Video Extensions |
 | WebP | WebP Image Extensions |
-| HEIC | HEIF Image Extensions and HEVC Video Extensions |
 | AVIF | HEIF Image Extensions and AV1 Video Extension |
 | JPEG XL | JPEG XL Image Extension |
 
-Audio and video use the codecs of Windows, so what opens inside a MOV, MKV or AVI depends on them; HEVC video needs HEVC Video Extensions. Windows N editions need the Media Feature Pack. 7Z and RAR need the `tar.exe` of a recent Windows 11; ZIP, TAR and TAR.GZ do not. There is no way to write RAR: its compression belongs to WinRAR.
+The extensions are in Microsoft Store. All are free but HEVC Video Extensions.
+
+Audio and video use the codecs of Windows, so what opens inside a MOV, MKV or AVI depends on them. HEVC, the video of iPhone and many cameras, uses the graphics card in the same way as HEIC photos; the kinds with 4:2:2 or 4:4:4 colors do not open. The colors of HDR videos become the usual ones, so they look right on any screen. Windows N editions need the Media Feature Pack. 7Z and RAR need the `tar.exe` of a recent Windows 11; ZIP, TAR and TAR.GZ do not. There is no way to write RAR: its compression belongs to WinRAR.
 
 ## Speed
 
@@ -83,6 +85,7 @@ Measured with the whole program, from the start to the end, on a Ryzen 9 9900X w
 | CSV of 80,000 rows to Excel | 0.26 s | 16 MB |
 | Photo of 24 megapixels, JPG to PNG | 0.21 s | 59 MB |
 | 50 photos of 24 megapixels to JPG of 1920 pixels | 0.39 s | 490 MB |
+| 20 HEIC photos of 12 megapixels to JPG | 0.65 s | 438 MB |
 | 4 minutes of WAV to MP3 | 0.88 s | 26 MB |
 | 20 seconds of 1080p video to MP4 of 720p | 3.3 s | 633 MB |
 

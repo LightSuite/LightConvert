@@ -16,8 +16,7 @@ Result video_to_gif(const Job& job)
     bool missing = false;
     if (!video.open(job, o.start, &r.error, &missing))
         return r;
-    if (video.hdr)
-        r.note(L"The video has HDR colors and the result does not: its colors look paler");
+    video.color_note(&r);
     double seconds = video.seconds > 0 ? video.seconds : 0;
     if (o.end > 0 && (seconds <= 0 || o.end < seconds))
         seconds = o.end;
@@ -113,8 +112,7 @@ Result video_to_picture(const Job& job)
         if (o.start > 0 || most > 12)
             break;
     }
-    if (best->hdr)
-        r.note(L"The video has HDR colors and the result does not: its colors look paler");
+    best->color_note(&r);
     FrameShaper shape;
     shape.plan(*best, o.video_height, 0);
     if (!o.video_height && shape.width != best->show_width)

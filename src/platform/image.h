@@ -32,12 +32,15 @@ struct Picture {
     double dpi_x = 0, dpi_y = 0; // 0 when the file does not say
 };
 
+class HeicPhoto;
+
 // The whole file: usually one picture, several in TIFF and GIF.
 class ImageFile {
 public:
     // With a job, a long decode stops when the job does.
     bool open(const std::wstring& path, Fmt format, std::wstring* error, const Job* job = nullptr);
     int count() const { return (int)count_; }
+    void add_notes(Result* r) const; // what was lost when loading
 
     // Size after turning it, without decoding.
     bool size(int index, int* width, int* height) const;
@@ -56,7 +59,9 @@ private:
     const Job* job_ = nullptr;
     Com<IWICBitmapDecoder> decoder_;
     Fmt format_ = Fmt::None;
-    int png_turn_ = 1;       // WIC does not read the EXIF data of a PNG
+    const HeicPhoto* heic_ = nullptr; // the decoder, when it is ours
+    Fmt tags_ = Fmt::None;   // where the data of the camera is, as if it was one of these
+    int turn_ = 0;           // when WIC does not know it, for PNG and HEIC
     bool png_exif_ = false;
     bool lace_ = false;      // interlaced PNG
     UINT count_ = 0;
