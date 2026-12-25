@@ -245,6 +245,22 @@ TEST_GROUP(damaged_pictures)
     CHECK(!bad(j) && bad(j.substr(0, j.size() - 2)));
 }
 
+TEST_GROUP(errors_of_pictures)
+{
+    // What Windows says of damaged pictures, with its extensions installed: no codes for the person.
+    for (const unsigned long hr : {0x80004003ul, 0x80004005ul, 0x8007000Eul, 0x88982F51ul, 0x88982F60ul, 0xC00D36BEul, 0xC00D36CBul}) {
+        const std::wstring text = error_text((HRESULT)hr);
+        CHECK_MSG(text.find(L"damaged") != std::wstring::npos && text.find(L"0x") == std::wstring::npos, narrow(text));
+    }
+    const std::wstring dir = test_folder(), file = dir + L"\\a.png", photo = dir + L"\\b.webp";
+    CHECK(put(file, png(64, 48, 8, 2, true)));
+    const Result r = run(file, Fmt::Png, Fmt::Webp);
+    const std::string w = r.ok ? get(r.files[0]) : "";
+    CHECK(w.size() > 60 && put(photo, w.substr(0, 40)));
+    const Result cut = run(photo, Fmt::Webp, Fmt::Png);
+    CHECK_MSG(!cut.ok && cut.files.empty() && (cut.error == L"The file is damaged or incomplete" || cut.error == need_text(Need::Webp)), narrow(cut.error));
+}
+
 TEST_GROUP(empty_files)
 {
     const std::wstring dir = test_folder();

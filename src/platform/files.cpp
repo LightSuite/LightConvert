@@ -22,7 +22,8 @@ std::wstring error_text(HRESULT hr)
     case 0x80070021: return L"Another program is using the file. Close it and try again";
     case 0x80070027:
     case 0x80070070: return L"The disk is full. Free some space and try again";
-    case 0x8007000E: return L"There is not enough memory for this file";
+    case 0x8007000E: return L"There is not enough memory for this file. If it is small, it may be damaged"; // a wrong size inside asks for too much
+    case 0x80004003: // E_POINTER, of a damaged AVIF
     case 0x80004005: return L"Windows could not convert this file. It may be damaged or incomplete"; // E_FAIL, that says nothing: a JPEG XL cut in half gives it
     case 0x80070570:
     case 0x88982F60:  // WINCODEC_ERR_BADIMAGE
@@ -31,13 +32,17 @@ std::wstring error_text(HRESULT hr)
     case 0x88982F07:  // WINCODEC_ERR_UNKNOWNIMAGEFORMAT
     case 0x88982F62:  // WINCODEC_ERR_FRAMEMISSING
     case 0x88982F63:  // WINCODEC_ERR_BADMETADATAHEADER
+    case 0xC00D36BE:  // MF_E_INVALID_FILE_FORMAT, of the extensions for WebP, AVIF and HEIC
         return L"The file is damaged or incomplete";
     case 0x88982F50: return L"This Windows cannot open this kind of file"; // WINCODEC_ERR_COMPONENTNOTFOUND
-    case 0xC00D5212:  // MF_E_TOPO_CODEC_NOT_FOUND, that HEIC gives when only half of what it needs is there
-        return L"Windows does not have the decoder for this file. HEIC photos need HEVC Video Extensions from Microsoft Store";
+    case 0x88982F51: return L"Windows does not accept the size of this picture. It may be damaged"; // WINCODEC_ERR_IMAGESIZEOUTOFRANGE
+    case 0xC00D5212:  // MF_E_TOPO_CODEC_NOT_FOUND, that HEIC and AVIF give when only half of what they need is there
+        return L"Windows does not have the decoder for this file. HEIC photos need HEVC Video Extensions from Microsoft Store, and AVIF images need AV1 Video Extension";
     case 0x80070013: return L"The disk is write-protected";
     case 0x800700CE: return L"The path is too long. Choose a folder with a shorter path";
     }
+    if (HRESULT_FACILITY(hr) == 13) // the other codes of Media Foundation say nothing to anybody
+        return error_text(E_FAIL);
     wchar_t* text = nullptr;
     const DWORD n = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, (DWORD)hr,
                                    MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US), reinterpret_cast<wchar_t*>(&text), 0, nullptr);
