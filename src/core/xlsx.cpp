@@ -1342,7 +1342,7 @@ public:
         Encoding encoding = Encoding::Utf8;
         std::string all;
         status_ = ZipStatus::Damaged;
-        if (!zip_.same_name(e))
+        if (!zip_.agrees(e))
             return false;
         status_ = zip_.extract(
             e,

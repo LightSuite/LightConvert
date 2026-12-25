@@ -105,7 +105,7 @@ static bool ends_with(const std::wstring& s, const wchar_t* tail)
 static size_t ext_length(const std::wstring& name)
 {
     const std::wstring low = lower(name);
-    if (low.size() > 7 && ends_with(low, L".tar.gz"))
+    if (low.size() >= 7 && ends_with(low, L".tar.gz"))
         return 6;
     const size_t dot = low.rfind(L'.');
     if (dot == std::wstring::npos)
@@ -123,7 +123,7 @@ static size_t ext_length(const std::wstring& name)
 Fmt format_from_name(const std::wstring& name)
 {
     std::wstring ext = lower(name.substr(name_start(name)));
-    if (ext.find(L'.') != std::wstring::npos)
+    if (ext.find(L'.') != std::wstring::npos && ext != L"tar.gz")
         ext = ext.substr(ext.size() - ext_length(ext));
     if (ext.empty())
         return Fmt::None;

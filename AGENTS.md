@@ -28,4 +28,10 @@ Native Windows file converter of the LightSuite. One portable exe, no DLLs of it
 | `src/platform/engines.h` | One function for each engine; `convert()` chooses |
 | `src/platform/queue` | Conversions at the same time, with a limit for each kind |
 | `src/platform/files` | Reading, and safe outputs |
+| `src/core/table*`, `csv`, `json`, `xlsx` | Tables: reading, types and writing |
+| `src/core/doc*`, `markdown`, `html`, `plain` | Documents: every reader makes a `Doc`, every writer takes one |
+| `src/platform/doc_pdf`, `pdf_fonts`, `pdf_render` | `Doc` to PDF, and pages of a PDF to images |
+| `src/platform/media*`, `src/core/pcm`, `ogg`, `gif_writer` | Sound and video |
+| `src/platform/archive`, `src/core/zip`, `tar`, `sevenz` | Archives, that go from one to another without extracting |
+| `third_party` | Code of others, with where it comes from and its license |
 | `src/platform/cli` | `LightConvert.exe --to png files...` |

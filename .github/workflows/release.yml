@@ -1,0 +1,111 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+permissions: {}
+
+# Every action is pinned to the full commit of its version, because a tag can be moved to other
+# code. To update one, take the commit from its releases page, here and in ci.yml.
+
+jobs:
+  # Compilers, tests and installers of others run here, so this job can only read.
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check the tag
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & scripts\release-local.ps1 -CheckTag $env:TAG
+          git merge-base --is-ancestor HEAD origin/main
+          if ($LASTEXITCODE -ne 0) { throw "The commit of $env:TAG is not in main" }
+      # Without cache: another run could have written it.
+      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
+        with:
+          msystem: UCRT64
+          release: false
+          update: false
+          cache: false
+          install: mingw-w64-ucrt-x86_64-gcc
+      - name: Install Inno Setup
+        shell: pwsh
+        env:
+          # The hash is the one of its manifest in microsoft/winget-pkgs. Change both together.
+          INNO_VERSION: '6.7.3'
+          INNO_SHA256: '9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:INNO_VERSION -or $env:INNO_SHA256 -notmatch '^[0-9A-Fa-f]{64}$') { throw 'INNO_VERSION and INNO_SHA256 are not set in release.yml' }
+          $file = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
+          Invoke-WebRequest "https://github.com/jrsoftware/issrc/releases/download/is-$($env:INNO_VERSION -replace '\.', '_')/innosetup-$env:INNO_VERSION.exe" -OutFile $file
+          $hash = (Get-FileHash $file -Algorithm SHA256).Hash
+          if ($hash -ne $env:INNO_SHA256) { throw "Inno Setup has the hash $hash, not the expected one" }
+          $setup = Start-Process $file -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$env:RUNNER_TEMP\inno`"" -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "Inno Setup install failed with exit code $($setup.ExitCode)" }
+      - name: Build, test and package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
+          & scripts\release-local.ps1 -Iscc "$env:RUNNER_TEMP\inno\ISCC.exe"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  # The only one that can write. It does not run anything of the repository.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # The settings of the repository can ask for an approval in this environment.
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: dist
+          path: dist
+      - name: Check the files
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          name="LightConvert-$TAG-win64"
+          sha256sum --check --strict "$name.zip.sha256" "$name-setup.exe.sha256"
+          [ "$(ls | wc -l)" = 4 ]
+      - name: Attest build provenance
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.zip
+            dist/*-setup.exe
+      # It fails when the release exists: files that somebody could already have do not change.
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" dist/* --verify-tag --title "LightConvert $TAG" --generate-notes

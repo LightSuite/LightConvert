@@ -1420,8 +1420,10 @@ bool DocxReader::run(const void* data, size_t size, std::wstring* error)
         fix_text(xml);
         numbering(xml);
     }
-    const ZipEntry* e = zip_.find(name);
-    const ZipStatus got = e ? zip_.extract(*e, &xml, budget_) : ZipStatus::Damaged;
+    // Two parts with the name, or two names for the part: another program would read another text.
+    bool again = false;
+    const ZipEntry* e = zip_.find(name, &again);
+    const ZipStatus got = e && !again && zip_.agrees(*e) ? zip_.extract(*e, &xml, budget_) : ZipStatus::Damaged;
     if (got != ZipStatus::Ok) {
         *error = zip_error(got);
         return false;

@@ -115,8 +115,6 @@ ZipStatus ZipReader::open(ReadAt read, uint64_t size)
         if (p[5] == 3) // made in Unix
             e.link = (attributes >> 16 & 0xF000) == 0xA000;
         e.name = entry_name(p + 46, name, flags & 0x800);
-        e.folder = (!e.name.empty() && e.name.back() == '/') || (attributes & 0x10);
-
         const uint8_t* x = p + 46 + name;
         const uint8_t* x_end = x + extra;
         while (x_end - x >= 4) {
@@ -134,6 +132,8 @@ ZipStatus ZipReader::open(ReadAt read, uint64_t size)
             }
             x += 4 + n;
         }
+        // What says that it is a folder but has data is a file, or the data would be lost.
+        e.folder = !e.size && ((!e.name.empty() && e.name.back() == '/') || (attributes & 0x10));
         e.offset += shift;
         if (e.offset >= size || e.packed > size)
             return ZipStatus::Damaged;
@@ -157,21 +157,37 @@ static bool same_ignoring_case(const std::string& x, const std::string& y)
     return true;
 }
 
-const ZipEntry* ZipReader::find(const std::string& name) const
+const ZipEntry* ZipReader::find(const std::string& name, bool* again) const
 {
+    const ZipEntry* first = nullptr;
     for (const ZipEntry& e : entries_)
-        if (same_ignoring_case(e.name, name))
-            return &e;
-    return nullptr;
+        if (same_ignoring_case(e.name, name)) {
+            if (first)
+                *again = true;
+            else
+                first = &e;
+            if (!again || *again)
+                break;
+        }
+    return first;
 }
 
-bool ZipReader::same_name(const ZipEntry& e) const
+bool ZipReader::agrees(const ZipEntry& e) const
 {
-    uint8_t h[30];
-    if (!read_(e.offset, h, 30) || u32(h) != 0x04034B50)
+    std::string h(30 + e.name.size(), 0); // almost always with the name
+    if (!read_(e.offset, &h[0], h.size()))
         return false;
-    std::string name(u16(h + 26), 0);
-    return (name.empty() || read_(e.offset + 30, &name[0], name.size())) && same_ignoring_case(entry_name((const uint8_t*)name.data(), name.size(), u16(h + 6) & 0x800), e.name);
+    const uint8_t* p = (const uint8_t*)h.data();
+    const size_t n = u16(p + 26);
+    const bool utf8 = u16(p + 6) & 0x800;
+    if (u16(p + 8) != e.method)
+        return false;
+    if (n > e.name.size()) {
+        h.resize(30 + n);
+        if (!read_(e.offset + 30, &h[30], n))
+            return false;
+    }
+    return same_ignoring_case(entry_name((const uint8_t*)h.data() + 30, n, utf8), e.name);
 }
 
 ZipStatus ZipReader::extract(const ZipEntry& e, const ByteSink& out, uint64_t limit) const

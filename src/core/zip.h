@@ -37,15 +37,15 @@ public:
     ZipStatus open(const void* data, size_t size); // data must outlive the reader
 
     const std::vector<ZipEntry>& entries() const { return entries_; }
-    const ZipEntry* find(const std::string& name) const; // ignores case, as Office does
-
-    // True if the header before the data has the same name as the list at the end. Another reader
-    // could take the data for something else. Old programs do it in archives that are good.
-    bool same_name(const ZipEntry& e) const;
+    // Ignores case, as Office does. again says if there is another one with the name.
+    const ZipEntry* find(const std::string& name, bool* again = nullptr) const;
 
     // Checks the size and the checksum. limit is the most bytes it can give.
     ZipStatus extract(const ZipEntry& e, const ByteSink& out, uint64_t limit) const;
     ZipStatus extract(const ZipEntry& e, std::string* out, uint64_t limit) const;
+    // False when the header before the data says another name or method than the index at the
+    // end, which is the one that entries() has. Other programs can use that one. It ignores case.
+    bool agrees(const ZipEntry& e) const;
 
 private:
     ReadAt read_;

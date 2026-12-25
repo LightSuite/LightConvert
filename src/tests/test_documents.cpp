@@ -608,6 +608,22 @@ TEST_GROUP(reviewed_documents)
     d = read_word(cut);
     CHECK(noted(d, L"incomplete") && text_size(d) == 20 && !noted(read_word(word), L"incomplete"));
 
+    // Two documents in one file: other programs could show the other.
+    const auto refused = [](const std::string& s) {
+        Doc x;
+        DocInput in(x);
+        std::wstring error;
+        return !read_docx(s.data(), s.size(), in, &error) && !error.empty();
+    };
+    std::string twice;
+    ZipWriter t([&](const uint8_t* p, size_t n) { twice.append((const char*)p, n); return true; }, [&](uint64_t at, const void* p, size_t n) { twice.replace((size_t)at, n, (const char*)p, n); return true; });
+    for (const char* name : {"word/document.xml", "Word/document.xml"})
+        t.add(name, "<w:document><w:body><w:p><w:r><w:t>text</w:t></w:r></w:p></w:body></w:document>", 0);
+    t.finish();
+    CHECK(refused(twice) && !refused(cut));
+    cut.replace(cut.find("document.xml"), 12, "documenZ.xml");
+    CHECK(refused(cut));
+
     // A piece of HTML inside of Markdown does not add to the list before it, that is read later.
     SAME(md("- *a*\n\n<ul><p>*b*</p></ul>"), "L0 {i:a}\nP1 *b*\n");
 }
