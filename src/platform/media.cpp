@@ -1,6 +1,7 @@
 #include <new>
 
 #include "engines.h"
+#include "image.h"
 #include "media_mf.h"
 
 static Result convert_media(const Job& job)
@@ -44,17 +45,18 @@ static Result run(const Job& job)
 
 // A conversion in its own thread. It has a copy of everything, because it can last longer than
 // the one who asked for it.
-struct MediaWork {
-    Job job;
-    OutputCount output;
+struct MediaWork : Job {
+    OutputCount written;
     std::atomic<bool> stop{false};
-    std::atomic<double> progress{0};
+    std::atomic<double> done{0};
     Result result;
     bool failed = false, no_memory = false;
     const HANDLE ended = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    std::atomic<PixelMemory*> memory{nullptr};
     std::atomic<int> owners{2};
     void release()
     {
+        delete memory.exchange(nullptr); // a thread that is left behind keeps no turn of the others
         if (!--owners) {
             CloseHandle(ended);
             delete this;
@@ -67,7 +69,7 @@ struct MediaWork {
         {
             const ComThread com;
             try {
-                w->result = run(w->job);
+                w->result = run(*w);
             } catch (const std::bad_alloc&) {
                 w->no_memory = true;
             } catch (const std::exception&) {
@@ -80,15 +82,22 @@ struct MediaWork {
     }
 };
 
+void reserve_encoder(const Job& job, int width, int height)
+{
+    MediaWork& w = const_cast<MediaWork&>(static_cast<const MediaWork&>(job));
+    delete w.memory.exchange(nullptr);
+    delete w.memory.exchange(new PixelMemory(job, (uint64_t)width * height * 450));
+}
+
 // Any call to Windows can stay for ever with a damaged file or a bad driver. Nobody can end it
 // from outside, so after a stop it gets a moment to clean and then it is left behind.
 Result engine_media(const Job& job)
 {
     MediaWork* const w = new MediaWork;
-    w->job = job;
-    w->job.cancel = &w->stop;
-    w->job.output = &w->output;
-    w->job.progress = [w](double done) { w->progress.store(done, std::memory_order_relaxed); };
+    static_cast<Job&>(*w) = job;
+    w->cancel = &w->stop;
+    w->output = &w->written;
+    w->progress = [w](double done) { w->done.store(done, std::memory_order_relaxed); };
     const HANDLE h = CreateThread(nullptr, 0, MediaWork::thread, w, CREATE_SUSPENDED, nullptr);
     if (!h) {
         w->owners = 1;
@@ -108,13 +117,13 @@ Result engine_media(const Job& job)
                 return stopped();
             }
         }
-        const double done = w->progress.load(std::memory_order_relaxed);
+        const double done = w->done.load(std::memory_order_relaxed);
         if (done != told)
             job.report(told = done);
     }
     const Result r = std::move(w->result);
     if (job.output)
-        job.output->refused = w->output.refused.load();
+        job.output->refused = w->written.refused.load();
     const bool failed = w->failed, no_memory = w->no_memory;
     w->release();
     if (no_memory) // convert() has the words for these

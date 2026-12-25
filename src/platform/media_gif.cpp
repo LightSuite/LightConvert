@@ -212,6 +212,7 @@ Result gif_to_video(const Job& job)
     const double seconds = (std::min(total, (double)end) - (double)start) / 100;
     if (seconds <= 0)
         return fail(L"The file is shorter than the start that was chosen");
+    reserve_encoder(job, ow, oh);
     VideoWriter writer(job, nullptr);
     hr = writer.open(out.temp_path(), ow, oh, fps, video_bitrate(ow, oh, fps, o.quality, wmv), AudioPlan(), false);
 

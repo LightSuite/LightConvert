@@ -205,6 +205,11 @@ bool write_tags(const std::wstring& path, Fmt format, const Tags& tags);
 enum class CopyStatus { No, Done };
 CopyStatus copy_media(const Job& job, Result* r);
 
+// Waits until there is memory for a video encoder, that takes near 450 bytes for each pixel: 1 GB
+// for 1080p and 3 GB for 4K. It is kept until the conversion ends. The job must be the one that
+// the engine got, and not a copy.
+void reserve_encoder(const Job& job, int width, int height);
+
 Result convert_audio(const Job& job);
 Result convert_video(const Job& job);
 Result video_to_gif(const Job& job);

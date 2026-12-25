@@ -16,9 +16,10 @@ Lane lane_of(Fmt from, Fmt to)
     return a == Family::Image ? Lane::Image : Lane::Data;
 }
 
-int lane_limit(Lane, int cores)
+int lane_limit(Lane lane, int cores)
 {
-    return cores;
+    // A video already uses several processors and near 1 GB of memory: from 4 on there is nothing to win.
+    return lane == Lane::Video ? std::max(1, std::min(4, cores / 4)) : cores;
 }
 
 Queue::Queue(int most) : most_(most)

@@ -545,6 +545,7 @@ static Result encode_video(const Job& job, bool allow_hardware)
     OutputFile out;
     if (!out.open(job, &r.error, false))
         return r;
+    reserve_encoder(job, shape.width, shape.height);
     VideoWriter writer(job, std::move(audio));
     const bool hardware = allow_hardware && !wmv && worth_hardware(shape.width, shape.height, seconds * (fps > 0 ? fps : 30));
     HRESULT hr = writer.open(out.temp_path(), shape.width, shape.height, fps, bitrate, plan, hardware);

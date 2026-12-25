@@ -1,5 +1,6 @@
 #include "engines.h"
 #include "files.h"
+#include "queue.h"
 #include "test_util.h"
 
 // What must never fail: the files of the user stay as they are, and nothing is left behind.
@@ -92,6 +93,13 @@ TEST_GROUP(internet_mark)
     CHECK(put(job.input + mark, "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://example.com/private\r\n"));
     r = convert(job);
     CHECK(r.ok && r.files.size() == 1 && get(r.files[0] + mark) == "[ZoneTransfer]\r\nZoneId=3\r\n");
+}
+
+TEST_GROUP(lanes)
+{
+    CHECK(lane_limit(Lane::Image, 6) == 6 && lane_limit(Lane::Audio, 24) == 24);
+    CHECK(lane_limit(Lane::Video, 2) == 1 && lane_limit(Lane::Video, 8) == 2 && lane_limit(Lane::Video, 64) == 4);
+    CHECK(lane_of(Fmt::Gif, Fmt::Mp4) == Lane::Video && lane_of(Fmt::Mp4, Fmt::Mp3) == Lane::Audio && lane_of(Fmt::Zip, Fmt::Csv) == Lane::Archive && lane_of(Fmt::Docx, Fmt::Pdf) == Lane::Data);
 }
 
 TEST_GROUP(output_limit)
