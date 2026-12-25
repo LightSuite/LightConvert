@@ -673,6 +673,8 @@ int App::options_view(Ui& ui, const RECT& r, uint32_t id, Fmt from, Fmt to, Opti
         if (((to == Fmt::Jpg || to == Fmt::Tiff) && engine != Engine::Svg) || (to == Fmt::Pdf && (from == Fmt::Jpg || mixed)))
             toggle("strip", L"Remove camera data", &Options::strip_metadata);
     }
+    if (engine == Engine::Document && from != Fmt::Txt && (to == Fmt::Html || to == Fmt::Docx || to == Fmt::Md))
+        toggle("strip", L"Remove camera data", &Options::strip_metadata); // of the pictures inside
     if (engine == Engine::PdfRender || (engine == Engine::Document && image_out)) {
         numbers("dpi", L"Resolution", {72, 96, 150, 200, 300, 400, 600}, L"", L" dpi", &Options::dpi);
         if (to == Fmt::Jpg)

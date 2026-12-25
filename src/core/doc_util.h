@@ -18,6 +18,9 @@ void add_note(std::vector<std::wstring>* notes, const wchar_t* text); // once
 static const int kMaxQuote = 16;    // deeper quotes and lists stay at this depth
 static const int kMaxListLevel = 8; // 0 to 8, as in Word
 
+// More or less what the pieces of a Doc use in memory, for DocInput::used.
+static const size_t kSpanBytes = 100, kCellBytes = 40;
+
 // What a reader works with. It never opens anything by itself.
 struct DocInput {
     Doc& doc;
@@ -27,13 +30,16 @@ struct DocInput {
     Names images;  // already loaded
     Names anchors; // name of a place in the document, to the block where it is
     size_t room = 64u << 20;        // for the copies of long addresses and descriptions
-    size_t image_room = 512u << 20; // for the images
-    bool too_big = false;           // the document has too many parts, so it is not complete
+    size_t image_room = 448u << 20; // for the images
+    size_t used = 0;                // memory of what is read, without the blocks and the images
+    int tried = 0;                  // files that load() was asked for
+    bool too_big = false;           // the document needs too much memory, so it is not complete
 
     explicit DocInput(Doc& d) : doc(d) {}
     void note(const wchar_t* text) { add_note(&doc.notes, text); }
-    // True when the reader must end. parts are the ones that are not in the document yet.
-    bool stopped(size_t parts = 0);
+    // True when the reader must end. open are the pieces of text that are not in the document yet.
+    bool stopped(size_t open = 0);
+    void anchor(const std::string& name); // the next block has this name
     // Each piece of text has a copy of its address, so a small file with a long one could use
     // all the memory.
     bool fits(size_t size);
@@ -62,13 +68,16 @@ void add_text(std::vector<Span>& spans, Piece text, uint8_t style = 0, const std
 
 // An image from a data: address or from a file next to the document. A remote one becomes a
 // link, and one that cannot be read becomes its description. Sizes in points, 0 if unknown.
-void add_image(DocInput& in, std::vector<Span>& spans, const std::string& src, const std::string& alt, uint8_t style, const std::string& link, float width = 0, float height = 0);
+// known keeps the result for the next use of the same data: address, and starts as kNotRead.
+static const int kNotRead = -2;
+void add_image(DocInput& in, std::vector<Span>& spans, const std::string& src, const std::string& alt, uint8_t style, const std::string& link, float width = 0, float height = 0, int* known = nullptr);
 int add_image_data(DocInput& in, std::vector<uint8_t>&& data, float width, float height); // -1 if it is not an image
 
 const char* image_mime(const uint8_t* data, size_t size); // nullptr if it is not an image
 bool image_points(const DocImage& image, float* width, float* height);
 
 void append_base64(std::string& out, const uint8_t* data, size_t size);
+std::string code_language(const std::string& s); // the first word, without what could end a block of code
 std::string unescape_url(const std::string& s); // "%20" to a space
 
 // Decodes the HTML entity at p ("&eacute;", "&#233;"). Returns its length, 0 if it is not one.
@@ -113,9 +122,14 @@ protected:
 void walk_spans(const std::vector<Span>& spans, InlineSink& to);
 const char* style_tag(uint8_t bit); // "strong", "em"...
 
-// For the writers: true when the user cancelled. Text that would use all the memory ends as if
-// there was no more.
-bool halt(const Stop& stop, size_t made);
+// Where a writer leaves its text while it works. False when it cannot be written.
+using TextSink = std::function<bool(const std::string&)>;
+// For the writers, that look here often: true when they must end. Gives the text that is ready to
+// the sink, except the last byte, because they look at it.
+static const size_t kMuchText = 1u << 20;
+bool halt(const Stop& stop, std::string& out, const TextSink& sink);
+// append_xml in pieces, for text of any size. flush is halt() with its values.
+void append_long(std::string& out, const char* s, size_t n, const Stop* flush);
 static const size_t kMostImageText = 256u << 20; // bytes of images written as text
 
 // The quotes and lists that are open at some point of the document. Turns the flat list of

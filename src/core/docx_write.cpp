@@ -98,6 +98,7 @@ struct DocxWriter final : InlineSink {
     int ordered_num = 0;
     size_t steps = 0;
     bool failed = false; // or cancelled
+    const Stop over = [this] { return !flush(kMuchText); };
 
     std::vector<std::wstring>* notes;
 
@@ -186,9 +187,11 @@ struct DocxWriter final : InlineSink {
             while (e < end && *e != '\n' && *e != '\t')
                 e++;
             out += "<w:t xml:space=\"preserve\">";
-            append_xml(out, p, (size_t)(e - p));
+            append_long(out, p, (size_t)(e - p), &over);
             out += "</w:t>";
             p = e;
+            if (over())
+                return;
         }
     }
 
@@ -198,7 +201,7 @@ struct DocxWriter final : InlineSink {
         run_start(s);
         float w = 0, h = 0;
         if (s.image >= 0 && (size_t)s.image < doc.images.size() && docx_image(doc.images[(size_t)s.image].mime) && image_points(doc.images[(size_t)s.image], &w, &h)) {
-            const double scale = std::min(1.0, std::min(room / w, 680.0 / h));
+            const double scale = std::min(1.0, std::min(std::max(room, 20.0) / w, 680.0 / h));
             const std::string size = "cx=\"" + std::to_string(std::max(1, (int)(w * scale * 12700))) + "\" cy=\"" + std::to_string(std::max(1, (int)(h * scale * 12700))) + "\"";
             std::string alt;
             append_xml(alt, s.text, true);

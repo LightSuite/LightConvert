@@ -1,11 +1,15 @@
 #include <cstring>
 
+#include <windows.h>
+#include <psapi.h>
+
 #include "doc_util.h"
 #include "document_io.h"
 #include "docx.h"
 #include "engines.h"
 #include "files.h"
 #include "html.h"
+#include "jpeg_info.h"
 #include "markdown.h"
 #include "plain.h"
 #include "test_util.h"
@@ -132,7 +136,7 @@ TEST_GROUP(markdown_blocks)
     SAME(md("text\n1986. no\n- yes"), "P text 1986. no\nL0 yes\n");
     SAME(md("a|b\n:-:|-:\n1|2 \\| `x`|3\n4\n\nz"), "TH /a1<a>a2<b>/a1<1>a2<2 | {c:x}>/a1<4>\nP z\n");
     SAME(md("|  |  |\n|--|--|\n| a | b |"), "T /<a><b>\n");
-    SAME(md("```\na\n\n b\n```\n~~~x y\n```\n~~~\n    c\n\n    d\n"), "C a\\n\\n b\nC(x y) ```\nC c\\n\\nd\n");
+    SAME(md("```\na\n\n b\n```\n~~~x y\n```\n~~~\n    c\n\n    d\n"), "C a\\n\\n b\nC(x) ```\nC c\\n\\nd\n");
     SAME(md("---\ntitle: T\n---\nx"), "P x\n");
     CHECK(read_with(read_markdown, "---\ntitle: \"T\"\n---\nx").title == "T");
     SAME(md("<div align=center>\n\n# T\n\n</div>\n\n<details><summary>s</summary>\n\nb **c**\n\n</details>"), "H1a1 T\nP {b:s}\nP b {b:c}\n");
@@ -479,6 +483,135 @@ TEST_GROUP(limits_of_documents)
     }
 }
 
+// What the security review found: small files that took gigabytes or minutes. Everything here
+// takes a moment, so the time says that nothing is copied or searched again for each use.
+TEST_GROUP(reviewed_documents)
+{
+    double start = seconds();
+    const auto quick = [&](const char* what) {
+        const double took = seconds() - start;
+        CHECK_MSG(took < 1, what + (" " + std::to_string(took)));
+        start = seconds();
+    };
+    std::vector<std::wstring> notes;
+    size_t written = 0;
+    const TextSink count = [&written](const std::string& s) { written += s.size(); return true; };
+
+    // A cell of many lines in a very wide table.
+    Doc d = read_with(read_html, "<table><tr>" + many("<td>" + std::string(48, 'w'), 4096) + "<tr>" + many("<td>", 4095) + "<td>" + many("x<br>", 2000) + "</table>");
+    written += write_plain(d, nullptr, &notes, count).size();
+    CHECK_MSG(written < 80000000 && notes.size() == 1, std::to_string(written));
+    quick("wide table");
+
+    // Lists of Word: long labels, levels inside of a w:num, and one that is only text.
+    const auto numbered = [](const std::string& label, const std::string& levels, int times) {
+        return read_word(word_file(many("<w:p/>", (size_t)times), "<w:style w:type='paragraph' w:default='1' w:styleId='N'><w:pPr><w:numPr><w:ilvl w:val='1'/><w:numId w:val='1'/></w:numPr></w:pPr></w:style>",
+                                   "<w:abstractNum w:abstractNumId='0'><w:lvl w:ilvl='1'><w:start w:val='2000'/><w:numFmt w:val='lowerLetter'/><w:lvlText w:val='" + label + "'/></w:lvl></w:abstractNum><w:num w:numId='1'><w:abstractNumId w:val='0'/>" + levels + "</w:num>"));
+    };
+    d = numbered(many("%2", 127), "", 10000);
+    CHECK_MSG(d.blocks.size() == 10000 && text_size(d) < 3000000, std::to_string(text_size(d)));
+    CHECK(numbered("Article one of the contract", "", 2).blocks[1].spans[0].text.find("Article one of the contract") == 0);
+    numbered(many("%2", 60), many("<w:lvl/>", 200000), 400);
+    quick("lists of Word");
+    const auto row = [](const char* merge) { return "<w:tr><w:tc><w:tcPr><w:vMerge" + std::string(merge) + "/></w:tcPr><w:p/></w:tc><w:tc><w:p><w:r><w:t>a</w:t></w:r></w:p></w:tc></w:tr>"; };
+    d = read_word(word_file("<w:tbl>" + row(" w:val='restart'") + many(row(""), 65540) + "</w:tbl>"));
+    CHECK_MSG(d.blocks[0].rows.size() == 65541 && d.blocks[0].rows[0][0].rowspan == 65535, std::to_string(d.blocks[0].rows[0][0].rowspan));
+    start = seconds();
+
+    // The reading of a word belongs to one word, and the address of a field is read once.
+    const std::string big(2000000, 'r');
+    d = read_word(word_file("<w:p><w:r><w:rt>" + big + "</w:rt>" + many("<w:rubyBase/>", 200) + "</w:r></w:p>"));
+    CHECK(!d.blocks.empty() && text_size(d) == big.size() + 2);
+    d = read_word(word_file("<w:p><w:r><w:fldChar w:fldCharType='begin'/><w:instrText>HYPERLINK " + big + "</w:instrText>" + many("<w:fldChar w:fldCharType='separate'/>", 4000) + "<w:t>a</w:t></w:r></w:p>"));
+    CHECK(d.blocks.size() == 1 && plain_text(d.blocks[0].spans) == "a");
+    quick("ruby and fields");
+
+    // Images inside of images, comments in a row, and one long image that is used many times.
+    const auto peak = [] {
+        PROCESS_MEMORY_COUNTERS m{};
+        K32GetProcessMemoryInfo(GetCurrentProcess(), &m, sizeof m);
+        return m.PeakPagefileUsage;
+    };
+    const size_t before = peak();
+    d = read_with(read_markdown, many("![", 10000) + std::string(200000, 'a') + many("](x)", 10000));
+    CHECK_MSG(text_size(d) >= 200000 && text_size(d) < 300000, std::to_string(text_size(d)));
+    SAME(md("![a ![b *c*](x) d](y) ![e](x)"), "P a b c d e\n");
+    CHECK_MSG(peak() < before + (100u << 20), std::to_string((peak() - before) >> 20) + " MB");
+    quick("nested images");
+    SAME(md(many("<!--a-->", 300000) + "<b>x</b>"), "P {b:x}\n");
+    quick("comments");
+    d = read_with(read_markdown, "[r]: data:image/gif;base64,R0lGODlhAQABAAAAACw" + std::string(3000000, 'A') + "\n\n" + many("![r]\n", 4000));
+    CHECK(d.images.size() == 1 && d.blocks[0].spans.size() >= 4000);
+    quick("one image");
+
+    // Every reader counts the memory of what it reads, not only the blocks.
+    const auto used = [](const std::function<void(DocInput&)>& read) {
+        Doc part;
+        DocInput in(part);
+        read(in);
+        CHECK(!in.too_big);
+        const size_t n = in.used;
+        Doc whole;
+        DocInput full(whole);
+        full.used = 440u << 20; // nothing more fits
+        read(full);
+        CHECK(full.too_big);
+        return n;
+    };
+    std::wstring error;
+    const std::string pieces = many("<b>x</b>y", 5000), word = word_file("<w:p>" + many("<w:r><w:t>x</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>y</w:t></w:r>", 5000) + "</w:p>"), cells = "<table>" + many("<tr><td>a<td>b", 5000) + "</table>";
+    CHECK(used([&](DocInput& in) { read_html(pieces, in); }) >= 10000 * kSpanBytes);
+    CHECK(used([&](DocInput& in) { read_markdown(pieces, in); }) >= 10000 * kSpanBytes);
+    CHECK(used([&](DocInput& in) { read_docx(word.data(), word.size(), in, &error); }) >= 10000 * kSpanBytes);
+    CHECK(used([&](DocInput& in) { read_html(cells, in); }) >= 10000 * (kSpanBytes + kCellBytes));
+
+    // The language of a block of code cannot end it, in the readers and in the writer.
+    const std::string hostile = "x`&#10;~~~&#10;<img/src=x>&#10;[a](b)";
+    for (const std::string& s : {write_markdown(read_with(read_html, "<pre class=\"language-" + hostile + "\">code</pre>")), write_markdown(read_with(read_markdown, "~~~ " + hostile + "\ncode\n~~~\n"))})
+        CHECK_MSG(dump(read_with(read_markdown, s)).find("code\n") != std::string::npos && read_with(read_markdown, s).blocks.size() == 1 && s.find("<img") == std::string::npos, s);
+    d = Doc();
+    d.blocks.resize(1);
+    d.blocks[0].kind = BlockKind::Code;
+    d.blocks[0].info = "c++\n```\n<img>";
+    add_text(d.blocks[0].spans, "code");
+    SAME(through_markdown(d), "C(c++) code\n");
+    SAME(html("<pre class='language-c++'>a</pre>"), "C(c++) a\n");
+
+    // Addresses that a viewer would decode into a script, and paths of Windows.
+    for (const char* bad : {"javascript&amp;colon;alert(1)", "javascript&amp;#58;alert(2)", "\\Windows\\calc.exe", "..\\..\\x.hta"}) {
+        const std::string at = bad;
+        SAME(html("<a href='" + at + "'>a</a>"), "P a\n");
+        SAME(md("<a href='" + at + "'>a</a>"), "P a\n");
+        d = Doc();
+        d.blocks.resize(1);
+        add_text(d.blocks[0].spans, "a", 0, at.find('&') == std::string::npos ? at : at.substr(0, 11) + at.substr(15)); // without "amp;"
+        finish_doc(d); // what write_doc() does with the documents of the other engines
+        SAME(dump(d), "P a\n");
+    }
+    d.blocks[0].spans[0].link = "a/b?c&colon;d"; // the writer does not leave an entity either
+    CHECK_MSG(write_markdown(d).find("b?c\\&colon;d)") != std::string::npos, write_markdown(d));
+    d = read_with(read_html, "<a href='http://a.b/?x=1&amp;copy;=2'>a</a> <a href='c/d?e&amp;amp;f'>b</a>");
+    SAME(through_markdown(d), dump(d));
+
+    // What only looks like an image.
+    const auto mime = [](const std::string& s) { const char* m = image_mime((const uint8_t*)s.data(), s.size()); return std::string(m ? m : ""); };
+    CHECK(mime("BMW invoice of a customer that is long enough to have a header").empty());
+    CHECK(mime(std::string("BM\x5A\0\0\0\0\0\0\0\x36\0\0\0\x28\0\0\0\2\0\0\0\2\0\0\0\1\0\x18\0", 30) + std::string(60, 0)) == "image/bmp");
+    CHECK(mime("<html><!-- <svg --><body><svg/></body></html>").empty() && mime("<?xml version='1.0'?><data><svg/></data>").empty());
+    CHECK(mime("\xEF\xBB\xBF<?xml version='1.0'?>\n<!-- a --><!DOCTYPE svg>\n<svg xmlns='x'/>") == "image/svg+xml" && mime("<svg:svg/>") == "image/svg+xml");
+
+    // A file that ends in the middle says it.
+    std::string cut;
+    ZipWriter w([&](const uint8_t* p, size_t n) { cut.append((const char*)p, n); return true; }, [&](uint64_t at, const void* p, size_t n) { cut.replace((size_t)at, n, (const char*)p, n); return true; });
+    w.add("word/document.xml", "<w:document><w:body><w:p><w:r><w:t>The total is 1,000,0", 0);
+    w.finish();
+    d = read_word(cut);
+    CHECK(noted(d, L"incomplete") && text_size(d) == 20 && !noted(read_word(word), L"incomplete"));
+
+    // A piece of HTML inside of Markdown does not add to the list before it, that is read later.
+    SAME(md("- *a*\n\n<ul><p>*b*</p></ul>"), "L0 {i:a}\nP1 *b*\n");
+}
+
 TEST_GROUP(damaged_documents)
 {
     const Doc d = read_with(read_markdown, kSample);
@@ -604,4 +737,50 @@ TEST_GROUP(document_files)
     std::string xml;
     CHECK(z.open(s.data(), s.size()) == ZipStatus::Ok && z.extract(*z.find("xl/worksheets/sheet1.xml"), &xml, 1 << 20) == ZipStatus::Ok);
     CHECK_MSG(xml.find("<f>") == std::string::npos && xml.find("12.5") != std::string::npos, xml);
+
+    CHECK(written("<meta charset=iso-8859-36410><p>+AGE-", Fmt::Txt) == "+AGE-\r\n"); // that would be UTF-7
+
+    // Hard spaces in one pass, and no more files than a person can want.
+    const double start = seconds();
+    s = written(("<table><tr><td>a<td>" + many("\u00A0x", 400000) + "</table>").c_str(), Fmt::Csv);
+    CHECK_MSG(s.size() > 800000 && s.find("a, x x x") != std::string::npos && seconds() - start < 1, std::to_string(seconds() - start));
+    put_file(in + L"\\tables.html", many("<table><tr><td>a<td>b</table>", 503));
+    job.input = in + L"\\tables.html";
+    job.to = Fmt::Tsv;
+    Result t = convert(job);
+    CHECK_MSG(t.ok && t.files.size() == 500 && t.notes.size() == 1 && t.notes[0].find(L"3 were left out") != std::wstring::npos, std::to_string(t.files.size()));
+    job.to = Fmt::Json;
+    t = convert(job);
+    CHECK(t.ok && t.files.size() == 1 && t.notes.empty());
+
+    // The data of the camera, but not how the picture is turned.
+    const auto jpeg = [] {
+        const std::string exif("Exif\0\0MM\0*\0\0\0\x08\0\2\1\x0F\0\2\0\0\0\7\0\0\0\x26\1\x12\0\3\0\0\0\1\0\6\0\0\0\0\0\0SECRET\0", 6 + 38 + 7);
+        return std::string("\xFF\xD8\xFF\xE1\0", 5) + (char)(exif.size() + 2) + exif + std::string("\xFF\xC0\0\x0B\x08\0\1\0\2\1\1\x11\0\xFF\xDA\0\x08\1\1\0\0\x3F\0\0\xFF\xD9", 25);
+    }();
+    const std::string png = std::string("\x89PNG\r\n\x1A\n\0\0\0\x0DIHDR\0\0\0\1\0\0\0\1\x08\0\0\0\0\x3A\x7E\x9B\x55\0\0\0\x0DtEXtA\0SECRET NAME\0\0\0\0\0\0\0\0IEND\xAE\x42\x60\x82", 8 + 25 + 25 + 12);
+    const std::string webp = std::string("RIFF\x2E\0\0\0WEBPVP8X\x0A\0\0\0\x0C\0\0\0\0\0\0\0\0\0EXIF\x06\0\0\0SECRETXMP \x02\0\0\0ab", 54);
+    put_file(in + L"\\p.jpg", jpeg);
+    put_file(in + L"\\p.png", png);
+    put_file(in + L"\\p.webp", webp);
+    put_file(in + L"\\p.md", "![a](p.jpg) ![b](p.png) ![c](p.webp)");
+    job.input = in + L"\\p.md";
+    job.from = Fmt::Md;
+    job.to = Fmt::Html;
+    for (const bool strip : {false, true}) {
+        job.options.strip_metadata = strip;
+        t = convert(job);
+        CHECK(t.ok && t.notes.empty() && read_file(t.files[0], &data, &error));
+        Doc d;
+        DocInput input(d);
+        read_html(std::string((const char*)data.data.get(), data.size), input);
+        CHECK_MSG(d.images.size() == 3, std::to_string(d.images.size()));
+        for (const DocImage& i : d.images) {
+            const std::string bytes(i.data.begin(), i.data.end());
+            CHECK_MSG((bytes.find("SECRET") == std::string::npos) == strip, i.mime);
+            JpegInfo info;
+            CHECK(i.mime != "image/jpeg" || (read_jpeg_info(i.data.data(), i.data.size(), &info) && info.orientation == 6));
+            CHECK(!strip || i.mime != "image/webp" || (bytes.size() == 64 && bytes[4] == 56 && bytes[20] == 8));
+        }
+    }
 }

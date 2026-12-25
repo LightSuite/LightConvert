@@ -211,7 +211,7 @@ const char* find_text(const char* p, const char* end, const char* what)
 
 class HtmlReader {
 public:
-    HtmlReader(const std::string& html, DocInput& in, uint8_t align) : p_(html.data()), end_(p_ + html.size()), in_(in), doc_(in.doc) { now_.align = align; }
+    HtmlReader(const std::string& html, DocInput& in, uint8_t align) : p_(html.data()), end_(p_ + html.size()), in_(in), doc_(in.doc), start_(in.doc.blocks.size()) { now_.align = align; }
     uint8_t run();
 
 private:
@@ -262,6 +262,7 @@ private:
     const char *p_, *end_;
     DocInput& in_;
     Doc& doc_;
+    size_t start_; // the blocks before this one are not of this page
     HtmlTag tag_;
     State now_;
     std::vector<Open> open_;
@@ -277,7 +278,6 @@ private:
     Block table_;
     TableCell cell_;
     std::vector<uint8_t> first_th_;
-    size_t parts_ = 0; // rows, cells and pieces of text
     bool in_table_ = false, in_cell_ = false, cell_break_ = false, th_ = false, head_ = false, head_rows_ = false;
 };
 
@@ -433,7 +433,7 @@ bool HtmlReader::list_start(Block& b)
         }
         return true;
     }
-    if (b.kind != BlockKind::Paragraph || doc_.blocks.empty())
+    if (b.kind != BlockKind::Paragraph || doc_.blocks.size() <= start_)
         return true;
     Block& last = doc_.blocks.back();
     if (last.kind != BlockKind::ListItem || last.level != depth - 1)
@@ -453,7 +453,7 @@ void HtmlReader::flush()
     if (spans_.empty())
         return;
     Block b;
-    parts_ += spans_.size();
+    in_.used += spans_.size() * kSpanBytes;
     b.spans.swap(spans_);
     b.align = now_.align;
     if (now_.pre) {
@@ -466,7 +466,8 @@ void HtmlReader::flush()
         if (t.empty())
             return;
         b.spans.clear();
-        add_text(b.spans, t);
+        b.spans.emplace_back();
+        b.spans[0].text.swap(t);
         b.info = language_;
         b.align = 0;
     } else if (now_.heading && now_.depth == now_.base) {
@@ -523,7 +524,7 @@ void HtmlReader::start_row(bool forced)
 {
     end_cell();
     if (in_table_ && (!forced || table_.rows.empty())) {
-        parts_++;
+        in_.used += kCellBytes;
         table_.rows.emplace_back();
         head_rows_ = head_rows_ || (head_ && table_.rows.size() == 1);
     }
@@ -541,7 +542,7 @@ void HtmlReader::start_cell()
     }
     start_row(true);
     cell_ = TableCell();
-    parts_++;
+    in_.used += kCellBytes;
     cell_.colspan = number("colspan");
     cell_.rowspan = number("rowspan");
     cell_.align = now_.align > 2 ? 0 : now_.align;
@@ -558,7 +559,7 @@ void HtmlReader::end_cell()
     if (!in_cell_)
         return;
     in_cell_ = cell_break_ = space_ = false;
-    parts_ += cell_.spans.size();
+    in_.used += cell_.spans.size() * kSpanBytes;
     if (table_.rows.size() == 1)
         first_th_.push_back(th_);
     else if (th_)
@@ -739,7 +740,7 @@ void HtmlReader::open_tag()
         if (anchor->value_size && !in_cell_) {
             if (kind & B)
                 boundary();
-            remember(in_.anchors, tag_.get("id"), (int)doc_.blocks.size());
+            in_.anchor(tag_.get("id"));
         }
     }
     switch (id) {
@@ -843,9 +844,10 @@ void HtmlReader::open_tag()
     switch (id) {
     case Tag_a:
         if (tag_.find("name") && !in_cell_)
-            remember(in_.anchors, tag_.get("name"), (int)doc_.blocks.size());
+            in_.anchor(tag_.get("name"));
         if (tag_.find("href")) {
             links_.push_back(tag_.get("href"));
+            in_.used += 64;
             now_.link = links_.back().empty() ? -1 : (int)links_.size() - 1;
         }
         break;
@@ -854,14 +856,14 @@ void HtmlReader::open_tag()
             const std::string c = tag_.get("class");
             const size_t at = c.find("language-");
             if (at != std::string::npos)
-                language_ = c.substr(at + 9, c.find(' ', at) - at - 9);
+                language_ = code_language(c.substr(at + 9));
         }
         break;
     case Tag_pre:
     case Tag_xmp: {
         const std::string c = tag_.get("class");
         const size_t at = c.find("language-");
-        language_ = at == std::string::npos ? "" : c.substr(at + 9, c.find(' ', at) - at - 9);
+        language_ = at == std::string::npos ? "" : code_language(c.substr(at + 9));
         now_.pre = true;
         break;
     }
@@ -946,7 +948,7 @@ uint8_t HtmlReader::run()
 {
     int steps = 0;
     while (p_ < end_) {
-        if (!(++steps & 1023) && in_.stopped(parts_ + target().size()))
+        if (!(++steps & 1023) && in_.stopped(target().size()))
             return 0;
         const char* lt = (const char*)memchr(p_, '<', (size_t)(end_ - p_));
         if (lt != p_)
@@ -993,6 +995,7 @@ uint8_t read_html_piece(const std::string& html, DocInput& in, uint8_t align)
 void read_html(const std::string& page, DocInput& in)
 {
     in.room += page.size();
+    in.used += 2 * page.size(); // the page, and its text in the document
     HtmlReader(page, in, 0).run();
     resolve_anchors(in);
     finish_doc(in.doc);
@@ -1046,7 +1049,7 @@ struct HtmlInline final : InlineSink {
     std::vector<std::wstring>* notes;
     bool after_space = true;
     size_t images = 0; // bytes written
-    HtmlInline(std::string& o, const Doc& d, const Stop& s, std::vector<std::wstring>* n) : out(o), doc(d), notes(n) { stop = &s; }
+    HtmlInline(std::string& o, const Doc& d, const Stop& over, std::vector<std::wstring>* n) : out(o), doc(d), notes(n) { stop = &over; }
 
     void write(const std::vector<Span>& spans)
     {
@@ -1073,6 +1076,8 @@ struct HtmlInline final : InlineSink {
     }
     void text(const Span& s) override
     {
+        if (out.size() > kMuchText && (*stop)())
+            return;
         if (s.image >= 0 && (size_t)s.image < doc.images.size()) {
             const DocImage& i = doc.images[(size_t)s.image];
             after_space = false;
@@ -1105,8 +1110,10 @@ struct HtmlInline final : InlineSink {
                 after_space = c == ' ';
                 continue;
             }
-            append_xml(out, s.text.data() + from, i - from);
+            append_long(out, s.text.data() + from, i - from, stop);
             from = i + 1;
+            if (out.size() > kMuchText && (*stop)())
+                return;
             if (i < s.text.size())
                 out += c == '\n' ? "<br>\n" : c == '\t' ? "\u00A0\u00A0\u00A0 " : "\u00A0";
             after_space = i < s.text.size() ? c != ' ' : after_space;
@@ -1123,21 +1130,24 @@ static void align_attribute(std::string& out, uint8_t align)
         cat(out, {" style=\"text-align:", names[align], "\""});
 }
 
-std::string write_html(const Doc& doc, const Stop& stop, std::vector<std::wstring>* notes)
+std::string write_html(const Doc& doc, const Stop& stop, std::vector<std::wstring>* notes, const TextSink& sink)
 {
-    std::string out = "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>";
+    std::string out;
+    bool ended = false;
+    const Stop over = [&] { return ended = ended || halt(stop, out, sink); };
+    out = "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>";
     append_xml(out, doc.title);
     out += "</title>\n";
     out += kPage;
     out += "</head>\n<body>\n";
-    HtmlInline sink(out, doc, stop, notes);
+    HtmlInline text(out, doc, over, notes);
     const std::vector<std::string> names = heading_names(doc);
     Nesting nest;
     const auto opened = [&](const Nesting::Level& l) { out += l.quote ? "<blockquote>\n" : ""; };
     const auto closed = [&](const Nesting::Level& l) { out += l.quote ? "</blockquote>\n" : l.ordered ? "</li>\n</ol>\n" : "</li>\n</ul>\n"; };
     for (size_t n = 0; n < doc.blocks.size(); n++) {
         const Block& b = doc.blocks[n];
-        if (!(n & 255) && halt(stop, out.size()))
+        if ((!(n & 255) || out.size() > kMuchText) && over())
             return "";
         const bool same = nest.move_to(b, opened, closed);
         switch (b.kind) {
@@ -1153,7 +1163,7 @@ std::string write_html(const Doc& doc, const Stop& stop, std::vector<std::wstrin
                 nest.levels.push_back({false, b.ordered, b.level, b.number, 0, 0});
             }
             out += b.check < 0 ? "<li>" : b.check ? "<li class=\"t\"><input type=\"checkbox\" disabled checked> " : "<li class=\"t\"><input type=\"checkbox\" disabled> ";
-            sink.write(b.spans);
+            text.write(b.spans);
             break;
         case BlockKind::Heading: {
             const std::string tag = "h" + std::to_string(std::max(1, std::min<int>(b.level, 6)));
@@ -1165,19 +1175,20 @@ std::string write_html(const Doc& doc, const Stop& stop, std::vector<std::wstrin
             }
             align_attribute(out, b.align);
             out += '>';
-            sink.write(b.spans);
+            text.write(b.spans);
             out += "</" + tag + ">\n";
             break;
         }
         case BlockKind::Code:
             out += "<pre><code";
-            if (!b.info.empty()) {
+            if (!code_language(b.info).empty()) {
                 out += " class=\"language-";
-                append_xml(out, b.info.substr(0, b.info.find(' ')), true);
+                append_xml(out, code_language(b.info), true);
                 out += '"';
             }
             out += '>';
-            append_xml(out, plain_text(b.spans));
+            for (const Span& s : b.spans)
+                append_long(out, s.text.data(), s.text.size(), &over);
             out += "\n</code></pre>\n";
             break;
         case BlockKind::Rule: out += "<hr>\n"; break;
@@ -1189,7 +1200,7 @@ std::string write_html(const Doc& doc, const Stop& stop, std::vector<std::wstrin
                 heads = std::max<size_t>(heads, b.rows[0][i].rowspan);
             for (const auto& row : b.rows) {
                 const bool head = b.header && r == 0;
-                if (!(r & 255) && halt(stop, out.size()))
+                if ((!(r & 255) || out.size() > kMuchText) && over())
                     return "";
                 out += head ? "<thead>\n<tr>" : r == heads ? "<tbody>\n<tr>" : "<tr>";
                 for (const TableCell& c : row) {
@@ -1200,7 +1211,7 @@ std::string write_html(const Doc& doc, const Stop& stop, std::vector<std::wstrin
                         cat(out, {" rowspan=\"", c.rowspan, "\""});
                     align_attribute(out, c.align);
                     out += '>';
-                    sink.write(c.spans);
+                    text.write(c.spans);
                     out += head ? "</th>" : "</td>";
                 }
                 out += ++r == heads ? "</tr>\n</thead>\n" : "</tr>\n";
@@ -1212,7 +1223,7 @@ std::string write_html(const Doc& doc, const Stop& stop, std::vector<std::wstrin
             out += "<p";
             align_attribute(out, b.align);
             out += '>';
-            sink.write(b.spans);
+            text.write(b.spans);
             out += "</p>\n";
         }
     }
@@ -1221,5 +1232,5 @@ std::string write_html(const Doc& doc, const Stop& stop, std::vector<std::wstrin
         nest.levels.pop_back();
     }
     out += "</body>\n</html>\n";
-    return out;
+    return ended ? "" : out;
 }
