@@ -385,8 +385,57 @@ void App::source_page(Ui& ui, const RECT& r, Source& s)
         y += ui.s(76);
     }
 
-    // Cards
-    const int width = r.right - r.left - 2 * m, columns = std::max(1, (width + gap) / (ui.s(208) + gap)), card_w = (width - gap * (columns - 1)) / columns, card_h = ui.s(228);
+    // The other formats, by family. For an unknown file, what it can be.
+    std::vector<Fmt> others[(int)Family::Archive + 1];
+    for (int i = 1; i < (int)Fmt::Count; i++) {
+        const Fmt t = (Fmt)i;
+        const bool has_card = std::any_of(s.cards.begin(), s.cards.end(), [t](const Card& k) { return k.to == t; });
+        const bool possible = s.format == Fmt::None ? format_info(t).read : std::find(targets.begin(), targets.end(), t) != targets.end();
+        if (possible && !has_card && matches(t))
+            others[(int)format_info(t).family].push_back(t);
+    }
+    // Draws them, or only says how much space they need.
+    const auto show_others = [&](int y, bool draw) {
+        for (int family = 1; family <= (int)Family::Archive; family++) {
+            if (others[family].empty())
+                continue;
+            if (draw)
+                ui.label(Font::Heading, family_name((Family)family), RECT{r.left + m, y + ui.s(8), r.right - m, y + ui.s(32)}, theme.text);
+            y += ui.s(40);
+            int x = r.left + m;
+            for (const Fmt t : others[family]) {
+                const std::wstring text = upper_ext(t);
+                const int w = std::max(ui.s(72), ui.button_width(nullptr, text));
+                if (x + w > r.right - m) {
+                    x = r.left + m;
+                    y += ui.s(40);
+                }
+                const bool unknown = s.format == Fmt::None;
+                if (draw)
+                    ui.button(control_id("format", (uint32_t)t), RECT{x, y, x + w, y + ui.s(32)}, nullptr, text, Look::Normal, [this, id, t, unknown] { unknown ? set_format(id, t) : open_card(id, t); }, true,
+                              std::wstring(unknown ? L"Treat as " : L"Convert to ") + format_info(t).name);
+                x += w + ui.s(8);
+            }
+            y += ui.s(44);
+        }
+        return y;
+    };
+
+    // Cards. Their size is the one that shows all of them at the same time with the biggest
+    // pictures. If the window is too small for that, the page scrolls.
+    const int cards = (int)std::count_if(s.cards.begin(), s.cards.end(), [&](const Card& k) { return matches(k.to); });
+    const int width = r.right - r.left - 2 * m, room = r.bottom - top - gap - ui.s(4) - show_others(0, false);
+    int columns = std::max(1, (width + gap) / (ui.s(208) + gap)), card_h = ui.s(168), best = 0;
+    for (int k = std::max(1, (width + gap) / (ui.s(184) + gap)); k > 0 && cards; k--) {
+        const int w = (width - gap * (k - 1)) / k, h = std::min({room / ((cards + k - 1) / k) - gap, w * 5 / 4, ui.s(300)});
+        const int side = std::min(w - ui.s(16), h - ui.s(92)); // of the picture
+        if (h >= ui.s(168) && side > best) {
+            best = side;
+            columns = k;
+            card_h = h;
+        }
+    }
+    const int card_w = (width - gap * (columns - 1)) / columns, start = y;
     int n = 0;
     for (size_t i = 0; i < s.cards.size(); i++) {
         if (!matches(s.cards[i].to))
@@ -396,40 +445,8 @@ void App::source_page(Ui& ui, const RECT& r, Source& s)
         card_view(ui, RECT{x, cy, x + card_w, cy + card_h}, s, s.cards[i]);
     }
     y += (n + columns - 1) / columns * (card_h + gap);
-
-    // The other formats, by family. For an unknown file, what it can be.
-    for (int family = 1; family <= (int)Family::Archive; family++) {
-        std::vector<Fmt> list;
-        for (int i = 1; i < (int)Fmt::Count; i++) {
-            const Fmt t = (Fmt)i;
-            bool has_card = false;
-            for (const Card& k : s.cards)
-                has_card = has_card || k.to == t;
-            const bool possible = s.format == Fmt::None ? format_info(t).read : std::find(targets.begin(), targets.end(), t) != targets.end();
-            if (possible && !has_card && (int)format_info(t).family == family && matches(t))
-                list.push_back(t);
-        }
-        if (list.empty())
-            continue;
-        n++;
-        ui.label(Font::Heading, family_name((Family)family), RECT{r.left + m, y + ui.s(8), r.right - m, y + ui.s(32)}, theme.text);
-        y += ui.s(40);
-        int x = r.left + m;
-        for (const Fmt t : list) {
-            const std::wstring text = upper_ext(t);
-            const int w = std::max(ui.s(72), ui.button_width(nullptr, text));
-            if (x + w > r.right - m) {
-                x = r.left + m;
-                y += ui.s(40);
-            }
-            const bool unknown = s.format == Fmt::None;
-            ui.button(control_id("format", (uint32_t)t), RECT{x, y, x + w, y + ui.s(32)}, nullptr, text, Look::Normal, [this, id, t, unknown] { unknown ? set_format(id, t) : open_card(id, t); }, true,
-                      std::wstring(unknown ? L"Treat as " : L"Convert to ") + format_info(t).name);
-            x += w + ui.s(8);
-        }
-        y += ui.s(44);
-    }
-    if (!n) {
+    y = show_others(y, true);
+    if (y == start) {
         const std::wstring text = !want.empty() ? L"No format of this file matches \"" + filter_ + L"\"" : f.read_need != Need::None ? need_text(f.read_need) : L"There is nothing to convert this file to";
         ui.label(Font::Body, text, RECT{r.left + m, y + gap, r.right - m, y + ui.s(40)}, theme.text2);
     }
@@ -640,7 +657,7 @@ int App::options_view(Ui& ui, const RECT& r, uint32_t id, Fmt from, Fmt to, Opti
         y += h + ui.s(16);
     };
     const auto quality = [&] {
-        title(L"Quality", std::to_wstring(o.quality));
+        title(L"Quality", o.quality == 100 && to == Fmt::Webp ? L"100, without loss" : std::to_wstring(o.quality));
         ui.slider(control_id("quality", id), RECT{r.left, y, r.right, y + ui.s(24)}, L"Quality", o.quality, 30, 100, 1, [change](double v) { change([v](Options& o) { o.quality = (int)(v + 0.5); }); });
         y += ui.s(40);
     };
@@ -664,7 +681,7 @@ int App::options_view(Ui& ui, const RECT& r, uint32_t id, Fmt from, Fmt to, Opti
     if (engine == Engine::Image || engine == Engine::ImagePdf || engine == Engine::Svg || (mixed && (image_out || to == Fmt::Pdf))) {
         // In a PDF only photos lose quality, and a JPEG that keeps its size goes in as it is.
         const bool photo = from == Fmt::Heic || from == Fmt::Avif || from == Fmt::Webp || from == Fmt::Dng || mixed || (from == Fmt::Jpg && o.max_side);
-        if (to == Fmt::Jpg || (to == Fmt::Pdf && photo))
+        if (to == Fmt::Jpg || to == Fmt::Webp || (to == Fmt::Pdf && photo))
             quality();
         numbers("side", L"Longest side", {0, 4096, 2560, 1920, 1280, 1024, 800, 512, 256}, L"Original", L" pixels", &Options::max_side);
         const bool may_be_transparent = from != Fmt::Jpg && from != Fmt::Bmp && from != Fmt::Dng;
