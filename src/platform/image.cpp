@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstring>
 
+#include "deflate.h"
 #include "engines.h"
 #include "jpeg_info.h"
 #include "png_writer.h"
@@ -51,10 +52,13 @@ Com<IWICBitmapSource> to_format(IWICBitmapSource* from, REFWICPixelFormatGUID fo
 }
 
 // Decodes everything now, so later steps can read it in any order.
-static Com<IWICBitmapSource> cached(IWICBitmapSource* from)
+static Com<IWICBitmapSource> cached(IWICBitmapSource* from, const Job* job = nullptr)
 {
     Com<IWICBitmap> b;
-    if (FAILED(wic()->CreateBitmapFromSource(from, WICBitmapCacheOnLoad, b.put())))
+    const Com<IWICBitmapSource> safe = from && job ? stoppable(from, *job) : Com<IWICBitmapSource>();
+    if (safe)
+        from = safe.get();
+    if (!from || FAILED(wic()->CreateBitmapFromSource(from, WICBitmapCacheOnLoad, b.put())))
         return {};
     return b.as<IWICBitmapSource>();
 }
@@ -85,13 +89,13 @@ Com<IWICBitmapSource> from_bitmap(const Bitmap& b)
     return out.as<IWICBitmapSource>();
 }
 
-// ---- Background behind transparent pixels ----
+// ---- Steps between the decoder and the encoder ----
 
 // WIC asks for rows as it needs them, so the picture is never whole in memory.
-class FlattenSource : public IWICBitmapSource {
+class SourceStep : public IWICBitmapSource {
 public:
-    FlattenSource(Com<IWICBitmapSource> from, bool black) : from_(std::move(from)), back_(black ? 0 : 255) {}
-    virtual ~FlattenSource() = default;
+    explicit SourceStep(Com<IWICBitmapSource> from) : from_(std::move(from)) {}
+    virtual ~SourceStep() = default;
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override
     {
@@ -112,19 +116,37 @@ public:
         return (ULONG)n;
     }
     HRESULT STDMETHODCALLTYPE GetSize(UINT* w, UINT* h) override { return from_->GetSize(w, h); }
+    HRESULT STDMETHODCALLTYPE GetPixelFormat(WICPixelFormatGUID* f) override { return from_->GetPixelFormat(f); }
+    HRESULT STDMETHODCALLTYPE GetResolution(double* x, double* y) override { return from_->GetResolution(x, y); }
+    HRESULT STDMETHODCALLTYPE CopyPalette(IWICPalette* p) override { return from_->CopyPalette(p); }
+
+protected:
+    // The part that WIC asks for. Without one, it is all of it.
+    WICRect part(const WICRect* rect) const
+    {
+        UINT w = 0, h = 0;
+        from_->GetSize(&w, &h);
+        return rect ? *rect : WICRect{0, 0, (INT)w, (INT)h};
+    }
+    Com<IWICBitmapSource> from_;
+
+private:
+    LONG refs_ = 1;
+};
+
+// Puts a color behind transparent pixels.
+class FlattenSource : public SourceStep {
+public:
+    FlattenSource(Com<IWICBitmapSource> from, bool black) : SourceStep(std::move(from)), back_(black ? 0 : 255) {}
     HRESULT STDMETHODCALLTYPE GetPixelFormat(WICPixelFormatGUID* f) override
     {
         *f = GUID_WICPixelFormat24bppBGR;
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE GetResolution(double* x, double* y) override { return from_->GetResolution(x, y); }
     HRESULT STDMETHODCALLTYPE CopyPalette(IWICPalette*) override { return WINCODEC_ERR_PALETTEUNAVAILABLE; }
     HRESULT STDMETHODCALLTYPE CopyPixels(const WICRect* rect, UINT stride, UINT size, BYTE* out) override
     {
-        UINT w = 0, h = 0;
-        from_->GetSize(&w, &h);
-        const WICRect all{0, 0, (INT)w, (INT)h};
-        const WICRect r = rect ? *rect : all;
+        const WICRect r = part(rect);
         if (r.Width <= 0 || r.Height <= 0 || stride < (UINT)r.Width * 3 || size < (uint64_t)stride * (r.Height - 1) + (UINT)r.Width * 3)
             return E_INVALIDARG;
         std::unique_ptr<uint8_t[]> row(new (std::nothrow) uint8_t[(size_t)r.Width * 4 * 16]);
@@ -150,10 +172,43 @@ public:
     }
 
 private:
-    Com<IWICBitmapSource> from_;
     unsigned back_;
-    LONG refs_ = 1;
 };
+
+// Asks for big parts in smaller ones, and looks at the job before each one.
+class StoppableSource : public SourceStep {
+public:
+    StoppableSource(Com<IWICBitmapSource> from, const Job& job) : SourceStep(std::move(from)), job_(job) {}
+    HRESULT STDMETHODCALLTYPE CopyPixels(const WICRect* rect, UINT stride, UINT size, BYTE* out) override
+    {
+        const WICRect all = part(rect);
+        const INT rows = std::max(1, (1 << 22) / std::max(1, all.Width));
+        if (all.Height <= rows)
+            return job_.cancelled() ? E_ABORT : from_->CopyPixels(rect, stride, size, out);
+        if (all.X < 0 || all.Y < 0 || all.Width <= 0 || (uint64_t)stride * (UINT)(all.Height - 1) > size)
+            return E_INVALIDARG;
+        for (INT y = 0; y < all.Height; y += rows) {
+            if (job_.cancelled())
+                return E_ABORT;
+            const WICRect r{all.X, all.Y + y, all.Width, std::min(rows, all.Height - y)};
+            const UINT before = (UINT)y * stride, left = size - before;
+            const HRESULT hr = from_->CopyPixels(&r, stride, all.Height - y > rows ? std::min(left, (UINT)rows * stride) : left, out + before);
+            if (FAILED(hr))
+                return hr;
+        }
+        return S_OK;
+    }
+
+private:
+    const Job& job_;
+};
+
+Com<IWICBitmapSource> stoppable(IWICBitmapSource* from, const Job& job)
+{
+    Com<IWICBitmapSource> out;
+    *out.put() = new StoppableSource(Com<IWICBitmapSource>::share(from), job);
+    return out;
+}
 
 Com<IWICBitmapSource> flatten(IWICBitmapSource* from, bool black)
 {
@@ -203,33 +258,233 @@ static Com<IStream> biggest_png_of_icon(const std::wstring& path)
     return s;
 }
 
-// PNG keeps EXIF data in a part of its own.
-static bool read_png_exif(const std::wstring& path, JpegInfo* out)
+// WIC only opens the DDS files with compression. The plain ones of 24 and 32 bits are pixels with
+// another header, so this gives the same pixels as a BMP. known is false for the kinds that
+// nobody here can read.
+static Com<IStream> plain_dds(const std::wstring& path, const Job* job, bool* known)
 {
     InputFile f;
-    uint8_t h[8];
-    if (!f.open(path, nullptr))
-        return false;
-    uint64_t at = 8;
-    for (int i = 0; i < 100000 && f.read_at(at, h, 8); i++) {
-        const uint32_t n = (uint32_t)h[0] << 24 | h[1] << 16 | h[2] << 8 | h[3];
-        if (!memcmp(h + 4, "eXIf", 4)) {
-            Buffer exif;
-            exif.allocate(std::min(n, 65536u));
-            return f.read_at(at + 8, exif.data.get(), exif.size) && read_exif(exif.data.get(), exif.size, out);
-        }
-        at += 12 + (uint64_t)n;
+    uint32_t h[37]; // the header, and the format of the ones with a longer header
+    memset(h, 0, sizeof h);
+    if (!f.open(path, nullptr) || !f.read_at(0, h, (size_t)std::min<uint64_t>(f.size(), sizeof h)))
+        return {};
+    const uint32_t height = h[3], width = h[4], kind = h[20], code = h[21], bits = h[22];
+    if (kind & 4) {
+        *known = code == 0x31545844 || code == 0x32545844 || code == 0x33545844 || code == 0x34545844 || code == 0x35545844 || // DXT1 to DXT5
+                 (code == 0x30315844 && h[32] >= 70 && h[32] <= 78); // DX10 with BC1 to BC3
+        return {};
     }
-    return false;
+    const bool red_first = h[23] == 0xFF, alpha = kind & 1;
+    *known = kind & 0x40 && (bits == 32 || (bits == 24 && !alpha)) && h[23] == (red_first ? 0xFF : 0xFF0000) && h[24] == 0xFF00 && h[25] == (red_first ? 0xFF0000 : 0xFF) &&
+             (!alpha || h[26] == 0xFF000000);
+    const uint64_t row = (uint64_t)width * bits / 8;
+    if (!*known || !width || !height || width > 16384 || height > 16384 || f.size() < 128 + row * height)
+        return {};
+    struct { // the one of version 4 is the first that has transparency
+        BITMAPFILEHEADER file;
+        BITMAPV4HEADER info;
+    } __attribute__((packed)) b;
+    memset(&b, 0, sizeof b);
+    const uint32_t padded = (uint32_t)(row + 3) & ~3u;
+    b.file.bfType = 0x4D42;
+    b.file.bfOffBits = sizeof b;
+    b.file.bfSize = (DWORD)sizeof b + padded * height;
+    b.info.bV4Size = sizeof b.info;
+    b.info.bV4Width = (LONG)width;
+    b.info.bV4Height = -(LONG)height; // from the top
+    b.info.bV4Planes = 1;
+    b.info.bV4BitCount = (WORD)bits;
+    b.info.bV4V4Compression = bits == 32 ? BI_BITFIELDS : BI_RGB;
+    b.info.bV4SizeImage = padded * height;
+    b.info.bV4RedMask = 0xFF0000; // with red first, WIC would forget the transparency
+    b.info.bV4GreenMask = 0xFF00;
+    b.info.bV4BlueMask = 0xFF;
+    b.info.bV4AlphaMask = alpha ? 0xFF000000 : 0;
+    b.info.bV4CSType = 0x73524742; // sRGB
+    Com<IStream> s;
+    Buffer line;
+    line.allocate(padded);
+    memset(line.data.get(), 0, padded);
+    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, s.put())) || FAILED(s->Write(&b, sizeof b, nullptr)))
+        return {};
+    for (uint32_t y = 0; y < height; y++) {
+        uint8_t* p = line.data.get();
+        if ((job && job->cancelled()) || !f.read_at(128 + y * row, p, (size_t)row))
+            return {};
+        for (uint8_t* const end = p + row; red_first && p < end; p += bits / 8)
+            std::swap(p[0], p[2]);
+        if (FAILED(s->Write(line.data.get(), padded, nullptr)))
+            return {};
+    }
+    LARGE_INTEGER zero{};
+    s->Seek(zero, STREAM_SEEK_SET, nullptr);
+    return s;
 }
 
-bool ImageFile::open(const std::wstring& path, Fmt format, std::wstring* error)
+// Goes through the parts of a PNG. With exif it gives what the EXIF data says, that has a part of
+// its own, and without it, false when a part is missing or damaged.
+static bool read_png(const std::wstring& path, JpegInfo* exif, const std::function<bool()>& stop)
+{
+    InputFile f;
+    if (!f.open(path, nullptr))
+        return false;
+    // A file can have millions of parts, so it does not ask Windows for each one.
+    Buffer b;
+    b.allocate((size_t)std::min<uint64_t>(f.size(), exif ? 1 << 16 : 1 << 20));
+    uint64_t from = 0;
+    size_t have = 0;
+    const auto get = [&](uint64_t at, size_t n) -> const uint8_t* {
+        if (n > b.size || at > f.size() || n > f.size() - at)
+            return nullptr;
+        if (at < from || at + n > from + have) {
+            from = at;
+            have = (size_t)std::min<uint64_t>(b.size, f.size() - at);
+            if (stop() || !f.read_at(at, b.data.get(), have)) {
+                have = 0;
+                return nullptr;
+            }
+        }
+        return b.data.get() + (at - from);
+    };
+    const auto number = [](const uint8_t* p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; };
+    for (uint64_t at = 8;;) {
+        const uint8_t* h = get(at, 8);
+        if (!h)
+            return false;
+        const uint32_t n = number(h);
+        char name[4];
+        memcpy(name, h + 4, 4);
+        if (exif && !memcmp(name, "eXIf", 4)) {
+            const size_t size = std::min(n, 65536u);
+            Buffer data;
+            data.allocate(size);
+            return f.read_at(at + 8, data.data.get(), size) && read_exif(data.data.get(), size, exif);
+        }
+        if (!exif && !(name[0] & 32)) { // the parts with a capital letter are the picture
+            uint32_t crc = 0;
+            for (uint64_t p = at + 4, end = at + 8 + (uint64_t)n; p < end;) {
+                const size_t size = (size_t)std::min<uint64_t>(end - p, 1 << 16);
+                const uint8_t* d = get(p, size);
+                if (!d)
+                    return false;
+                crc = crc32(crc, d, size);
+                p += size;
+            }
+            const uint8_t* sum = get(at + 8 + n, 4);
+            if (!sum || number(sum) != crc)
+                return false;
+        }
+        if (!memcmp(name, "IEND", 4))
+            return !exif;
+        at += 12 + (uint64_t)n;
+    }
+}
+
+// What WIC does not need from a stream.
+class StreamBase : public IStream {
+public:
+    virtual ~StreamBase() = default;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override
+    {
+        if (id != __uuidof(IUnknown) && id != __uuidof(ISequentialStream) && id != __uuidof(IStream)) {
+            *out = nullptr;
+            return E_NOINTERFACE;
+        }
+        *out = this;
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&refs_); }
+    ULONG STDMETHODCALLTYPE Release() override
+    {
+        const LONG n = InterlockedDecrement(&refs_);
+        if (!n)
+            delete this;
+        return (ULONG)n;
+    }
+    HRESULT STDMETHODCALLTYPE Write(const void*, ULONG, ULONG*) override { return STG_E_ACCESSDENIED; }
+    HRESULT STDMETHODCALLTYPE SetSize(ULARGE_INTEGER) override { return STG_E_ACCESSDENIED; }
+    HRESULT STDMETHODCALLTYPE CopyTo(IStream*, ULARGE_INTEGER, ULARGE_INTEGER*, ULARGE_INTEGER*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Commit(DWORD) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE Revert() override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE LockRegion(ULARGE_INTEGER, ULARGE_INTEGER, DWORD) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE UnlockRegion(ULARGE_INTEGER, ULARGE_INTEGER, DWORD) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Clone(IStream**) override { return E_NOTIMPL; }
+
+private:
+    LONG refs_ = 1;
+};
+
+// The file for the decoders. They read the parts of a PNG one by one, and a file can have
+// millions of them, so it asks Windows for bigger pieces, and fails when the job stops.
+class InputStream : public StreamBase {
+public:
+    explicit InputStream(const Job* job) : job_(job) { buffer_.allocate(1 << 16); }
+    bool open(const std::wstring& path, std::wstring* error) { return file_.open(path, error); }
+    HRESULT STDMETHODCALLTYPE Read(void* data, ULONG size, ULONG* read) override
+    {
+        if (job_ && job_->cancelled())
+            return E_ABORT;
+        const uint64_t left = at_ < file_.size() ? file_.size() - at_ : 0;
+        const ULONG n = (ULONG)std::min<uint64_t>(size, left);
+        if (read)
+            *read = 0;
+        if (n >= buffer_.size) {
+            if (!file_.read_at(at_, data, n))
+                return STG_E_READFAULT;
+        } else if (n) {
+            if (at_ < from_ || at_ + n > from_ + have_) {
+                from_ = at_;
+                have_ = 0;
+                const size_t want = (size_t)std::min<uint64_t>(buffer_.size, left);
+                if (!file_.read_at(at_, buffer_.data.get(), want))
+                    return STG_E_READFAULT;
+                have_ = want;
+            }
+            memcpy(data, buffer_.data.get() + (at_ - from_), n);
+        }
+        at_ += n;
+        if (read)
+            *read = n;
+        return n == size ? S_OK : S_FALSE;
+    }
+    HRESULT STDMETHODCALLTYPE Seek(LARGE_INTEGER move, DWORD from, ULARGE_INTEGER* now) override
+    {
+        const int64_t base = from == STREAM_SEEK_SET ? 0 : (int64_t)(from == STREAM_SEEK_CUR ? at_ : file_.size());
+        if (from > STREAM_SEEK_END || (move.QuadPart > 0 && base > INT64_MAX - move.QuadPart) || base + move.QuadPart < 0)
+            return STG_E_INVALIDFUNCTION;
+        at_ = (uint64_t)(base + move.QuadPart);
+        if (now)
+            now->QuadPart = at_;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Stat(STATSTG* stat, DWORD) override
+    {
+        *stat = {};
+        stat->type = STGTY_STREAM;
+        stat->cbSize.QuadPart = file_.size();
+        return S_OK;
+    }
+
+private:
+    InputFile file_;
+    const Job* job_;
+    Buffer buffer_;
+    uint64_t at_ = 0, from_ = 0;
+    size_t have_ = 0;
+};
+
+bool ImageFile::open(const std::wstring& path, Fmt format, std::wstring* error, const Job* job)
 {
     format_ = format;
+    job_ = job;
     decoder_.reset();
     if (format == Fmt::Png) {
         JpegInfo exif;
-        png_exif_ = read_png_exif(path, &exif);
+        uint8_t lace = 0;
+        InputFile f;
+        lace_ = f.open(path, nullptr) && f.read_at(28, &lace, 1) && lace;
+        png_exif_ = read_png(path, &exif, [&] { return job && job->cancelled(); });
         png_turn_ = exif.orientation;
     }
     if (!wic()) {
@@ -237,20 +492,24 @@ bool ImageFile::open(const std::wstring& path, Fmt format, std::wstring* error)
         return false;
     }
     HRESULT hr = E_FAIL;
-    if (format == Fmt::Ico) {
-        const Com<IStream> png = biggest_png_of_icon(path);
-        if (png)
-            hr = wic()->CreateDecoderFromStream(png.get(), nullptr, WICDecodeMetadataCacheOnDemand, decoder_.put());
+    bool known = true;
+    if (format == Fmt::Ico || format == Fmt::Dds) {
+        const Com<IStream> other = format == Fmt::Ico ? biggest_png_of_icon(path) : plain_dds(path, job, &known);
+        if (other)
+            hr = wic()->CreateDecoderFromStream(other.get(), nullptr, WICDecodeMetadataCacheOnDemand, decoder_.put());
+    }
+    if (!known) {
+        *error = L"This kind of DDS is not supported, only BC1, BC2, BC3 (DXT1 to DXT5) and plain colors of 24 or 32 bits. Save it as one of them, or as PNG, in the program that made it";
+        return false;
     }
     if (FAILED(hr)) {
-        // With a file name, WIC does not let anyone move the file while it reads.
-        const HANDLE h = CreateFileW(long_path(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (h == INVALID_HANDLE_VALUE) {
-            *error = last_error_text();
+        // An interlaced PNG that is not whole takes WIC longer than reading all of it.
+        InputStream* const in = new InputStream(lace_ ? nullptr : job);
+        Com<IStream> stream;
+        *stream.put() = in;
+        if (!in->open(path, error))
             return false;
-        }
-        file_.reset(h);
-        hr = wic()->CreateDecoderFromFileHandle(reinterpret_cast<ULONG_PTR>(h), nullptr, WICDecodeMetadataCacheOnDemand, decoder_.put());
+        hr = wic()->CreateDecoderFromStream(stream.get(), nullptr, WICDecodeMetadataCacheOnDemand, decoder_.put());
     }
     if (SUCCEEDED(hr))
         hr = decoder_->GetFrameCount(&count_);
@@ -441,8 +700,15 @@ bool ImageFile::load(int index, int max_side, bool keep_deep, Picture* out, std:
         *error = error_text(hr);
         return false;
     }
-    if (!w || !h || (uint64_t)w * h > (1u << 29)) {
-        *error = L"The image is too big";
+    // The formats with more than 65535 pixels on a side are for panoramas and strips of samples.
+    if (!w || !h || (uint64_t)w * h > (1u << 29) || std::max(w, h) > 1000000) {
+        *error = L"The image is too big. LightConvert opens up to 536 megapixels, and up to 1000000 pixels on a side";
+        return false;
+    }
+    // WIC does not stop in the middle of an interlaced picture: this takes it half a second.
+    // They are for web pages, that never have pictures so big.
+    if (lace_ && (uint64_t)w * h > 100000000) {
+        *error = L"The image is too big for an interlaced PNG. LightConvert opens them up to 100 megapixels. Save it without interlacing in the program that made it";
         return false;
     }
     const FormatTraits t = traits(format);
@@ -493,10 +759,13 @@ bool ImageFile::load(int index, int max_side, bool keep_deep, Picture* out, std:
     if (shrink) {
         const double k = (double)max_side / std::max(w, h);
         const UINT nw = std::max(1u, (UINT)(w * k + 0.5)), nh = std::max(1u, (UINT)(h * k + 0.5));
+        bool small = false;
         if (format_ == Fmt::Jpg && !t.cmyk) {
-            Com<IWICBitmapSource> small = decode_smaller(frame.get(), nw, nh);
-            if (small)
-                s = std::move(small);
+            Com<IWICBitmapSource> d = decode_smaller(frame.get(), nw, nh);
+            if (d) {
+                small = true;
+                s = std::move(d);
+            }
         }
         // Colors behind transparent pixels must not leak into the edges.
         if (out->alpha && !step(to_format(s.get(), GUID_WICPixelFormat32bppPBGRA)))
@@ -504,6 +773,8 @@ bool ImageFile::load(int index, int max_side, bool keep_deep, Picture* out, std:
         if (!out->alpha && t.indexed && !step(to_format(s.get(), GUID_WICPixelFormat24bppBGR)))
             return false;
         out->deep = out->deep && !out->alpha;
+        if (job_ && !small && (uint64_t)w * h > 1 << 24)
+            s = stoppable(s.get(), *job_); // the scaler could ask for all of it at once
         Com<IWICBitmapScaler> scaler;
         if (FAILED(hr = wic()->CreateBitmapScaler(scaler.put())) || FAILED(hr = scaler->Initialize(s.get(), nw, nh, kHighQualityCubic))) {
             // Some unusual formats cannot be scaled as they are.
@@ -533,7 +804,7 @@ bool ImageFile::load(int index, int max_side, bool keep_deep, Picture* out, std:
                                                            WICBitmapTransformFlipVertical, (WICBitmapTransformOptions)(WICBitmapTransformRotate270 | WICBitmapTransformFlipHorizontal), WICBitmapTransformRotate90,
                                                            (WICBitmapTransformOptions)(WICBitmapTransformRotate90 | WICBitmapTransformFlipHorizontal), WICBitmapTransformRotate270};
         Com<IWICBitmapFlipRotator> r;
-        if (!step(cached(s.get())))
+        if (!step(cached(s.get(), job_)))
             return false;
         if (FAILED(hr = wic()->CreateBitmapFlipRotator(r.put())) || FAILED(hr = r->Initialize(s.get(), turns[turn]))) {
             *error = error_text(hr);
@@ -562,6 +833,15 @@ bool ImageFile::size(int index, int* width, int* height) const
     *width = (int)w;
     *height = (int)h;
     return true;
+}
+
+uint64_t ImageFile::memory(int index, int max_side) const
+{
+    int w = 0, h = 0;
+    if (!size(index, &w, &h))
+        return 0;
+    const double k = max_side > 0 ? std::min(1.0, (double)max_side / std::max(w, h)) : 1;
+    return (uint64_t)(w * k * h * k * 8);
 }
 
 // ---- Metadata ----
@@ -680,13 +960,16 @@ static void set_option(IPropertyBag2* bag, const wchar_t* name, VARTYPE type, do
 }
 
 // 256 colors chosen for the picture.
-static Com<IWICBitmapSource> to_palette(IWICBitmapSource* from, bool alpha)
+static Com<IWICBitmapSource> to_palette(IWICBitmapSource* from, bool alpha, const Job* job)
 {
-    Com<IWICBitmapSource> s = cached(to_format(from, alpha ? GUID_WICPixelFormat32bppBGRA : GUID_WICPixelFormat24bppBGR).get());
+    Com<IWICBitmapSource> s = cached(to_format(from, alpha ? GUID_WICPixelFormat32bppBGRA : GUID_WICPixelFormat24bppBGR).get(), job);
     Com<IWICPalette> p;
     Com<IWICFormatConverter> c;
-    if (!s || FAILED(wic()->CreatePalette(p.put())) || FAILED(p->InitializeFromBitmap(s.get(), 256, alpha)) || FAILED(wic()->CreateFormatConverter(c.put())) ||
-        FAILED(c->Initialize(s.get(), GUID_WICPixelFormat8bppIndexed, WICBitmapDitherTypeErrorDiffusion, p.get(), 50.0, WICBitmapPaletteTypeCustom)))
+    if (!s || FAILED(wic()->CreatePalette(p.put())) || FAILED(p->InitializeFromBitmap(s.get(), 256, alpha)) || FAILED(wic()->CreateFormatConverter(c.put())))
+        return {};
+    if (job)
+        s = stoppable(s.get(), *job); // after the palette, that would copy what is not a bitmap
+    if (FAILED(c->Initialize(s.get(), GUID_WICPixelFormat8bppIndexed, WICBitmapDitherTypeErrorDiffusion, p.get(), 50.0, WICBitmapPaletteTypeCustom)))
         return {};
     return c.as<IWICBitmapSource>();
 }
@@ -704,12 +987,18 @@ struct PngBand {
     int count, each; // rows, and rows of each piece
     std::vector<PngPiece> pieces;
     std::atomic<int> next{0};
+    std::atomic<bool> failed{false};
 
+    // An exception must not leave a thread, nor the first one while others use the rows.
     void work()
     {
-        for (int i; (i = next++) < (int)pieces.size();) {
-            const uint8_t* first = rows + (size_t)i * each * stride;
-            pieces[(size_t)i] = png_piece(info, first, i ? first - stride : above, std::min(each, count - i * each));
+        try {
+            for (int i; !failed && (i = next++) < (int)pieces.size();) {
+                const uint8_t* first = rows + (size_t)i * each * stride;
+                pieces[(size_t)i] = png_piece(info, first, i ? first - stride : above, std::min(each, count - i * each));
+            }
+        } catch (const std::exception&) {
+            failed = true;
         }
     }
 };
@@ -769,7 +1058,9 @@ static HRESULT encode_png(const Picture& p, IStream* to)
     const int each = (int)std::max<size_t>(1, (1 << 20) / stride);
     SYSTEM_INFO si;
     GetSystemInfo(&si);
-    const int most = (int)std::min<int64_t>((int64_t)each * si.dwNumberOfProcessors, p.height);
+    // Rows of more than 1 MB would make pieces, and their copies, as big as they want.
+    const int64_t together = std::min<int64_t>(si.dwNumberOfProcessors, std::max<int64_t>(1, (64 << 20) / (int64_t)stride));
+    const int most = (int)std::min<int64_t>(each * together, p.height);
     Buffer rows, above;
     rows.allocate(stride * (size_t)most);
     above.allocate(stride);
@@ -787,6 +1078,8 @@ static HRESULT encode_png(const Picture& p, IStream* to)
             WaitForThreadpoolWorkCallbacks(work, TRUE);
             CloseThreadpoolWork(work);
         }
+        if (band.failed)
+            return E_OUTOFMEMORY;
         for (const PngPiece& piece : band.pieces) {
             if (!write(piece.chunk))
                 return hr;
@@ -798,7 +1091,7 @@ static HRESULT encode_png(const Picture& p, IStream* to)
     return hr;
 }
 
-static HRESULT encode(const Picture& p, Fmt format, const Options& o, IStream* to, const ImageFile* meta, int index)
+static HRESULT encode(const Picture& p, Fmt format, const Options& o, IStream* to, const ImageFile* meta, int index, const Job* job = nullptr)
 {
     if (format == Fmt::Png)
         return encode_png(p, to);
@@ -822,7 +1115,7 @@ static HRESULT encode(const Picture& p, Fmt format, const Options& o, IStream* t
 
     Com<IWICBitmapSource> s = p.pixels;
     if (format == Fmt::Gif && !p.indexed)
-        s = to_palette(s.get(), p.alpha);
+        s = to_palette(s.get(), p.alpha, job);
     else if ((format == Fmt::Jpg || format == Fmt::Bmp) && p.alpha)
         s = flatten(s.get(), o.black_background);
     else if (p.indexed && format != Fmt::Png && format != Fmt::Tiff && format != Fmt::Gif && format != Fmt::Bmp)
@@ -849,12 +1142,15 @@ static HRESULT encode(const Picture& p, Fmt format, const Options& o, IStream* t
     }
     if (meta && !o.strip_metadata)
         meta->copy_metadata(index, frame.get(), format);
+    // Over all the steps: between two of them, WIC would not join them, and colors change a bit.
+    if (job)
+        s = stoppable(s.get(), *job);
     if (FAILED(hr = frame->WriteSource(s.get(), nullptr)) || FAILED(hr = frame->Commit()))
         return hr;
     return enc->Commit();
 }
 
-bool encode_picture(const Picture& p, Fmt format, const Options& o, IStream* to, std::wstring* error, const ImageFile* meta, int index)
+static bool encode_to(const Picture& p, Fmt format, const Options& o, IStream* to, std::wstring* error, const ImageFile* meta, int index, const Job* job)
 {
     if (format == Fmt::Ico) {
         std::string icon;
@@ -865,11 +1161,79 @@ bool encode_picture(const Picture& p, Fmt format, const Options& o, IStream* to,
             *error = error_text(hr);
         return SUCCEEDED(hr);
     }
-    const HRESULT hr = encode(p, format, o, to, meta, index);
+    const HRESULT hr = encode(p, format, o, to, meta, index, job);
     if (FAILED(hr))
         *error = error_text(hr);
     return SUCCEEDED(hr);
 }
+
+bool encode_picture(const Picture& p, Fmt format, const Options& o, IStream* to, std::wstring* error, const ImageFile* meta, int index)
+{
+    return encode_to(p, format, o, to, error, meta, index, nullptr);
+}
+
+// A file that the encoders write, some of them back and forth. It counts for the limit of the
+// job as it grows, and fails when the job stops.
+class CountedStream : public StreamBase {
+public:
+    CountedStream(Com<IStream> to, const Job& job) : to_(std::move(to)), job_(job) {}
+    HRESULT STDMETHODCALLTYPE Write(const void* data, ULONG size, ULONG* written) override
+    {
+        const uint64_t end = at_ + size;
+        if (job_.cancelled() || (end > size_ && !reserve_output(job_, end - size_)))
+            return E_ABORT;
+        ULONG n = 0;
+        // A BMP starts with its last row, and Windows fills what is before it with zeros: that
+        // takes up to a second that nothing can stop, so big ones are filled here.
+        if (at_ > size_ + kBigGap) {
+            Buffer zeros;
+            zeros.allocate(1 << 20);
+            memset(zeros.data.get(), 0, zeros.size);
+            const LARGE_INTEGER from = {{(DWORD)size_, (LONG)(size_ >> 32)}};
+            HRESULT hr = to_->Seek(from, STREAM_SEEK_SET, nullptr);
+            for (uint64_t left = at_ - size_; left && SUCCEEDED(hr); left -= n)
+                if (job_.cancelled() || FAILED(hr = to_->Write(zeros.data.get(), (ULONG)std::min<uint64_t>(left, zeros.size), &n)) || !n)
+                    return FAILED(hr) ? hr : E_ABORT;
+            if (FAILED(hr))
+                return hr;
+        }
+        const HRESULT hr = to_->Write(data, size, &n);
+        at_ += n;
+        size_ = std::max(size_, at_);
+        if (written)
+            *written = n;
+        return hr;
+    }
+    HRESULT STDMETHODCALLTYPE Seek(LARGE_INTEGER move, DWORD from, ULARGE_INTEGER* now) override
+    {
+        ULARGE_INTEGER at{};
+        const HRESULT hr = to_->Seek(move, from, &at);
+        if (SUCCEEDED(hr))
+            at_ = at.QuadPart;
+        if (now)
+            *now = at;
+        return hr;
+    }
+    HRESULT STDMETHODCALLTYPE Read(void* data, ULONG size, ULONG* read) override
+    {
+        ULONG n = 0;
+        const HRESULT hr = to_->Read(data, size, &n);
+        at_ += n;
+        if (read)
+            *read = n;
+        return hr;
+    }
+    // The writes make a big file grow: with its size from the start, Windows would fill it.
+    HRESULT STDMETHODCALLTYPE SetSize(ULARGE_INTEGER size) override { return size.QuadPart > size_ + kBigGap ? S_OK : to_->SetSize(size); }
+    HRESULT STDMETHODCALLTYPE Commit(DWORD flags) override { return to_->Commit(flags); }
+    HRESULT STDMETHODCALLTYPE Stat(STATSTG* stat, DWORD flags) override { return to_->Stat(stat, flags); }
+
+private:
+    static const uint64_t kBigGap = 64 << 20;
+    Com<IStream> to_;
+    const Job& job_;
+    uint64_t at_ = 0, size_ = 0;
+};
 
 bool encode_picture(const Picture& p, const Job& job, const std::wstring& path, std::wstring* error, const ImageFile* meta, int index)
 {
@@ -881,7 +1245,9 @@ bool encode_picture(const Picture& p, const Job& job, const std::wstring& path, 
         *error = error_text(hr);
         return false;
     }
-    return encode_picture(p, job.to, job.options, stream.get(), error, meta, index);
+    Com<IStream> to;
+    *to.put() = new CountedStream(stream.as<IStream>(), job);
+    return encode_to(p, job.to, job.options, to.get(), error, meta, index, &job);
 }
 
 bool encode_icon(const Picture& p, std::string* out, std::wstring* error)
@@ -984,29 +1350,92 @@ bool encode_icon(const Picture& p, std::string* out, std::wstring* error)
 
 const wchar_t kCutPicture[] = L"The file is incomplete, so part of the picture may be missing";
 
-bool is_cut(const std::wstring& path, Fmt format)
+// True when the last picture of a GIF does not end.
+static bool gif_cut(const uint8_t* d, size_t size, const std::function<bool()>& stop)
 {
-    InputFile f;
-    if ((format != Fmt::Png && format != Fmt::Jpg) || !f.open(path, nullptr))
-        return false;
-    if (format == Fmt::Png) {
-        uint8_t h[8];
-        for (uint64_t at = 8; f.read_at(at, h, 8);) {
-            if (!memcmp(h + 4, "IEND", 4))
+    const auto table = [&](size_t at) { return at < size && d[at] & 0x80 ? (size_t)6 << (d[at] & 7) : 0; };
+    size_t at = 13 + table(10);
+    while (at < size) {
+        if (d[at] == 0x2C) // a picture: its place, its colors and the size of the codes
+            at += 11 + table(at + 9);
+        else if (d[at] == 0x21)
+            at += 2;
+        else
+            return false; // the end, or something after it
+        while (at < size && d[at]) { // blocks up to an empty one
+            at += (size_t)d[at] + 1;
+            if (stop())
                 return false;
-            at += 12 + (uint64_t)((uint32_t)h[0] << 24 | h[1] << 16 | h[2] << 8 | h[3]);
         }
-        return true;
+        at++;
     }
-    // Most of them end with the mark, so the rest of the file does not have to be read.
+    return at > size; // some programs forget the mark of the end
+}
+
+static bool is_damaged(const std::wstring& path, Fmt format, const std::function<bool()>& stop)
+{
+    if (format == Fmt::Png)
+        return !read_png(path, nullptr, stop);
     Buffer all;
-    all.allocate((size_t)std::min<uint64_t>(f.size(), 4096));
-    f.read_at(f.size() - all.size, all.data.get(), all.size);
-    for (size_t i = all.size; i-- > 1;)
-        if (all.data[i] == 0xD9 && all.data[i - 1] == 0xFF)
-            return false;
     std::wstring ignored;
-    return read_file(path, &all, &ignored) && !jpeg_end(all.data.get(), all.size);
+    if (!read_file(path, &all, &ignored, 256 << 20))
+        return false;
+    const uint8_t* d = all.data.get();
+    if (format == Fmt::Gif)
+        return gif_cut(d, all.size, stop);
+    // Most of them end with the mark, so there is no need to look for it.
+    const size_t last = all.size - std::min<size_t>(all.size, 4096);
+    bool ends = false;
+    for (size_t i = all.size; i-- > last + 1 && !ends;)
+        ends = d[i] == 0xD9 && d[i - 1] == 0xFF;
+    return (!ends && !jpeg_end(d, all.size)) || jpeg_damaged(d, all.size, stop);
+}
+
+DamageCheck::DamageCheck(const std::wstring& path, Fmt format) : path_(path), format_(format)
+{
+    if (format != Fmt::Png && format != Fmt::Jpg && format != Fmt::Gif)
+        return;
+    done_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    work_ = done_ ? CreateThreadpoolWork(run, this, nullptr) : nullptr;
+    if (work_)
+        SubmitThreadpoolWork(work_);
+}
+
+DamageCheck::~DamageCheck()
+{
+    stop_ = true;
+    if (work_) {
+        WaitForThreadpoolWorkCallbacks(work_, TRUE);
+        CloseThreadpoolWork(work_);
+    }
+    if (done_)
+        CloseHandle(done_);
+}
+
+void CALLBACK DamageCheck::run(PTP_CALLBACK_INSTANCE, void* self, PTP_WORK)
+{
+    DamageCheck& c = *static_cast<DamageCheck*>(self);
+    try {
+        c.damaged_ = is_damaged(c.path_, c.format_, [&] { return c.stop_.load(); }) && !c.stop_;
+    } catch (const std::exception&) { // no memory: the conversion says it
+    }
+    SetEvent(c.done_);
+}
+
+bool DamageCheck::damaged(const Job& job)
+{
+    while (work_ && WaitForSingleObject(done_, 50) == WAIT_TIMEOUT)
+        if (job.cancelled())
+            return false;
+    return damaged_;
+}
+
+bool too_many_pages(int count, std::wstring* error)
+{
+    if (count <= kMostPages)
+        return false;
+    *error = L"The file has " + std::to_wstring(count) + L" pages, and LightConvert converts up to " + std::to_wstring(kMostPages) + L". Split it first";
+    return true;
 }
 
 // ---- Memory ----
@@ -1041,14 +1470,15 @@ Result engine_image(const Job& job)
 {
     Result r;
     ImageFile in;
-    if (!in.open(job.input, job.from, &r.error))
+    if (!in.open(job.input, job.from, &r.error, &job))
         return r;
     const bool pages = job.from == Fmt::Tiff;
     const int count = pages ? in.count() : 1;
+    if (too_many_pages(count, &r.error))
+        return r;
     if (in.count() > 1 && !pages)
         r.note(L"Only the first of " + std::to_wstring(in.count()) + L" frames was used");
-    if (is_cut(job.input, job.from))
-        r.note(kCutPicture);
+    DamageCheck check(job.input, job.from);
 
     OutputSet out(job);
     for (int i = 0; i < count; i++) {
@@ -1059,11 +1489,11 @@ Result engine_image(const Job& job)
         const bool keeps = job.to == Fmt::Png || job.to == Fmt::Tiff || (job.to == Fmt::Gif && job.from != Fmt::Tiff);
         // No icon is bigger than 256.
         const int most = job.to == Fmt::Ico ? (job.options.max_side ? std::min(256, job.options.max_side) : 256) : job.options.max_side;
-        if (!in.load(i, most, keeps, &p, &r.error))
-            return r;
-        const PixelMemory memory(job, p.width, p.height);
+        const PixelMemory memory(job, in.memory(i, most)); // turning it already needs all of it
         if (job.cancelled())
             return stopped();
+        if (!in.load(i, most, keeps, &p, &r.error))
+            return r;
         if (!out.next(count > 1 ? L"page " + std::to_wstring(i + 1) : L"", &path, &r.error) ||
             !encode_picture(p, job, path, &r.error, &in, i))
             return r;
@@ -1081,6 +1511,8 @@ Result engine_image(const Job& job)
             r.note(L"Colors now use 8 bits per channel instead of 16");
         job.report((i + 1.0) / count);
     }
+    if (check.damaged(job))
+        r.note(kCutPicture);
     if (job.to == Fmt::Dds)
         r.note(L"DDS uses texture compression, so fine detail loses some quality");
     out.commit(&r);

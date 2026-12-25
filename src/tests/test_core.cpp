@@ -227,6 +227,14 @@ TEST_GROUP(jpeg_parts)
     CHECK(jpeg_end(bytes(full + "a video"), full.size() + 7) == full.size());
     CHECK(!jpeg_end(bytes(full), full.size() - 1) && !jpeg_end(bytes(full), 60) && !jpeg_end(nullptr, 0));
     CHECK(read_exif(bytes(exif) + 6, exif.size() - 6, &info));
+    JpegInfo plain;
+    CHECK(info.camera && read_jpeg_info(bytes(clean), clean.size(), &plain) && !plain.camera);
+    // The thumbnail of JFIF shows what the picture was before cutting it.
+    const std::string small = start + part(0xE0, std::string("JFIF\0\x01\x01\x01\0\x48\0\x48\x02\x01", 14) + "pixels") + icc + adobe + frame + scan + end;
+    CHECK(strip_jpeg(bytes(small), small.size()) == clean);
+    bool whole = false;
+    const std::string junk = start + jfif + "abc" + icc + adobe + frame + scan + end;
+    CHECK(strip_jpeg(bytes(junk), junk.size(), &whole) == clean && whole && !strip_jpeg(bytes(junk), junk.size() - 1, &whole).empty() && !whole);
 }
 
 TEST_GROUP(svg_limits)
