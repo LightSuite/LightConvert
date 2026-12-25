@@ -4,6 +4,7 @@
 #include <shellapi.h>
 
 #include "cli.h"
+#include "pdf_process.h"
 #include "ui/main_window.h"
 
 // The one of the library writes the name of the exception, and brings 87 KB to do it.
@@ -40,5 +41,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
         options = options || args.back().compare(0, 2, L"--") == 0;
     }
     LocalFree(list);
+    if (args.size() == 1 && args[0] == kPdfChild)
+        return pdf_child();
     return options ? run_cli(args) : run_window(args);
 }

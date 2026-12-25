@@ -111,7 +111,7 @@ bool read_jpeg_info(const uint8_t* d, size_t size, JpegInfo* out)
         const uint8_t* s = d + at + 4;
         const size_t len = n - 2;
         if (m >= 0xC0 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC && len >= 6) {
-            out->bits = s[0];
+            out->bits = m <= 0xC2 ? s[0] : 0;
             out->height = be16(s + 1);
             out->width = be16(s + 3);
             out->components = s[5];

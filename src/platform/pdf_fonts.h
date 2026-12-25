@@ -73,5 +73,6 @@ private:
     Com<IDWriteFactory2> dwrite_;
     Com<IDWriteFontCollection> system_;
     std::vector<Font> fonts_;
+    bool missing_ = false; // a character without a font
     std::vector<std::pair<Com<IDWriteFontFace>, int>> known_;
 };
