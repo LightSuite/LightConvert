@@ -353,11 +353,11 @@ Com<IMFSample> new_frame(int width, int height, Com<IMFMediaBuffer>* buffer, BYT
 HRESULT VideoWriter::open(const std::wstring& path, int width, int height, double fps, double bitrate, const AudioPlan& plan, bool hardware)
 {
     const bool wmv = job_.to == Fmt::Wmv;
-    HRESULT hr = writer_.open(path, wmv ? MFTranscodeContainerType_ASF : MFTranscodeContainerType_MPEG4, hardware);
+    HRESULT hr = writer_.open(path, wmv ? MFTranscodeContainerType_ASF : MFTranscodeContainerType_MPEG4, false, hardware);
     if (FAILED(hr))
         return hr;
     const Com<IMFMediaType> out = new_type(MFMediaType_Video, wmv ? MFVideoFormat_WMV3 : MFVideoFormat_H264), in = new_type(MFMediaType_Video, MFVideoFormat_NV12);
-    fps = fps > 0 ? std::max(1.0, fps) : 30;
+    fps = fps > 0 ? std::max(4.0, fps) : 30; // see the parts of flush()
     usual_ = std::llround(kSecond / fps);
     for (IMFMediaType* t : {out.get(), in.get()}) {
         t->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);

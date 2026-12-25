@@ -164,8 +164,8 @@ HRESULT MediaReader::open(const Job& job, bool video)
 
 HRESULT MediaReader::read(DWORD stream, DWORD* flags, LONGLONG* time, Com<IMFSample>* s)
 {
-    if (lost_)
-        return kNoAnswer;
+    if (lost_ || job_->cancelled())
+        return job_->cancelled() ? E_ABORT : kNoAnswer;
     HRESULT hr = reader_->ReadSample(stream, 0, nullptr, nullptr, nullptr, nullptr);
     if (FAILED(hr))
         return hr;
@@ -247,12 +247,17 @@ MediaWriter::~MediaWriter()
         file_->Close();
 }
 
-HRESULT MediaWriter::open(const std::wstring& path, REFGUID container, bool hardware)
+HRESULT MediaWriter::open(const std::wstring& path, REFGUID container, bool only_sound, bool hardware)
 {
     path_ = path;
+    only_sound_ = only_sound;
     Com<IMFAttributes> attr;
     mf()->create_attributes(attr.put(), 2);
     attr->SetGUID(MF_TRANSCODE_CONTAINERTYPE, container);
+    // This only helps to keep sound and pictures together. Alone, 10 minutes of sound took 12
+    // seconds instead of 1, waiting. send_audio() has its own limit.
+    if (only_sound)
+        attr->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
     if (hardware)
         attr->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
     const HRESULT hr = mf()->create_file(MF_ACCESSMODE_READWRITE, MF_OPENMODE_DELETE_IF_EXIST, MF_FILEFLAGS_NONE, long_path(path).c_str(), file_.put());
@@ -338,9 +343,13 @@ HRESULT MediaWriter::send_audio(const std::vector<float>& block)
         audio_frames_ += (int64_t)n;
         s->SetSampleTime(t);
         s->SetSampleDuration(audio_time() - t);
-        const HRESULT hr = writer_->WriteSample(audio_, s.get());
+        const HRESULT hr = write(audio_, s.get());
         if (FAILED(hr))
             return hr;
+        MF_SINK_WRITER_STATISTICS now = {};
+        now.cb = sizeof(now);
+        for (int i = 0; only_sound_ && i < 100 && SUCCEEDED(writer_->GetStatistics(audio_, &now)) && now.dwByteCountQueued > 16u << 20; i++)
+            Sleep(1); // the encoder is behind
         at += n;
     }
     return S_OK;

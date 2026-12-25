@@ -204,7 +204,10 @@ TEST_GROUP(media_mp4_edits)
     const std::string wait = box("edts", box("elst", be(0, 4) + be(2, 4) + entry(700, 0xFFFFFFFF) + entry(5000, 0)));
     const std::string file = box("ftyp", "isom") + test_moov(wait, "") + box("mdat", "x");
     Mp4Edits e = read_mp4_edits(reader(file), file.size());
-    CHECK(e.video == -0.7 && e.audio == 0);
+    CHECK(e.video == -0.7 && e.audio == 0 && !e.parts);
+    const std::string two = box("edts", box("elst", be(0, 4) + be(2, 4) + entry(1000, 0) + entry(1000, 30000)));
+    const std::string pieces = box("ftyp", "isom") + test_moov(two, "") + box("mdat", "x");
+    CHECK(read_mp4_edits(reader(pieces), pieces.size()).parts);
     // The lists that are written say the same when they are read, and the delay is added.
     std::string moov = test_moov("", box("ctts", be(0, 4) + be(1, 4) + be(150, 4) + be(1024, 4)));
     CHECK(add_mp4_edits(&moov, {0, 0.25}));
@@ -449,7 +452,7 @@ TEST_GROUP(media_strange)
     r = run(dir + L"\\cut.mkv", Fmt::Mkv, Fmt::Wav);
     CHECK_MSG(r.ok && has_note(r, L"incomplete"), narrow(r.error));
 
-    // After a stop there are no more answers.
+    // After a stop nothing more is read.
     std::atomic<bool> stop{false};
     job.input = dir + L"\\late.mkv";
     job.from = Fmt::Mkv;
@@ -460,6 +463,8 @@ TEST_GROUP(media_strange)
     Com<IMFSample> s;
     const DWORD sound = (DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM;
     CHECK(SUCCEEDED(reader.open(job, false)) && SUCCEEDED(reader->SetStreamSelection(sound, TRUE)) && SUCCEEDED(reader.read(sound, &flags, &time, &s)) && time == 0 && s);
+    stop = true;
+    CHECK(reader.read(sound, &flags, &time, &s) == E_ABORT);
 }
 
 TEST_GROUP(media_convert)
@@ -490,6 +495,26 @@ TEST_GROUP(media_convert)
         CHECK_MSG(frames >= kRate && frames <= kRate + w.more, std::to_string(frames));
         if (w.to != Fmt::Mp3)
             CHECK_MSG(!wrong, std::to_string(wrong));
+    }
+
+    // The cover of a FLAC, that Windows does not write: the sound is still whole after it.
+    const std::string cover = std::string("\x89PNG\r\n\x1a\n", 8) + be(13, 4) + "IHDR" + be(1, 4) + be(1, 4) + std::string("\x08\x02\0\0\0", 5) + std::string(300, 'c');
+    const std::string apic = std::string("\0image/png\0\3\0", 13) + cover;
+    const std::string frames = "APIC" + be((uint32_t)apic.size(), 4) + be(0, 2) + apic;
+    std::string id3 = std::string("ID3\3\0\0\0\0", 8) + (char)(frames.size() >> 7) + (char)(frames.size() & 127) + frames;
+    id3.resize((id3.size() + 1) & ~(size_t)1);
+    std::string song = tone_wav(kRate) + "id3 ";
+    for (int i = 0; i < 4; i++)
+        song += (char)(id3.size() >> i * 8);
+    CHECK(save(dir + L"\\song.wav", song + id3));
+    r = run(dir + L"\\song.wav", Fmt::Wav, Fmt::Flac);
+    CHECK_MSG(r.ok && r.files.size() == 1, narrow(r.error));
+    if (r.ok) {
+        InputFile f;
+        std::string start(4096, 0);
+        CHECK(f.open(r.files[0], nullptr) && f.read(&start[0], start.size()) && (start[42] & 127) == 6 && start.find(cover) != std::string::npos);
+        const Result back = run(r.files[0], Fmt::Flac, Fmt::Wav);
+        CHECK_MSG(back.ok && wav_frames(back.files[0], 0, 1e-4, &wrong) == kRate && !wrong, narrow(back.error));
     }
 
     // A GIF with a square that moves, to video, to a picture and to a GIF again.

@@ -114,6 +114,7 @@ public:
     uint32_t mask = 0;      // speakers; 0 for the usual ones
     int bits = 16;          // worth keeping: 16 or 24
     double seconds = 0;     // 0 when it is not known
+    bool guess = false;     // seconds can be far from the truth
     std::wstring error;     // set when it fails
     Result lost;            // only its notes
     Tags tags;              // only of the formats that LightConvert reads by itself
@@ -164,7 +165,7 @@ bool plan_audio(Fmt to, const AudioSource& in, const Options& o, AudioPlan* out,
 class MediaWriter {
 public:
     ~MediaWriter();
-    HRESULT open(const std::wstring& path, REFGUID container, bool hardware);
+    HRESULT open(const std::wstring& path, REFGUID container, bool only_sound, bool hardware = false);
     HRESULT add_audio(const AudioPlan& plan);
     HRESULT write_audio(const std::vector<float>& block);
     HRESULT write(DWORD stream, IMFSample* s) { return writer_->WriteSample(stream, s); }
@@ -182,7 +183,7 @@ private:
     int64_t audio_frames_ = 0;
     int audio_rate_ = 0, audio_channels_ = 0, audio_bits_ = 16;
     // The MP3 and WMA encoders of Windows lose the end of the sound when it is not whole frames.
-    bool flac_ = false;
+    bool flac_ = false, only_sound_ = false;
     size_t unit_ = 1, spare_ = 0;
     int64_t mp3_samples_ = 0; // without the silence of the end
     std::wstring path_;

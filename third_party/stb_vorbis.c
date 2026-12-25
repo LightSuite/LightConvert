@@ -1,5 +1,6 @@
 /* Changes for LightConvert: these options, which leave out what is not used, and no assert():
- * a damaged file must not close the program. The rest is the original file. */
+ * a damaged file must not close the program. From "Ogg Vorbis audio decoder" on, it is the copy of
+ * LightMusic (v1.25) without any change. */
 #define STB_VORBIS_NO_STDIO
 #define STB_VORBIS_NO_PUSHDATA_API
 #define STB_VORBIS_NO_INTEGER_CONVERSION

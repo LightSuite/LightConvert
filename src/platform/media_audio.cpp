@@ -372,6 +372,7 @@ public:
                 seconds = (double)g.samples / rate;
             }
         }
+        guess = format_ == Fmt::Aac || (sub_ == MFAudioFormat_MP3 && last_ == INT64_MAX);
         // Some codecs of Windows say yes and then fail.
         DWORD flags = 0;
         for (int i = 0; i < 100 && !ahead_ && !(flags & MF_SOURCE_READERF_ENDOFSTREAM); i++)
@@ -448,9 +449,7 @@ public:
                 }
             }
             if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
-                // The length is only a guess in AAC, and in MP3 without a table.
-                const bool sure = sub_ == MFAudioFormat_MP3 ? last_ != INT64_MAX : format_info(format_).family == Family::Audio && format_ != Fmt::Aac;
-                if (sure && at_ < (seconds * 0.99 - 0.5) * rate)
+                if (!guess && format_info(format_).family == Family::Audio && at_ < (seconds * 0.99 - 0.5) * rate)
                     lost.note(kCutNote);
                 return false;
             }
@@ -806,7 +805,7 @@ Result convert_audio(const Job& job)
     std::unique_ptr<AudioSource> source = open_audio(job, &r.error, nullptr);
     if (!source)
         return r;
-    if (o.start > 0 && source->seconds > 0 && o.start >= source->seconds)
+    if (o.start > 0 && source->seconds > 0 && !source->guess && o.start >= source->seconds)
         return fail(L"The file is shorter than the start that was chosen");
     AudioPlan p;
     if (job.to != Fmt::Wav && !mf())
@@ -832,7 +831,7 @@ Result convert_audio(const Job& job)
             return r;
         MediaWriter w;
         const GUID& container = job.to == Fmt::Mp3 ? MFTranscodeContainerType_MP3 : job.to == Fmt::M4a ? MFTranscodeContainerType_MPEG4 : job.to == Fmt::Flac ? MFTranscodeContainerType_FLAC : MFTranscodeContainerType_ASF;
-        HRESULT hr = w.open(out.temp_path(), container, false);
+        HRESULT hr = w.open(out.temp_path(), container, true);
         if (SUCCEEDED(hr))
             hr = w.add_audio(p);
         if (SUCCEEDED(hr))

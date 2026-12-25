@@ -205,7 +205,7 @@ CopyStatus copy_media(const Job& job, Result* r)
         return CopyStatus::Done;
     MediaWriter w;
     const GUID& container = job.to == Fmt::Mp3 ? MFTranscodeContainerType_MP3 : job.to == Fmt::Wma ? MFTranscodeContainerType_ASF : MFTranscodeContainerType_MPEG4;
-    HRESULT hr = w.open(out.temp_path(), container, false);
+    HRESULT hr = w.open(out.temp_path(), container, only_sound);
     DWORD video_stream = 0, sound_stream = 0;
     const auto add = [&](PacketSource& s, DWORD* stream) {
         if (SUCCEEDED(hr))
