@@ -20,6 +20,7 @@ static const FormatInfo kFormats[] = {
     {Fmt::Heic, Family::Image, true, false, Need::Hevc, L"heic", L"heic heif hif", L"HEIC photo"},
     {Fmt::Dds, Family::Image, true, true, Need::None, L"dds", L"dds", L"DirectDraw texture"},
     {Fmt::Dng, Family::Image, true, false, Need::None, L"dng", L"dng", L"Digital negative"},
+    {Fmt::Jxl, Family::Image, true, false, Need::Jxl, L"jxl", L"jxl", L"JPEG XL image"},
 
     {Fmt::Pdf, Family::Document, true, true, Need::None, L"pdf", L"pdf", L"PDF document"},
     {Fmt::Html, Family::Document, true, true, Need::None, L"html", L"html htm xhtml", L"Web page"},
@@ -77,6 +78,7 @@ const wchar_t* need_text(Need n)
     case Need::Heif: return L"Needs HEIF Image Extensions from Microsoft Store";
     case Need::Hevc: return L"Needs HEIF Image Extensions and HEVC Video Extensions from Microsoft Store";
     case Need::Av1: return L"Needs HEIF Image Extensions and AV1 Video Extension from Microsoft Store";
+    case Need::Jxl: return L"Needs JPEG XL Image Extension from Microsoft Store";
     case Need::MediaFoundation: return L"Needs the Media Feature Pack. This Windows edition (N) does not include it";
     case Need::Tar: return L"Needs tar.exe, included in Windows 10 and later";
     default: return L"";
@@ -274,7 +276,7 @@ Fmt detect_format(const uint8_t* d, size_t size, uint64_t total, const std::wstr
 {
     const Fmt by_name = format_from_name(name);
     if (!size)
-        return format_info(by_name).family == Family::Sheet || by_name == Fmt::Md || by_name == Fmt::Html ? by_name : Fmt::Txt;
+        return by_name == Fmt::None ? Fmt::Txt : by_name;
 
     if (HAS(0, "\x89PNG\r\n\x1a\n"))
         return Fmt::Png;
@@ -292,6 +294,9 @@ Fmt detect_format(const uint8_t* d, size_t size, uint64_t total, const std::wstr
         if (HAS(8, "AVI "))
             return Fmt::Avi;
     }
+    // Two bytes are not proof: something else can start with them.
+    if (HAS(0, "\0\0\0\x0CJXL \r\n\x87\n") || (by_name == Fmt::Jxl && HAS(0, "\xFF\x0A")))
+        return Fmt::Jxl;
     if (HAS(0, "DDS \x7C\0\0\0"))
         return Fmt::Dds;
     if (HAS(0, "\0\0\1\0") && size > 6 && d[4] | d[5])

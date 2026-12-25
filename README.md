@@ -34,7 +34,7 @@ LightConvert turns a file into another format with what Windows already has, plu
 
 | From | To |
 |---|---|
-| PNG, JPG, GIF, BMP, TIFF, ICO, DDS, DNG, WebP\*, AVIF\*, HEIC\* | PNG, JPG, WebP, GIF, BMP, TIFF, ICO, DDS, PDF. Animated GIF also to MP4 and WMV |
+| PNG, JPG, GIF, BMP, TIFF, ICO, DDS, DNG, WebP\*, AVIF\*, HEIC\*, JPEG XL\* | PNG, JPG, WebP, GIF, BMP, TIFF, ICO, DDS, PDF. Animated GIF also to MP4 and WMV |
 | SVG | PNG, JPG, WebP, BMP, ICO, PDF |
 | PDF | DOCX, TXT, Markdown, HTML, and its tables to XLSX, CSV, TSV and JSON. PNG, JPG (each page is an image) |
 | HTML, Markdown, TXT, DOCX, EPUB | PDF, HTML, Markdown, TXT, DOCX, PNG, JPG. The tables of HTML also to XLSX, CSV, TSV and JSON |
@@ -50,6 +50,7 @@ LightConvert turns a file into another format with what Windows already has, plu
 | WebP | WebP Image Extensions |
 | HEIC | HEIF Image Extensions and HEVC Video Extensions |
 | AVIF | HEIF Image Extensions and AV1 Video Extension |
+| JPEG XL | JPEG XL Image Extension |
 
 Audio and video use the codecs of Windows, so what opens inside a MOV, MKV or AVI depends on them; HEVC video needs HEVC Video Extensions. Windows N editions need the Media Feature Pack. 7Z and RAR need the `tar.exe` of a recent Windows 11; ZIP, TAR and TAR.GZ do not. There is no way to write RAR: its compression belongs to WinRAR.
 

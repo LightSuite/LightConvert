@@ -72,7 +72,8 @@ std::shared_ptr<Preview> make_preview(const std::wstring& path, Fmt format, int 
     job.from = format;
     job.to = as_text ? Fmt::Txt : Fmt::Png;
     job.options.pages = L"1";
-    job.options.max_side = as_text ? 0 : std::max(width, height);
+    // Windows draws letters of two pixels as black spots. A bigger page made smaller looks like one.
+    job.options.max_side = as_text ? 0 : std::max(2 * std::max(width, height), 800);
     const Result r = convert(job);
     if (r.ok && !r.files.empty())
         as_text ? from_text(r.files[0], out.get()) : from_image(job, r.files[0], Fmt::Png, width, height, out.get());

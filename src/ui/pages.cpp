@@ -680,7 +680,7 @@ int App::options_view(Ui& ui, const RECT& r, uint32_t id, Fmt from, Fmt to, Opti
     const bool image_out = b.family == Family::Image, mixed = from == Fmt::None;
     if (engine == Engine::Image || engine == Engine::ImagePdf || engine == Engine::Svg || (mixed && (image_out || to == Fmt::Pdf))) {
         // In a PDF only photos lose quality, and a JPEG that keeps its size goes in as it is.
-        const bool photo = from == Fmt::Heic || from == Fmt::Avif || from == Fmt::Webp || from == Fmt::Dng || mixed || (from == Fmt::Jpg && o.max_side);
+        const bool photo = from == Fmt::Heic || from == Fmt::Avif || from == Fmt::Jxl || from == Fmt::Webp || from == Fmt::Dng || mixed || (from == Fmt::Jpg && o.max_side);
         if (to == Fmt::Jpg || to == Fmt::Webp || (to == Fmt::Pdf && photo))
             quality();
         numbers("side", L"Longest side", {0, 4096, 2560, 1920, 1280, 1024, 800, 512, 256}, L"Original", L" pixels", &Options::max_side);

@@ -5,8 +5,16 @@
 #include "files.h"
 #include "routes.h"
 
+// A text without letters is a text. The others always have something inside.
+static bool may_be_empty(Fmt f)
+{
+    return f == Fmt::Txt || f == Fmt::Md || f == Fmt::Html || (format_info(f).family == Family::Sheet && f != Fmt::Xlsx);
+}
+
 static Result run(const Job& job)
 {
+    if (!may_be_empty(job.from) && !file_size(job.input))
+        return fail(L"The file is empty. Look for another copy of it");
     switch (find_route(job.from, job.to).engine) {
     case Engine::Image: return engine_image(job);
     case Engine::ImagePdf: return engine_image_pdf(job);

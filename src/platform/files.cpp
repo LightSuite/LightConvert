@@ -23,6 +23,7 @@ std::wstring error_text(HRESULT hr)
     case 0x80070027:
     case 0x80070070: return L"The disk is full. Free some space and try again";
     case 0x8007000E: return L"There is not enough memory for this file";
+    case 0x80004005: return L"Windows could not convert this file. It may be damaged or incomplete"; // E_FAIL, that says nothing: a JPEG XL cut in half gives it
     case 0x80070570:
     case 0x88982F60:  // WINCODEC_ERR_BADIMAGE
     case 0x88982F61:  // WINCODEC_ERR_BADHEADER

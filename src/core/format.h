@@ -7,7 +7,7 @@
 // Every format LightConvert knows. The order is the order of the table in format.cpp.
 enum class Fmt : uint8_t {
     None,
-    Png, Jpg, Gif, Bmp, Tiff, Ico, Webp, Svg, Avif, Heic, Dds, Dng,
+    Png, Jpg, Gif, Bmp, Tiff, Ico, Webp, Svg, Avif, Heic, Dds, Dng, Jxl,
     Pdf, Html, Md, Txt, Docx, Epub,
     Xlsx, Csv, Tsv, Json, Ndjson,
     Mp3, Wav, Flac, Ogg, Opus, M4a, Aac, Wma, Aiff,
@@ -19,7 +19,7 @@ enum class Fmt : uint8_t {
 enum class Family : uint8_t { None, Image, Document, Sheet, Audio, Video, Archive };
 
 // What this computer needs besides plain Windows.
-enum class Need : uint8_t { None, Webp, Heif, Hevc, Av1, MediaFoundation, Tar };
+enum class Need : uint8_t { None, Webp, Heif, Hevc, Av1, Jxl, MediaFoundation, Tar };
 
 struct FormatInfo {
     Fmt id;

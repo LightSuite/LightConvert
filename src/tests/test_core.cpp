@@ -131,6 +131,9 @@ TEST_GROUP(detection_and_routes)
     CHECK(detect("a,b\n1,2\n", 8, L"a.csv") == Fmt::Csv);
     CHECK(detect("a,b\n1,2\n", 8, L"a.docx") != Fmt::Docx);
     CHECK(detect("\0\1\2\3\0\0\0\0", 8, L"a.xyz") == Fmt::None);
+    CHECK(detect("", 0, L"a.heic") == Fmt::Heic && detect("", 0, L"a.csv") == Fmt::Csv && detect("", 0, L"a") == Fmt::Txt);
+    CHECK(detect("\0\0\0\x0CJXL \r\n\x87\n", 12, L"a.png") == Fmt::Jxl);
+    CHECK(detect("\xFF\x0A\x38\x06\x7E\x82", 6, L"a.jxl") == Fmt::Jxl && detect("\xFF\x0A\x38\x06\x7E\x82", 6, L"a") != Fmt::Jxl);
     CHECK(format_from_name(L"a.TAR.GZ") == Fmt::Tgz && file_stem(L"C:\\x\\a.tar.gz") == L"a");
     for (int i = 1; i < (int)Fmt::Count; i++) {
         const std::vector<Fmt> to = route_targets((Fmt)i);

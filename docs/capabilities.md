@@ -15,7 +15,8 @@ it needs one.
 | WebP | with Webp Image Extensions | with libwebp | WIC has no encoder for it |
 | HEIC | with HEIF and HEVC Video Extensions | no | HEIF alone opens the container and fails with `0xC00D5212` |
 | AVIF | with HEIF and AV1 Video Extensions | no | see below |
-| JPEG XR, JPEG XL | yes | yes | not in the app |
+| JPEG XL | with JPEG XL Image Extension | also with it | the app only reads it. Of an animated one, the first frame |
+| JPEG XR | yes | yes | not in the app |
 
 AVIF: the decoder of Windows ignores the color matrix that the file declares. A file with the
 BT.601 matrix gives slightly different colors (200, 40, 40 becomes 214, 56, 38). The app does not

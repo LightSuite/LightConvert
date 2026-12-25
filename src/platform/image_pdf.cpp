@@ -200,7 +200,7 @@ Result engine_image_pdf(const Job& job)
     const int count = job.from == Fmt::Tiff ? in.count() : 1;
     if (too_many_pages(count, &r.error))
         return r;
-    const bool photo = job.from == Fmt::Jpg || job.from == Fmt::Heic || job.from == Fmt::Dng || job.from == Fmt::Avif || job.from == Fmt::Webp;
+    const bool photo = job.from == Fmt::Jpg || job.from == Fmt::Heic || job.from == Fmt::Dng || job.from == Fmt::Avif || job.from == Fmt::Jxl || job.from == Fmt::Webp;
     for (int i = 0; i < count; i++) {
         if (job.cancelled())
             return stopped();

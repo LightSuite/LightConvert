@@ -8,6 +8,7 @@
 #include "files.h"
 #include "image.h"
 #include "jpeg_info.h"
+#include "routes.h"
 #include "test_util.h"
 #include "webp.h"
 
@@ -242,6 +243,37 @@ TEST_GROUP(damaged_pictures)
     CHECK(damaged(j.substr(0, j.size() / 2) + j.substr(j.size() / 2 + 3000), Fmt::Jpg));
     const auto bad = [](const std::string& s) { return jpeg_damaged(reinterpret_cast<const uint8_t*>(s.data()), s.size()); };
     CHECK(!bad(j) && bad(j.substr(0, j.size() - 2)));
+}
+
+TEST_GROUP(empty_files)
+{
+    const std::wstring dir = test_folder();
+    for (int i = 1; i < (int)Fmt::Count; i++) {
+        const FormatInfo& f = format_info((Fmt)i);
+        const std::wstring path = dir + L"\\a." + f.ext;
+        CHECK(put(path, "") && detect_file(path) == f.id);
+        const bool text = f.id == Fmt::Txt || f.id == Fmt::Md || f.id == Fmt::Html || (f.family == Family::Sheet && f.id != Fmt::Xlsx);
+        const Result r = run(path, f.id, route_targets(f.id)[0]);
+        CHECK_MSG(text || (!r.ok && r.files.empty() && r.error.find(L"is empty") != std::wstring::npos), narrow(path) + " " + narrow(r.error));
+    }
+}
+
+// 320 x 200 pixels without loss. Windows needs an extension to read it, that not every computer has.
+static const char kJxl[] =
+    "\377\012\070\006\176\202\110\010\004\001\000\370\000\113\070\101\365\102\355\174\360\375\203\163\022\012\012\106\000\136\120\143"
+    "\167\143\320\136\040\010\000\100\162\173\112\172\137\247\133\252\037\131\062\170\247\370\021\060\014\203\030\342\253\026\174\142"
+    "\070\267\355\100\343\156\367\044\306\150\000";
+
+TEST_GROUP(jpeg_xl)
+{
+    const std::wstring file = test_folder() + L"\\a.jxl";
+    CHECK(put(file, std::string(kJxl, sizeof(kJxl) - 1)) && detect_file(file) == Fmt::Jxl);
+    const Result r = run(file, Fmt::Jxl, Fmt::Bmp);
+    const std::string bmp = r.ok ? get(r.files[0]) : "";
+    CHECK_MSG(r.ok ? bmp.size() > 320 * 200 * 3 && bmp.substr(18, 8) == std::string("\x40\1\0\0\xC8\0\0\0", 8) : r.error == need_text(Need::Jxl), narrow(r.error));
+    CHECK(put(file, std::string(kJxl, 60)));
+    const Result cut = run(file, Fmt::Jxl, Fmt::Bmp);
+    CHECK_MSG(!cut.ok && cut.files.empty() && (!r.ok || cut.error.find(L"damaged") != std::wstring::npos), narrow(cut.error));
 }
 
 TEST_GROUP(photo_in_pdf)

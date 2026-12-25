@@ -534,7 +534,7 @@ static Com<IWICMetadataQueryReader> metadata(IWICBitmapFrameDecode* frame)
 
 static int orientation(IWICBitmapFrameDecode* frame, Fmt format)
 {
-    // The HEIF and RAW decoders already turn the picture.
+    // The HEIF, JPEG XL and RAW decoders already turn the picture.
     if (format != Fmt::Jpg && format != Fmt::Tiff && format != Fmt::Webp)
         return 1;
     const Com<IWICMetadataQueryReader> r = metadata(frame);
