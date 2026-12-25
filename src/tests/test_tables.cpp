@@ -150,7 +150,7 @@ TEST_GROUP(tables_types)
     for (const char* s : {"31/12/2026 01/02/2026", "1/2/2026 15/12/2026", "2026-12-31", "2026-12-31_23:59:58", "2026-12-31T10:00", "31.12.2026"})
         CHECK_MSG(column(s).kind == ColumnKind::Date, s);
     CHECK(column("TRUE FALSE").kind == ColumnKind::Bool && column("12/31/2026", kMonthFirst).kind == ColumnKind::Date);
-    for (const char* s : {"007 8", "1234567890123456", "1e5", "-0", "+5", ",5", "5.", "1.000,50", "1,5 1.5", "1.234 5.678", "1,234", "NaN", "true", "1 x", "TRUE 1", "12/31/2026", "01/02/2026 1/2/2026", "2026-02-29",
+    for (const char* s : {"007 8", "1234567890123456", "1e5", "-0", "+5", ",5", "5.", "1,5 1.5", "1.234 5.678", "1,234", "NaN", "true", "1 x", "TRUE 1", "12/31/2026", "01/02/2026 1/2/2026", "2026-02-29",
                           "31/12/26", "1/2/2026 1-2-2026", "31/12/2026 2026-12-31", "1899-12-31", "2026-12-31T24:00", "2026-12-31T10:00Z", "10:30", "12.345.678-5", "-", "--5", "1.2.3"})
         CHECK_MSG(column(s).kind == ColumnKind::Text, s);
     CHECK(column("1.50 2.25").decimals == 2 && column("1.5 2.25").decimals == -1 && column("5 6").right && !column("007").right);
@@ -202,6 +202,34 @@ TEST_GROUP(tables_xlsx_round_trip)
     CHECK(read(values, z, false, &error));
     const Cell* row = values.sheets[2].row(1);
     CHECK(row[3].type == CellType::Number && row[3].str() == "1.50" && row[4].type == CellType::Date && row[4].str() == "2026-12-31" && row[6].str() == "2026-12-31T23:59:58" && row[8].type == CellType::Bool && row[8].str() == "true");
+}
+
+TEST_GROUP(tables_points)
+{
+    for (const char* s : {"6.200.000", "311.704 1.072.390 5", "1.000,50", "-1.234.567,8 12 0", "1.234 500,25", "1.234 0,125", "1.200.000.000", "192.168.100.101 6.200.000", "123.456.789.012.345"})
+        CHECK_MSG(column(s).kind == ColumnKind::Points && column(s).right, s);
+    for (const char* s : {"311.704 25.990", "1.234 500,253", "192.168.100.101 192.168.100.102", "1.234.567 1234", "1.234.567 1.5", "1.234.567 x", "1.234.567 -", "01.234.567", "0.123.456", "-0.000.000", "1.23.456", "1.234.5678",
+                          "1234.567.890", "1.234.567.890.123.456", "1.234.567,", ".234.567", "1..234.567", "1.234.567-", "$1.234.567", "+1.234.567", "1.234.567,8.9", "12.345.678-5", "1,234,567", "1,234.50", "999999999999999999999999"})
+        CHECK_MSG(column(s).kind == ColumnKind::Text, s);
+    std::vector<std::wstring> notes;
+    CHECK(column("311.704 1.072.390", kDayFirst, &notes).kind == ColumnKind::Points && notes.empty() && column("311.704", kDayFirst, &notes).kind == ColumnKind::Text && notes.size() == 1);
+
+    // In Excel and JSON they are values, and the text can come back.
+    Table t;
+    csv(t, "a;b;c\n6.200.000;1.234,50;311.704\n-311.704;500,2;25.990\n5;-12;1.000\n;1.000.000;2.000\n");
+    std::string json;
+    CHECK(write_json(t, {plan_columns(t.sheets[0], kFindNumbers, nullptr)}, true, into(json), go));
+    CHECK_MSG(json == "{\"a\":6200000,\"b\":1234.50,\"c\":\"311.704\"}\n{\"a\":-311704,\"b\":500.2,\"c\":\"25.990\"}\n{\"a\":5,\"b\":-12,\"c\":\"1.000\"}\n{\"a\":null,\"b\":1000000,\"c\":\"2.000\"}\n", json);
+    const std::string z = xlsx(t), xml = part(z, "xl/worksheets/sheet1.xml");
+    for (const char* v : {"<v>6200000</v>", "<v>1234.50</v>", "<v>-311704</v>", "<v>500.2</v>", ">311.704<"})
+        CHECK_MSG(xml.find(v) != std::string::npos, v);
+    CHECK(part(z, "xl/styles.xml").find("#,##0.00;\\-#,##0.00;0.00") != std::string::npos);
+    Table shown, values;
+    std::wstring error;
+    CHECK(read(shown, z, true, &error) && read(values, z, false, &error));
+    const Grid a = grid(t.sheets[0]), b = grid(shown.sheets[0]);
+    CHECK_MSG(a == b, show(a) + "---\n" + show(b));
+    CHECK(values.sheets[0].row(1)[0].type == CellType::Number && values.sheets[0].row(1)[0].str() == "6200000" && values.sheets[0].row(1)[2].type == CellType::Text);
 }
 
 TEST_GROUP(tables_xlsx_limits)

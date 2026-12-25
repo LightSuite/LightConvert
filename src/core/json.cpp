@@ -588,11 +588,7 @@ static void append_value(std::string& b, const Cell& c, ColumnKind kind)
             b += c.size == 4 ? "true" : "false";
             return;
         }
-        const size_t from = b.size();
-        b.append(c.data, c.size);
-        const size_t comma = kind == ColumnKind::Comma ? b.find(',', from) : std::string::npos;
-        if (comma != std::string::npos)
-            b[comma] = '.';
+        append_number(b, c, kind);
         return;
     }
     if (c.type == CellType::Number && c.size && number_end(c.data, c.data + c.size) == c.data + c.size) {

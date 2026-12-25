@@ -25,16 +25,19 @@ static bool escape_at(const char* p, const char* end)
 
 // ---- Formats ----
 //
-// Two marks tell how the original text was, so it can come back:
+// Three marks tell how the original text was, so it can come back:
 //   numbers with decimal comma   0.00;\-0.00;0.00
+//   and points in the thousands  #,##0.00;\-#,##0.00;0.00
 //   dates that are not ISO       dd\/mm\/yyyy;dd\/mm\/yyyy
 // In Excel they show the same as the usual ones, and they are still there if Excel saves the file.
+// With #,##0 also for zero, it saves another format that has ( ) for the negative numbers.
 
-static std::string number_format(int decimals, bool comma)
+static std::string number_format(int decimals, ColumnKind kind)
 {
-    std::string f = "0.", out;
-    f.append((size_t)decimals, '0');
-    add_format(out, comma ? "%s;\\-%s;%s" : "%s", f.c_str(), f.c_str(), f.c_str());
+    std::string zero = decimals ? "0." : "0", out;
+    zero.append((size_t)decimals, '0');
+    const std::string f = (kind == ColumnKind::Points ? "#,##" : "") + zero;
+    add_format(out, kind != ColumnKind::Number ? "%s;\\-%s;%s" : "%s", f.c_str(), f.c_str(), zero.c_str());
     return out;
 }
 
@@ -336,11 +339,11 @@ private:
         return most + 2;
     }
 
-    int decimals_style(int decimals, bool comma)
+    int decimals_style(int decimals, ColumnKind kind)
     {
-        int& s = decimals_[comma][decimals];
+        int& s = decimals_[kind == ColumnKind::Points ? 2 : kind == ColumnKind::Comma][decimals];
         if (s < 0)
-            s = styles_.get(number_format(decimals, comma));
+            s = styles_.get(number_format(decimals, kind));
         return s;
     }
 
@@ -400,21 +403,22 @@ private:
         std::string& b = b_;
         int decimals = 0;
         const bool planned = c.type == CellType::Text && !head;
-        const bool comma = planned && column.kind == ColumnKind::Comma;
+        bool clear = false;
+        const ColumnKind kind = planned ? column.kind : c.type == CellType::Number ? ColumnKind::Number : ColumnKind::Text;
+        const bool comma = kind == ColumnKind::Comma, points = kind == ColumnKind::Points;
         if (c.type == CellType::Bool || (planned && column.kind == ColumnKind::Bool)) {
             b += (c.data[0] | 0x20) == 't' ? " t=\"b\"><v>1</v></c>" : " t=\"b\"><v>0</v></c>";
-        } else if ((comma || c.type == CellType::Number || (planned && column.kind == ColumnKind::Number)) && scan_number(c.data, c.size, comma ? ',' : '.', &decimals)) {
+        } else if (points ? scan_points(c.data, c.size, &decimals, &clear) : (comma || kind == ColumnKind::Number) && scan_number(c.data, c.size, comma ? ',' : '.', &decimals)) {
             // The format keeps the zeros at the end, and all the digits of the long numbers,
             // that Excel would not show.
-            if (!decimals)
+            if (points)
+                style(decimals_style(decimals, kind));
+            else if (!decimals)
                 style(c.size > 11 ? long_ : 0);
             else if (comma || column.decimals > 0 || c.size > 10 || c.data[c.size - 1] == '0')
-                style(decimals_style(decimals, comma));
+                style(decimals_style(decimals, kind));
             b += "><v>";
-            const size_t at = b.size() + c.size - (size_t)decimals - 1;
-            b.append(c.data, c.size);
-            if (decimals)
-                b[at] = '.';
+            append_number(b, c, kind);
             b += "</v></c>";
         } else if (c.type == CellType::Number && number_for_excel(c)) {
             b += "><v>";
@@ -469,7 +473,7 @@ private:
     std::string b_, row_;
     bool stopped_ = false;
     bool special_[256] = {};
-    int decimals_[2][18];
+    int decimals_[3][18];
     int text_, wrap_, text_wrap_, head_, head_wrap_, long_;
     std::vector<int> dates_;
 };
@@ -574,6 +578,7 @@ struct Format {
     int decimals = 0;    // least that it shows, for "0.00" and "0.00%"
     size_t zeros = 0;    // digits of a code like "00000"
     bool comma = false;
+    bool points = false; // in the thousands, with decimal comma
     bool percent = false;
     bool unit = false;   // "$" or "kg", that a number does not have
     std::string look;    // of a date with a mark
@@ -1111,17 +1116,20 @@ struct SheetReader {
         }
         if (as_shown && f.percent)
             value = number_text(strtod(value.c_str(), nullptr) * 100);
-        if (as_shown && f.decimals && value.find('E') == std::string::npos) {
+        if (as_shown && (f.decimals || f.points) && value.find('E') == std::string::npos) {
             size_t point = value.find('.');
-            if (point == std::string::npos) {
+            if (point == std::string::npos && f.decimals) {
                 // A mixed column can have whole numbers with this format, and they show zeros too.
                 point = value.size();
                 value += '.';
             }
-            while (value.size() - point - 1 < (size_t)f.decimals)
+            while (f.decimals && value.size() - point - 1 < (size_t)f.decimals)
                 value += '0';
-            if (f.comma) {
-                value[point] = ',';
+            if (f.comma || f.points) {
+                if (point != std::string::npos)
+                    value[point] = ',';
+                for (size_t i = std::min(point, value.size()); f.points && i > minus + 3; value.insert(i, 1, '.'))
+                    i -= 3;
                 return make(CellType::Text, value);
             }
         }
@@ -1224,8 +1232,12 @@ static Format read_format(const std::string& code)
         n++;
     if (n > 2 && n < 40 && !code.compare(0, 2, "0.")) {
         const int decimals = (int)n - 2;
-        f.comma = code == number_format(decimals, true);
+        f.comma = code == number_format(decimals, ColumnKind::Comma);
         f.decimals = f.comma || n == code.size() ? decimals : 0;
+    } else if (!code.compare(0, 5, "#,##0")) {
+        const int decimals = first.size() > 6 && first.size() < 24 ? (int)first.size() - 6 : 0;
+        f.points = code == number_format(decimals, ColumnKind::Points);
+        f.decimals = f.points ? decimals : 0;
     }
     return f;
 }

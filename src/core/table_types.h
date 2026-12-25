@@ -30,6 +30,7 @@ enum class ColumnKind : uint8_t {
     Text,   // the cells are what their own type says
     Number,
     Comma,  // numbers with decimal comma
+    Points, // and with a point between the thousands: 1.234.567,89
     Bool,   // TRUE and FALSE
     Date
 };
@@ -91,6 +92,13 @@ std::vector<std::string> column_names(const Sheet& sheet);
 // "-12.50", with sep as decimal separator, without zeros at the left and with no more than 15
 // digits. decimals gets how many there are.
 bool scan_number(const char* s, size_t n, char sep, int* decimals);
+
+// "-1.234.567,89", with a point in each place where it goes and the same limits. clear becomes true
+// when the points cannot be anything else.
+bool scan_points(const char* s, size_t n, int* decimals, bool* clear);
+
+// Adds the text of a cell of a column of numbers as 1234567.89.
+void append_number(std::string& to, const Cell& c, ColumnKind kind);
 
 // Years from 1900-03-01, where the dates of Excel start to be right, to 9999.
 bool scan_date(const char* s, size_t n, bool month_first, DateLook* look, Moment* m);

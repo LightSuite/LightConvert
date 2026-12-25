@@ -1,5 +1,6 @@
 #include "table_types.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -38,6 +39,58 @@ bool scan_number(const char* s, size_t n, char sep, int* decimals)
         digits += (size_t)*decimals;
     }
     return digits <= 15 && !(minus && zero);
+}
+
+// 1.234 can be a number with decimals or, in half of the world, one thousand and something.
+static bool maybe_thousands(const char* s, size_t n, int decimals)
+{
+    const size_t minus = s[0] == '-';
+    return decimals == 3 && n - minus <= 7 && s[minus] != '0';
+}
+
+bool scan_points(const char* s, size_t n, int* decimals, bool* clear)
+{
+    char plain[24];
+    if (n > sizeof plain)
+        return false;
+    size_t size = 0, group = 0, points = 0;
+    int value = 0;
+    bool fraction = false, address = true; // 192.168.100.101 is not a number
+    for (size_t i = 0; i <= n; i++) {
+        const char c = i < n ? s[i] : ',';
+        if (!fraction && (c == '.' || c == ',')) {
+            if (points ? group != 3 : !group)
+                return false;
+            address = address && value < 256 && s[i - group] != '0';
+            points += c == '.';
+            group = 0;
+            value = 0;
+            fraction = c == ',' && i < n;
+        } else if (c == '.') {
+            return false;
+        } else if (digit(c) && !fraction) {
+            if (++group > 3)
+                return false;
+            value = value * 10 + c - '0';
+        }
+        if (c != '.' && i < n)
+            plain[size++] = c;
+    }
+    if (!scan_number(plain, size, ',', decimals))
+        return false;
+    *clear = fraction ? points || !maybe_thousands(s, n, *decimals) : points > 1 && !(points == 3 && address);
+    return true;
+}
+
+void append_number(std::string& to, const Cell& c, ColumnKind kind)
+{
+    const size_t from = to.size();
+    to.append(c.data, c.size);
+    if (kind == ColumnKind::Points)
+        to.erase(std::remove(to.begin() + (ptrdiff_t)from, to.end(), '.'), to.end());
+    const size_t comma = kind == ColumnKind::Number ? std::string::npos : to.find(',', from);
+    if (comma != std::string::npos)
+        to[comma] = '.';
 }
 
 // ---- Dates ----
@@ -132,7 +185,8 @@ bool scan_date(const char* s, size_t n, bool month_first, DateLook* look, Moment
 
 namespace {
 struct Guess {
-    bool dot = true, comma = true, logic = true;
+    bool dot = true, comma = true, points = true, logic = true;
+    bool clear = false;     // the points can only be of thousands
     bool date[2] = {};      // with the day first, and with the month first
     bool any = false;       // some text was read
     bool fraction = false;  // some number has decimals
@@ -141,13 +195,6 @@ struct Guess {
     int least = 99, most = 0;           // decimals
     DateLook look[2];
 };
-}
-
-// 1.234 can be a number with decimals or, in half of the world, one thousand and something.
-static bool maybe_thousands(const char* s, size_t n, int decimals)
-{
-    const size_t minus = s[0] == '-';
-    return decimals == 3 && n - minus <= 7 && s[minus] != '0';
 }
 
 static bool same_look(DateLook* a, const DateLook& b, bool first)
@@ -180,6 +227,12 @@ static void look_at(Guess* g, const Cell& c)
             g->sure |= decimals ? !maybe_thousands(s, n, decimals) : n - (s[0] == '-') > 3;
         }
     }
+    if (g->points) {
+        int decimals = 0;
+        bool clear = false;
+        g->points = scan_points(s, n, &decimals, &clear);
+        g->clear |= clear;
+    }
     g->logic = g->logic && ((n == 4 && !memcmp(s, "TRUE", 4)) || (n == 5 && !memcmp(s, "FALSE", 5)));
     for (int k = 0; k < 2; k++) {
         DateLook look;
@@ -194,7 +247,7 @@ std::vector<Column> plan_columns(const Sheet& sheet, unsigned find, std::vector<
     const size_t count = sheet.columns();
     std::vector<Guess> guess(count);
     for (Guess& g : guess) {
-        g.dot = g.comma = g.logic = find & kFindNumbers;
+        g.dot = g.comma = g.points = g.logic = find & kFindNumbers;
         g.date[0] = (find & kFindDates) && (find & kDayFirst);
         g.date[1] = (find & kFindDates) && (find & kMonthFirst);
     }
@@ -215,7 +268,7 @@ std::vector<Column> plan_columns(const Sheet& sheet, unsigned find, std::vector<
                 g.most = decimals > g.most ? decimals : g.most;
             } else if (c.type != CellType::Text) {
                 g.other = true;
-            } else if (g.dot || g.comma || g.logic || g.date[0] || g.date[1]) {
+            } else if (g.dot || g.comma || g.points || g.logic || g.date[0] || g.date[1]) {
                 look_at(&g, c);
             } else {
                 g.any = true;
@@ -234,6 +287,8 @@ std::vector<Column> plan_columns(const Sheet& sheet, unsigned find, std::vector<
                 c.kind = ColumnKind::Number;
             } else if (g.comma) {
                 c.kind = ColumnKind::Comma;
+            } else if (g.points && g.clear) {
+                c.kind = ColumnKind::Points;
             } else if (g.logic) {
                 c.kind = ColumnKind::Bool;
             } else if (g.date[0] && g.date[1] && !g.look[0].year_first) {
@@ -246,7 +301,7 @@ std::vector<Column> plan_columns(const Sheet& sheet, unsigned find, std::vector<
         const bool numbers = c.kind == ColumnKind::Number || c.kind == ColumnKind::Comma;
         if (g.least == g.most && g.least > 0 && (numbers || !g.any))
             c.decimals = g.least;
-        c.right = !g.other && (g.any ? numbers : g.number);
+        c.right = !g.other && (g.any ? numbers || c.kind == ColumnKind::Points : g.number);
     }
     if (thousands && notes)
         notes->push_back(L"Some numbers like 1.234 or 1,234 can be thousands or decimals, so they stay as text");
