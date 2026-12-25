@@ -483,7 +483,9 @@ bool ImageFile::open(const std::wstring& path, Fmt format, std::wstring* error, 
         hr = WINCODEC_ERR_FRAMEMISSING;
     if (FAILED(hr)) {
         const Need need = format_info(format).read_need;
-        *error = hr == WINCODEC_ERR_COMPONENTNOTFOUND && need != Need::None ? need_text(need) : error_text(hr);
+        // Windows can list the decoder of an extension that is not installed. Then it is found, but it does not start.
+        const bool missing = hr == WINCODEC_ERR_COMPONENTNOTFOUND || hr == WINCODEC_ERR_COMPONENTINITIALIZEFAILURE;
+        *error = missing && need != Need::None ? need_text(need) : error_text(hr);
         return false;
     }
     if (format == Fmt::Ico && count_ > 1) {
