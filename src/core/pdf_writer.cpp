@@ -82,7 +82,7 @@ PdfWriter::PdfWriter(ByteSink out) : out_(std::move(out))
 void PdfWriter::put(const void* data, size_t size)
 {
     at_ += size;
-    ok_ = ok_ && out_((const uint8_t*)data, size);
+    ok_ = ok_ && !too_big() && out_((const uint8_t*)data, size);
 }
 
 int PdfWriter::reserve()

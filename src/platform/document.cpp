@@ -399,6 +399,8 @@ static void save_images(const Job& job, const Doc& doc, Result* result)
         result->note(n);
     if (ok)
         render_pdf(job, f.temp_path(), result);
+    else if (all >= kMostWritten)
+        result->error = L"The pages of the document have more than 768 MB. Split the document and try again";
 }
 
 static void write_document(const Job& job, Doc& doc, Result* result)

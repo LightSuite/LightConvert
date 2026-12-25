@@ -24,8 +24,10 @@ public:
 
     bool finish(const std::string& title); // UTF-8
     bool ok() const { return ok_; }
+    bool too_big() const { return at_ >= kMost; }
 
 private:
+    static const uint64_t kMost = 10000000000; // the table at the end has ten digits for each place
     void put(const std::string& s) { put(s.data(), s.size()); }
     void put(const void* data, size_t size);
 

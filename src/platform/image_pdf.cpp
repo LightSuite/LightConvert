@@ -157,6 +157,14 @@ static void add_page(PdfWriter& pdf, int image, int turn, int width, int height,
 
 static const wchar_t kNoCamera[] = L"The camera data of the photo is not kept in PDF";
 
+static void save(PdfWriter& pdf, OutputFile& out, const Job& job, Result* r)
+{
+    if (!pdf.finish(narrow(file_stem(job.input))) && pdf.too_big())
+        r->error = L"The PDF would have more than 10 GB. Split the file and try again";
+    else
+        out.commit(r); // it knows if something was not written
+}
+
 Result engine_image_pdf(const Job& job)
 {
     Result r;
@@ -180,8 +188,7 @@ Result engine_image_pdf(const Job& job)
                 r.note(kCutPicture);
             if (info.camera && !job.options.strip_metadata)
                 r.note(kNoCamera);
-            pdf.finish(narrow(file_stem(job.input)));
-            out.commit(&r);
+            save(pdf, out, job, &r);
             return r;
         }
     }
@@ -217,7 +224,6 @@ Result engine_image_pdf(const Job& job)
         r.note(kCutPicture);
     if (in.count() > count)
         r.note(L"Only the first of " + std::to_wstring(in.count()) + L" frames was used");
-    pdf.finish(narrow(file_stem(job.input)));
-    out.commit(&r);
+    save(pdf, out, job, &r);
     return r;
 }

@@ -317,3 +317,22 @@ TEST_GROUP(names_and_text_that_look_like_formats)
     const std::string head = std::string("PK\3\4", 4) + std::string(26, '\0');
     CHECK(kind(head + "password/a.txt", L"a.zip") == Fmt::Zip && kind(head + "word/document.xml", L"a.zip") == Fmt::Docx && kind(head + "xl/workbook.xml", L"a.zip") == Fmt::Xlsx);
 }
+
+TEST_GROUP(pdf_size)
+{
+    // Its table has ten digits for each place, so a bigger one would be damaged.
+    const std::vector<uint8_t> block(64 << 20);
+    uint64_t written = 0;
+    for (const int blocks : {149, 150}) { // 9,999 and 10,066 MB
+        written = 0;
+        PdfWriter pdf([&](const uint8_t*, size_t n) {
+            written += n;
+            return true;
+        });
+        for (int i = 0; i < blocks; i++)
+            pdf.stream("", block.data(), block.size(), false);
+        pdf.page(100, 100, "", "");
+        const bool fits = blocks == 149;
+        CHECK(pdf.finish("a") == fits && pdf.too_big() == !fits && written < 10000000000);
+    }
+}

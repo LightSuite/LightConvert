@@ -1218,7 +1218,7 @@ bool DocPdf::write(std::wstring* error)
     if (!fonts_.finish(error))
         return false;
     if (!pdf_.finish(doc_.title.empty() ? narrow(file_stem(job_.input)) : doc_.title)) {
-        *error = L"The PDF could not be written. Check the free space of the disk";
+        *error = pdf_.too_big() ? L"The PDF would have more than 10 GB. Split the file and try again" : L"The PDF could not be written. Check the free space of the disk";
         return false;
     }
     job_.report(1);

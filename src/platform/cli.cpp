@@ -32,6 +32,7 @@ static const wchar_t kHelp[] =
     L"  --letter, --margin MM, --font 10|11|12    text to PDF\n"
     L"  --formats, --version, --help\n\n"
     L"Writes the path of each new file. Never replaces a file.\n"
+    L"The size of the result has no limit but the space of the disk: Ctrl+C stops it.\n"
     L"Exit codes: 0 all converted, 1 some file failed, 2 wrong arguments.\n";
 
 // A program with windows has no console of its own: it uses the one that started it.
