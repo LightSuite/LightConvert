@@ -19,6 +19,7 @@ namespace {
 struct Links {
     Names names; // to the position in url
     std::vector<std::string> url;
+    mutable std::vector<int> image; // of each url, when it was used for one
 };
 
 std::string link_label(const char* s, size_t n)
@@ -138,7 +139,7 @@ private:
     const char* bare_link(const char* p);
     const char* close_bracket(const char* p);
     void emphasis(size_t from);
-    std::string text_of(size_t token) const;
+    void image_text(size_t bracket);
     // A link defined in another place can be used many times, so it is not copied: ~n is n there.
     const std::string& url(int i) const { return i < 0 ? links_.url[(size_t)~i] : urls_[(size_t)i]; }
 
@@ -212,7 +213,7 @@ const char* Inline::run(const char* p)
     }
     if (*p == '~' && m.count > 2)
         m.opens = m.closes = false;
-    token(Run, 0, 0, (size_t)(e - p)).mark = *p;
+    token(Run, 0, text_.size(), (size_t)(e - p)).mark = *p;
     if (m.opens || m.closes)
         marks_.push_back(m);
     return e;
@@ -378,15 +379,29 @@ const char* Inline::bare_link(const char* p)
     return e;
 }
 
-std::string Inline::text_of(size_t token) const
+// Makes one token of all that is inside of an image, that can have others inside: its description.
+// The text is already in one piece, so it stays where it is, and only marks that did nothing
+// ("*") need a new one.
+void Inline::image_text(size_t bracket)
 {
+    const size_t from = tokens_[bracket].from;
     std::string out;
-    for (size_t i = token; i < tokens_.size() && out.size() < 1000; i++)
-        if (tokens_[i].kind == Text || tokens_[i].kind == Address || tokens_[i].kind == Image)
-            out.append(text_, tokens_[i].from, tokens_[i].to - tokens_[i].from);
-        else if (tokens_[i].kind == Run)
-            out.append(tokens_[i].to, tokens_[i].mark);
-    return out;
+    size_t at = from;
+    bool marks = false;
+    for (size_t i = bracket + 1; i < tokens_.size(); i++) {
+        const Token& t = tokens_[i];
+        if (t.kind != Run || !t.to || text_.size() - from > 65536)
+            continue;
+        out.append(text_, at, t.from - at);
+        out.append(t.to, t.mark);
+        at = t.from;
+        marks = true;
+    }
+    if (marks) {
+        out.append(text_, at, std::string::npos);
+        text_.replace(from, std::string::npos, out);
+    }
+    tokens_.resize(bracket);
 }
 
 const char* Inline::close_bracket(const char* p)
@@ -447,10 +462,9 @@ const char* Inline::close_bracket(const char* p)
     emphasis(b.mark);
     urls_.push_back(url);
     if (b.image) {
-        const std::string alt = text_of(b.token + 1);
-        tokens_.resize(b.token);
-        token(Image, 0, text_.size(), text_.size() + alt.size(), index);
-        text_ += alt;
+        const size_t from = tokens_[b.token].from;
+        image_text(b.token);
+        token(Image, 0, from, text_.size(), index);
     } else {
         tokens_[b.token].kind = LinkOpen;
         tokens_[b.token].link = index;
@@ -552,7 +566,7 @@ void Inline::parse(const std::string& s, std::vector<Span>& out)
     (void)ready;
     size_t turns = 0;
     for (const char* p = begin_; p < end_;) {
-        if (!(++turns & 0xFFFF) && in_.stopped(tokens_.size()))
+        if (!(++turns & 1023) && in_.stopped((tokens_.size() + marks_.size() + urls_.size() + brackets_.size()) * 3 / 4))
             return;
         const char* q = p;
         while (q < end_ && !special[(uint8_t)*q])
@@ -644,11 +658,14 @@ void Inline::parse(const std::string& s, std::vector<Span>& out)
     };
     size_t steps = 0;
     for (const Token& t : tokens_) {
-        if (!(++steps & 255) && in_.stopped(out.size()))
+        if (!(++steps & 255) && in_.stopped(tokens_.size() / 2 + out.size()))
             return;
         switch (t.kind) {
         case Text: add_text(out, Piece(text_.data() + t.from, t.to - t.from), style() | t.style, in_.link(*link)); break;
-        case Address: add_text(out, Piece(text_.data() + t.from, t.to - t.from), style(), link->empty() ? url(t.link) : in_.link(*link)); break;
+        case Address:
+            in_.used += 32 + url(t.link).size();
+            add_text(out, Piece(text_.data() + t.from, t.to - t.from), style(), link->empty() ? url(t.link) : in_.link(*link));
+            break;
         case Run:
             for (int i = 0; i < 3; i++)
                 depth[kStyleOf[i]] -= t.closes[i];
@@ -663,7 +680,11 @@ void Inline::parse(const std::string& s, std::vector<Span>& out)
             break;
         case LinkOpen: link = &url(t.link); break;
         case LinkClose: link = &kNoLink; break;
-        case Image: add_image(in_, out, url(t.link), text_.substr(t.from, t.to - t.from), style(), *link, (float)t.opens[0], (float)t.opens[1]); break;
+        case Image:
+            while (links_.image.size() < links_.url.size())
+                links_.image.push_back(kNotRead);
+            add_image(in_, out, url(t.link), text_.substr(t.from, t.to - t.from), style(), *link, (float)t.opens[0], (float)t.opens[1], t.link < 0 ? &links_.image[(size_t)~t.link] : nullptr);
+            break;
         case Nothing: add_text(out, t.style ? "![" : "[", style(), in_.link(*link)); break;
         }
     }
@@ -721,7 +742,6 @@ private:
     std::string info_;
     uint8_t align_ = 0; // left by a <div align=center>
     Links links_;
-    size_t parts_ = 0;        // cells of tables
     std::vector<size_t> raw_; // blocks whose text is still Markdown
 };
 
@@ -822,6 +842,7 @@ void Reader::add(Block&& b, bool raw)
                     raw_.push_back(doc_.blocks.size() - 1);
                 } else {
                     prev->spans[0].text += "<br><br>";
+                    in_.used += 8;
                 }
                 prev->spans[0].text += t;
                 return;
@@ -834,6 +855,7 @@ void Reader::add(Block&& b, bool raw)
         b.level = (uint8_t)std::min(lists, b.kind == BlockKind::ListItem ? kMaxListLevel : kMaxListLevel + 1);
     if (raw)
         raw_.push_back(doc_.blocks.size());
+    in_.used += b.spans.size() * kSpanBytes;
     doc_.blocks.push_back(std::move(b));
 }
 
@@ -870,6 +892,7 @@ void Reader::definitions()
             break;
         if (remember(links_.names, name, (int)links_.url.size()) == (int)links_.url.size())
             links_.url.push_back(url);
+        in_.used += 200;
         p = done < end ? done + 1 : end;
     }
     text_.erase(0, (size_t)(p - text_.data()));
@@ -892,10 +915,12 @@ void Reader::close_leaf()
         if (text_.compare(0, 2, "</") == 0)
             align_ = 0;
         // A comment says nothing, not even that an item has started.
-        while (!text_.compare(0, 4, "<!--")) {
-            const size_t e = text_.find("-->", 4);
-            text_.erase(0, e == std::string::npos ? e : text_.find_first_not_of(" \t\n", e + 3));
+        size_t at = 0;
+        while (!text_.compare(at, 4, "<!--")) {
+            const size_t e = text_.find("-->", at + 4);
+            at = std::min(e == std::string::npos ? e : text_.find_first_not_of(" \t\n", e + 3), text_.size());
         }
+        text_.erase(0, at);
         if (!text_.empty()) {
             int lists = 0, quote = 0;
             for (const Container& c : open_)
@@ -1192,7 +1217,7 @@ bool Reader::new_block(size_t matched)
         const char* e = eol_;
         while (e > s && space(e[-1]))
             e--;
-        info_ = unescape(s, e);
+        info_ = code_language(unescape(s, e));
         text_.clear();
         q_ = eol_;
         return true;
@@ -1368,7 +1393,7 @@ void Reader::line()
                 row[i].spans[0].text.swap(parts[i]);
             }
         }
-        parts_ += row.size() + 1;
+        in_.used += row.size() * (kCellBytes + kSpanBytes) + kCellBytes;
         table_.rows.push_back(std::move(row));
         return;
     }
@@ -1416,7 +1441,7 @@ void Reader::run()
     }
     int lines = 0;
     while (p_ < end_) {
-        if (!(++lines & 1023) && in_.stopped(parts_))
+        if (!(++lines & 1023) && in_.stopped())
             return;
         q_ = p_;
         eol_ = (const char*)memchr(p_, '\n', (size_t)(end_ - p_));
@@ -1432,7 +1457,7 @@ void Reader::run()
     Inline text(in_, links_);
     size_t done = 0;
     for (const size_t i : raw_) {
-        if (!(++done & 1023) && in_.stopped(parts_))
+        if (!(++done & 1023) && in_.stopped())
             return;
         Block& b = doc_.blocks[i];
         const auto parse = [&](std::vector<Span>& spans) {
@@ -1441,11 +1466,11 @@ void Reader::run()
             const std::string s = std::move(spans[0].text);
             spans.clear();
             text.parse(s, spans);
-            parts_ += spans.size();
+            in_.used += spans.empty() ? 0 : (spans.size() - 1) * kSpanBytes; // the first one was there
         };
         parse(b.spans);
         for (auto& row : b.rows) {
-            if (!(++done & 1023) && in_.stopped(parts_))
+            if (!(++done & 1023) && in_.stopped())
                 return;
             for (TableCell& c : row)
                 parse(c.spans);
@@ -1458,6 +1483,7 @@ void Reader::run()
 void read_markdown(const std::string& text, DocInput& in)
 {
     in.room += text.size();
+    in.used += 2 * text.size(); // the file, and its text in the document
     if (text.find('\r') == std::string::npos) {
         Reader(text, in).run();
     } else {
@@ -1527,8 +1553,13 @@ struct MarkdownInline final : InlineSink {
     {
         target.clear();
         const bool plain = s.link.find_first_of(" ()<>\\\n") == std::string::npos;
-        for (const char c : s.link)
-            target += (c == '<' || c == '>' || c == '\\') ? std::string("\\") + c : std::string(1, c);
+        for (size_t i = 0; i < s.link.size(); i++) {
+            const char c = s.link[i];
+            std::string ignored;
+            if (c == '<' || c == '>' || c == '\\' || (c == '&' && html_entity(&s.link[i], s.link.data() + s.link.size(), ignored, true)))
+                target += '\\';
+            target += c;
+        }
         if (!plain)
             target = "<" + target + ">";
         if (automatic) {
@@ -1673,9 +1704,14 @@ std::string inline_markdown(const std::vector<Span>& from, bool one_line, const 
         image = image || s.image >= 0;
     }
     // Reading the result of a paragraph like this would need too much memory.
-    const bool huge = from.size() > 100000;
+    size_t bytes = 0;
+    for (const Span& s : from)
+        bytes += s.text.size();
+    const bool huge = from.size() > 100000 || bytes > 8u << 20;
     const std::vector<Span> spans = huge ? std::vector<Span>() : tidy(from);
     MarkdownInline text(huge ? from : spans, one_line, huge, stop, images);
+    if (huge)
+        text.out.reserve(bytes + bytes / 8);
     walk_spans(huge ? from : spans, text);
     if (huge || !MarkdownInline::marked(used) || image)
         return text.out;
@@ -1702,9 +1738,12 @@ std::string inline_markdown(const std::vector<Span>& from, bool one_line, const 
 
 } // namespace
 
-std::string write_markdown(const Doc& doc, const Stop& stop, std::vector<std::wstring>* notes)
+std::string write_markdown(const Doc& doc, const Stop& stop, std::vector<std::wstring>* notes, const TextSink& sink)
 {
     std::string out;
+    size_t steps = 0;
+    bool ended = false;
+    const auto over = [&] { return ended = ended || ((!(++steps & 255) || out.size() > kMuchText) && halt(stop, out, sink)); };
     Nesting nest;
     std::vector<uint8_t> used(doc.images.size()), fits;
     size_t bytes = 0;
@@ -1712,7 +1751,6 @@ std::string write_markdown(const Doc& doc, const Stop& stop, std::vector<std::ws
         fits.push_back((bytes += i.data.size()) <= kMostImageText);
     if (bytes > kMostImageText)
         add_note(notes, L"There are too many images for one text file. The description of the last ones is in their place");
-    size_t steps = 0;
     int opened = 0;
     char closed_marker = 0;
     int closed_level = -1;
@@ -1737,8 +1775,8 @@ std::string write_markdown(const Doc& doc, const Stop& stop, std::vector<std::ws
             if (nl == std::string::npos)
                 break;
             end_line();
-            if (!(++steps & 4095))
-                halt(stop, out.size());
+            if (over())
+                return;
             out += before;
             at = nl + 1;
         }
@@ -1746,7 +1784,7 @@ std::string write_markdown(const Doc& doc, const Stop& stop, std::vector<std::ws
     };
     BlockKind last = BlockKind::Rule;
     for (const Block& b : doc.blocks) {
-        if (!(++steps & 255) && halt(stop, out.size()))
+        if (over())
             return "";
         for (const Span& s : b.spans)
             if (s.image >= 0 && (size_t)s.image < used.size())
@@ -1788,19 +1826,19 @@ std::string write_markdown(const Doc& doc, const Stop& stop, std::vector<std::ws
         case BlockKind::PageBreak: out += before + "<div style=\"break-after: page\"></div>\n"; break;
         case BlockKind::Code: {
             const std::string code = plain_text(b.spans);
-            const char c = b.info.find('`') == std::string::npos ? '`' : '~';
+            const char c = '`';
             size_t most = 2, now = 0;
             for (const char x : code)
                 most = std::max(most, now = x == c ? now + 1 : 0);
             const std::string fence(most + 1, c);
             out += before;
-            put(fence + b.info + "\n" + code + "\n" + fence, before);
+            put(fence + code_language(b.info) + "\n" + code + "\n" + fence, before);
             break;
         }
         case BlockKind::Table: {
             const Grid g = make_grid(b);
             for (size_t r = b.header ? 0 : (size_t)-1; r + 1 <= g.rows.size() && g.columns; r++) {
-                if (!(++steps & 255) && halt(stop, out.size()))
+                if (over())
                     return "";
                 cat(out, {before, "|"});
                 for (size_t c = 0; c < g.columns; c++) {
@@ -1838,6 +1876,8 @@ std::string write_markdown(const Doc& doc, const Stop& stop, std::vector<std::ws
             cat(out, {"\n[image", i + 1, "]: <data:", doc.images[i].mime, ";base64,"});
             append_base64(out, doc.images[i].data.data(), doc.images[i].data.size());
             out += ">\n";
+            if (over())
+                return "";
         }
-    return out;
+    return ended ? "" : out;
 }

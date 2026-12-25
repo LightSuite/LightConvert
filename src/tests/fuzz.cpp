@@ -209,6 +209,8 @@ int run_fuzz(int argc, char** argv)
         DWORD n = 0;
         WriteFile(f, data.data(), (DWORD)data.size(), &n, nullptr);
         CloseHandle(f);
+        Buffer seen; // the first time, Windows waits for the antivirus: that is not the time of the conversion
+        read_start(s_input, &seen, 1);
         s_since = GetTickCount64();
         const Result result = convert(job);
         s_since = 0;

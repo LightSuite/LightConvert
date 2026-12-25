@@ -6,14 +6,16 @@
 #include "engines.h"
 #include "html.h"
 #include "image.h"
+#include "jpeg_info.h"
 #include "markdown.h"
 #include "plain.h"
 #include "table_io.h"
 #include "zip.h"
 
-static const uint64_t kMostText = 256u << 20;   // bytes of a Markdown, HTML or text file
+static const uint64_t kMostText = 160u << 20;   // bytes of a Markdown, HTML or text file
 static const uint64_t kMostDocx = 1024u << 20;
 static const uint64_t kMostImage = 64u << 20;   // bytes of each image next to the document
+static const uint64_t kMostWritten = 768u << 20; // bytes of a document
 
 // ---- Images next to the document ----
 
@@ -81,11 +83,8 @@ static UINT code_page(const std::string& name)
     for (const auto& k : known)
         if (name == k.name)
             return k.page;
-    if (!name.compare(0, 9, "windows-1") && name != "windows-1252")
-        return (UINT)atoi(name.c_str() + 8);
-    if (!name.compare(0, 9, "iso-8859-") && name != "iso-8859-1")
-        return 28590 + (UINT)atoi(name.c_str() + 9);
-    return 0;
+    const int windows = name.compare(0, 8, "windows-") ? 0 : atoi(name.c_str() + 8), iso = name.compare(0, 9, "iso-8859-") ? 0 : atoi(name.c_str() + 9);
+    return windows >= 1250 && windows <= 1258 ? (UINT)windows : iso >= 2 && iso <= 15 ? 28590 + (UINT)iso : 0;
 }
 
 static std::string decode_page(const Buffer& data, Encoding wanted)
@@ -125,6 +124,8 @@ static bool read_document(const Job& job, Doc* doc, std::wstring* error)
     if (!read_file(job.input, &data, error, job.from == Fmt::Docx ? kMostDocx : kMostText))
         return false;
     DocInput in(*doc);
+    if (job.from == Fmt::Docx) // a small file that expands to a lot of images is not a document
+        in.image_room = std::min<uint64_t>(in.image_room, (192u << 20) + 2 * (uint64_t)data.size);
     const std::wstring folder = file_folder(job.input);
     in.stop = [&job] { return job.cancelled(); };
     in.load = [&](const std::string& path, std::vector<uint8_t>* out) { return load_near(folder, path, in.image_room, out); };
@@ -137,22 +138,30 @@ static bool read_document(const Job& job, Doc* doc, std::wstring* error)
         (job.from == Fmt::Html ? read_html : job.from == Fmt::Md ? read_markdown : read_plain)(text, in);
     }
     if (in.too_big)
-        *error = L"The document is too big: it has millions of paragraphs, cells or pieces of text. Split it and try again";
+        *error = L"The document is too big: it has too much text, or millions of paragraphs, cells or pieces of text. Split it and try again";
     return !in.too_big;
 }
 
 // ---- Tables of a page ----
 
-static Result save_page_tables(const Job& job, const Doc& doc)
+static Result save_page_tables(const Job& job, Doc& doc)
 {
+    // Each one is a file, or a sheet: a workbook with more than 10,000 cannot be read again.
+    const size_t most = job.to == Fmt::Csv || job.to == Fmt::Tsv ? 500 : job.to == Fmt::Xlsx ? 10000 : SIZE_MAX;
+    size_t left_out = 0;
     Table t;
     t.notes = doc.notes;
     bool merged = false;
-    for (const Block& b : doc.blocks) {
-        if (b.kind != BlockKind::Table)
+    for (Block& block : doc.blocks) {
+        if (block.kind != BlockKind::Table)
             continue;
+        if (t.sheets.size() >= most) {
+            left_out++;
+            continue;
+        }
         if (job.cancelled())
             return stopped();
+        const Block b = std::move(block); // its memory is free after each one
         const Grid g = make_grid(b);
         merged = merged || g.merged;
         t.sheets.emplace_back();
@@ -160,14 +169,20 @@ static Result save_page_tables(const Job& job, const Doc& doc)
         s.name = "Table " + std::to_string(t.sheets.size());
         s.header = b.header;
         for (size_t r = 0; r < g.rows.size(); r++) {
-            if (!(r & 1023) && job.cancelled())
+            if (job.cancelled())
                 return stopped();
             s.row_start.push_back(s.cells.size());
             for (size_t c = 0; c < g.columns; c++) {
                 const GridCell cell = g.at(r, c);
-                std::string text = cell.first ? plain_text(cell.cell->spans) : "";
-                for (size_t at = 0; (at = text.find("\xC2\xA0", at)) != std::string::npos;)
-                    text.replace(at, 2, " ");
+                std::string text;
+                if (cell.first)
+                    for (const Span& span : cell.cell->spans)
+                        for (size_t at = 0, e; at < span.text.size(); at = e + 2) { // hard spaces are normal ones here
+                            e = std::min(span.text.find("\xC2\xA0", at), span.text.size());
+                            text.append(span.text, at, e - at);
+                            if (e < span.text.size())
+                                text += ' ';
+                        }
                 s.cells.push_back(t.make(text.empty() ? CellType::Empty : CellType::Text, text));
             }
         }
@@ -176,6 +191,11 @@ static Result save_page_tables(const Job& job, const Doc& doc)
         return fail(L"The page has no tables. Convert it to PDF, Word or text instead");
     if (t.sheets.size() == 1)
         t.sheets[0].name = "Table";
+    if (left_out) {
+        std::string note;
+        cat(note, {"Only the first ", most, " tables of the page were converted: ", left_out, " were left out", job.to == Fmt::Xlsx ? "" : ". XLSX and JSON have room for more"});
+        t.notes.push_back(widen(note));
+    }
     if (merged)
         t.notes.push_back(L"Merged cells were separated. Their text is in the first one");
     Result r;
@@ -185,6 +205,81 @@ static Result save_page_tables(const Job& job, const Doc& doc)
 
 // ---- Writing ----
 
+// Pixels that end when the user cancels: to write a big picture takes a second.
+struct StopPixels final : IWICBitmapSource {
+    IWICBitmapSource* from;
+    const Job& job;
+    StopPixels(IWICBitmapSource* f, const Job& j) : from(f), job(j) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override
+    {
+        *out = id == __uuidof(IUnknown) || id == __uuidof(IWICBitmapSource) ? this : nullptr;
+        return *out ? S_OK : E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return 1; } // it lives in convert_images
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+    HRESULT STDMETHODCALLTYPE GetSize(UINT* w, UINT* h) override { return from->GetSize(w, h); }
+    HRESULT STDMETHODCALLTYPE GetPixelFormat(WICPixelFormatGUID* f) override { return from->GetPixelFormat(f); }
+    HRESULT STDMETHODCALLTYPE GetResolution(double* x, double* y) override { return from->GetResolution(x, y); }
+    HRESULT STDMETHODCALLTYPE CopyPalette(IWICPalette* p) override { return from->CopyPalette(p); }
+    HRESULT STDMETHODCALLTYPE CopyPixels(const WICRect* r, UINT stride, UINT size, BYTE* to) override { return job.cancelled() ? E_ABORT : from->CopyPixels(r, stride, size, to); }
+};
+
+// Takes out of a picture what says who, where and with what it was made, but not how it is turned.
+// False when it cannot.
+static bool strip_image(DocImage& i)
+{
+    const std::vector<uint8_t>& d = i.data;
+    const std::string all(d.begin(), d.end());
+    std::string out;
+    JpegInfo info;
+    // EXIF data that says only how it is turned.
+    const auto turned = [&] { return std::string("MM\0*\0\0\0\x08\0\1\1\x12\0\3\0\0\0\1\0", 19) + (char)(info.orientation > 8 ? 1 : info.orientation) + std::string(6, 0); };
+    if (i.mime == "image/jpeg") {
+        if (!read_jpeg_info(d.data(), d.size(), &info))
+            return false;
+        out = strip_jpeg(d.data(), d.size());
+        if (info.orientation > 1)
+            out.insert(2, std::string("\xFF\xE1\0\x22" "Exif\0\0", 10) + turned());
+    } else if (i.mime == "image/png") {
+        out = all.substr(0, 8);
+        for (size_t at = 8, n; at + 12 <= d.size(); at += n) {
+            n = std::min(12 + (size_t)((uint32_t)d[at] << 24 | (uint32_t)d[at + 1] << 16 | (uint32_t)d[at + 2] << 8 | d[at + 3]), d.size() - at);
+            const std::string kind = all.substr(at + 4, 4);
+            if (kind == "eXIf") {
+                read_exif(&d[at + 8], n - 12, &info);
+                const std::string data = kind + turned();
+                const uint32_t crc = crc32(0, data.data(), data.size());
+                out += std::string("\0\0\0\x1A", 4) + data + (char)(crc >> 24) + (char)(crc >> 16) + (char)(crc >> 8) + (char)crc;
+            } else if (kind != "tEXt" && kind != "zTXt" && kind != "iTXt" && kind != "tIME") {
+                out.append(all, at, n);
+            }
+            if (kind == "IEND") // what follows is not of the picture
+                break;
+        }
+    } else if (i.mime == "image/webp") {
+        out = all.substr(0, 12);
+        for (size_t at = 12, n; at + 8 <= d.size(); at += n) {
+            n = std::min(8 + (size_t)(d[at + 4] | (uint32_t)d[at + 5] << 8 | (uint32_t)d[at + 6] << 16 | (uint32_t)d[at + 7] << 24) + (d[at + 4] & 1), d.size() - at);
+            const std::string kind = all.substr(at, 4);
+            if (kind == "EXIF") {
+                const size_t skip = all.compare(at + 8, 6, std::string("Exif\0\0", 6)) ? 8 : 14;
+                read_exif(&d[at] + skip, n - std::min(n, skip), &info);
+                out += std::string("EXIF\x1A\0\0\0", 8) + turned();
+            } else if (kind != "XMP ") {
+                out.append(all, at, n);
+                if (kind == "VP8X" && n > 8)
+                    out[out.size() - n + 8] &= ~4; // the bit of XMP
+            }
+        }
+        for (int k = 0; k < 4; k++)
+            out[4 + (size_t)k] = (char)((out.size() - 8) >> (8 * k));
+    } else {
+        return i.mime != "image/avif"; // the others have no such data, or are written again
+    }
+    i.data.assign(out.begin(), out.end());
+    return true;
+}
+
 // Word cannot show WebP, AVIF or TIFF, and browsers cannot show TIFF.
 static void convert_images(const Job& job, Doc& doc, Result* result)
 {
@@ -192,7 +287,10 @@ static void convert_images(const Job& job, Doc& doc, Result* result)
     for (DocImage& i : doc.images) {
         if (job.cancelled())
             return;
-        if (job.to == Fmt::Docx ? docx_image(i.mime) : i.mime != "image/tiff")
+        const bool shown = job.to == Fmt::Docx ? docx_image(i.mime) : i.mime != "image/tiff";
+        if (shown && job.options.strip_metadata && !strip_image(i))
+            result->note(L"The camera data of some images could not be removed");
+        if (shown)
             continue;
         Com<IStream> in = Com<IStream>(), out = Com<IStream>();
         Com<IWICBitmapDecoder> decoder;
@@ -207,11 +305,13 @@ static void convert_images(const Job& job, Doc& doc, Result* result)
         bool ok = i.mime != "image/svg+xml" && wic() && SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, in.put())) && SUCCEEDED(in->Write(i.data.data(), (ULONG)i.data.size(), &n)) && SUCCEEDED(in->Seek(start, STREAM_SEEK_SET, nullptr)) &&
                   SUCCEEDED(wic()->CreateDecoderFromStream(in.get(), nullptr, WICDecodeMetadataCacheOnDemand, decoder.put())) && SUCCEEDED(decoder->GetFrame(0, frame.put())) && SUCCEEDED(frame->GetSize(&w, &h)) && w && h && (uint64_t)w * h < 100000000;
         if (ok) {
-            p.pixels = to_format(frame.get(), GUID_WICPixelFormat32bppBGRA);
+            StopPixels pixels(frame.get(), job);
+            p.pixels = to_format(&pixels, GUID_WICPixelFormat32bppBGRA);
             p.width = (int)w;
             p.height = (int)h;
             p.alpha = true;
             ok = p.pixels && SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, out.put())) && encode_picture(p, Fmt::Png, options, out.get(), &ignored) && SUCCEEDED(out->Seek(start, STREAM_SEEK_CUR, &size)) && SUCCEEDED(GetHGlobalFromStream(out.get(), &memory));
+            p = Picture(); // it uses pixels
         }
         if (!ok) {
             result->note(job.to == Fmt::Docx ? L"Some images cannot go in a Word document (SVG and others). Their description is in their place" : L"Some images are damaged TIFF files, that browsers do not show");
@@ -275,7 +375,8 @@ static void save_images(const Job& job, const Doc& doc, Result* result)
         return;
     }
     DWORD done = 0; // in pieces smaller than 4 GB, because each one is an object of the PDF
-    const bool ok = write_doc_pdf(job, doc, [&](const uint8_t* d, size_t n) { return WriteFile(h, d, (DWORD)n, &done, nullptr) && done == n; }, &notes, &result->error);
+    uint64_t all = 0;
+    const bool ok = write_doc_pdf(job, doc, [&](const uint8_t* d, size_t n) { return (all += n) < kMostWritten && WriteFile(h, d, (DWORD)n, &done, nullptr) && done == n; }, &notes, &result->error);
     CloseHandle(h);
     for (const std::wstring& n : notes)
         result->note(n);
@@ -296,10 +397,10 @@ static void write_document(const Job& job, Doc& doc, Result* result)
             }
     if (doc.title.empty())
         doc.title = narrow(file_stem(job.input));
-    if (job.cancelled())
-        return;
     if (job.to == Fmt::Docx || job.to == Fmt::Html || job.to == Fmt::Md)
         convert_images(job, doc, result);
+    if (job.cancelled()) // some images are missing
+        return;
     const Stop stop = [&job] { return job.cancelled(); };
     switch (job.to) {
     case Fmt::Pdf: save_pdf(job, doc, result); return;
@@ -325,9 +426,18 @@ static void write_document(const Job& job, Doc& doc, Result* result)
         break;
     default: break;
     }
-    const std::string out = job.to == Fmt::Html ? write_html(doc, stop, &result->notes) : job.to == Fmt::Md ? write_markdown(doc, stop, &result->notes) : write_plain(doc, stop);
-    if (!job.cancelled())
-        save_file(job, out.data(), out.size(), result);
+    OutputFile f;
+    if (!f.open(job, &result->error))
+        return;
+    uint64_t all = 0;
+    const TextSink sink = [&](const std::string& s) { return (all += s.size()) <= kMostWritten && f.write(s.data(), s.size()); };
+    const std::string rest = (job.to == Fmt::Html ? write_html : job.to == Fmt::Md ? write_markdown : write_plain)(doc, stop, &result->notes, sink);
+    if (job.cancelled())
+        return;
+    if (sink(rest))
+        f.commit(result);
+    else
+        result->error = all > kMostWritten ? L"The result would have more than 768 MB. Split the document and try again" : last_error_text();
 }
 
 void save_document(const Job& job, Doc& doc, Result* result)

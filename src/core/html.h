@@ -60,4 +60,5 @@ uint8_t read_html_piece(const std::string& html, DocInput& in, uint8_t align);
 // The encoding that the page says it has, in lower case, or "".
 std::string html_charset(const uint8_t* data, size_t size);
 
-std::string write_html(const Doc& doc, const Stop& stop = nullptr, std::vector<std::wstring>* notes = nullptr);
+// Returns what the sink has not received yet.
+std::string write_html(const Doc& doc, const Stop& stop = nullptr, std::vector<std::wstring>* notes = nullptr, const TextSink& sink = nullptr);
