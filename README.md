@@ -10,10 +10,15 @@
   <a href="https://github.com/LightSuite/LightConvert/releases/latest"><img src="https://img.shields.io/github/v/release/LightSuite/LightConvert?style=for-the-badge&logo=github&label=release&color=2ea44f" alt="Latest release"></a>
   <a href="#building"><img src="https://img.shields.io/badge/Windows-10%2022H2%20%7C%2011%20x64-0078D4?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10 22H2 and Windows 11 x64"></a>
   <a href="#building"><img src="https://img.shields.io/badge/C%2B%2B-17-00599C?style=for-the-badge&logo=c%2B%2B&logoColor=white" alt="C++17"></a>
+  <a href="#building"><img src="https://img.shields.io/badge/Framework-Win32-24292F?style=for-the-badge" alt="Win32"></a>
+  <a href="#formats"><img src="https://img.shields.io/badge/Formats-44-0891B2?style=for-the-badge" alt="44 formats"></a>
+  <a href="#speed"><img src="https://img.shields.io/badge/Exe-1.7%20MB-7C3AED?style=for-the-badge" alt="One exe of 1.7 MB"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/LightSuite/LightConvert?style=for-the-badge&color=blue" alt="MIT License"></a>
 </p>
 <p align="center">
+  <a href="#features">Features</a> -
   <a href="#formats">Formats</a> -
+  <a href="#speed">Speed</a> -
   <a href="#download">Download</a> -
   <a href="#what-can-be-lost">What can be lost</a> -
   <a href="#command-line">Command line</a> -
@@ -27,8 +32,22 @@ LightConvert turns a file into another format with what Windows already has, plu
   <img src="docs/screenshots/main-window.png" alt="A photo in the list, with a preview, the size and a Save button for each format" width="900">
 </p>
 <p align="center">
+  <img src="docs/screenshots/pdf.png" alt="A PDF report with a preview of what comes out as Word, Excel, text, Markdown and CSV" width="900">
+</p>
+<p align="center">
   <img src="docs/screenshots/options.png" alt="The options of JPG next to a big preview, in the dark theme" width="900">
 </p>
+
+## Features
+
+- **See it before you save it**: each format shows how the result looks and how much it takes.
+- **PDF in both directions**: to Word, Excel, text, Markdown, HTML and images, and from documents, tables and photos.
+- **Many files at once**: add them all, choose one format, and they are converted at the same time, as many as your PC can take.
+- **Tables you can trust**: codes, phone numbers and dates that are not clear stay as they are. Nothing becomes a formula.
+- **Honest**: when a conversion loses something, it says what.
+- **Safe**: the original is never touched, and a conversion that stops leaves nothing behind.
+- **Scripts**: the same exe works from the command line.
+- **At home in Windows**: light and dark themes, your accent color, keyboard and screen readers.
 
 ## Formats
 
@@ -53,6 +72,21 @@ LightConvert turns a file into another format with what Windows already has, plu
 | JPEG XL | JPEG XL Image Extension |
 
 Audio and video use the codecs of Windows, so what opens inside a MOV, MKV or AVI depends on them; HEVC video needs HEVC Video Extensions. Windows N editions need the Media Feature Pack. 7Z and RAR need the `tar.exe` of a recent Windows 11; ZIP, TAR and TAR.GZ do not. There is no way to write RAR: its compression belongs to WinRAR.
+
+## Speed
+
+Measured with the whole program, from the start to the end, on a Ryzen 9 9900X with Windows 11. Memory is the peak, with the processes that it starts.
+
+| Conversion | Time | Memory |
+|---|---|---|
+| PDF of 771 pages to Word | 0.23 s | 22 MB |
+| CSV of 80,000 rows to Excel | 0.26 s | 16 MB |
+| Photo of 24 megapixels, JPG to PNG | 0.21 s | 59 MB |
+| 50 photos of 24 megapixels to JPG of 1920 pixels | 0.39 s | 490 MB |
+| 4 minutes of WAV to MP3 | 0.88 s | 26 MB |
+| 20 seconds of 1080p video to MP4 of 720p | 3.3 s | 633 MB |
+
+The window opens in about 35 ms. While it waits it uses 3 MB of memory and no processor.
 
 ## Download
 
