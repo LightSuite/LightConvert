@@ -1,12 +1,15 @@
 #include "preview.h"
 
 #include <algorithm>
+#include <new>
 
 #include "engines.h"
 #include "routes.h"
 
-static bool from_image(const std::wstring& path, Fmt format, int width, int height, Preview* out)
-{
+static const uint64_t kMostPixels = 150000000;
+
+static bool from_image(const Job& job, const std::wstring& path, Fmt format, int width, int height, Preview* out)
+try {
     ImageFile f;
     Picture p;
     std::wstring ignored;
@@ -15,11 +18,20 @@ static bool from_image(const std::wstring& path, Fmt format, int width, int heig
         return false;
     out->full_width = w;
     out->full_height = h;
+    // Only a JPEG can be read small.
+    const uint64_t pixels = format == Fmt::Jpg ? 0 : (uint64_t)w * h;
+    if (pixels > kMostPixels)
+        return false;
+    const PixelMemory memory(job, pixels * 4);
+    if (job.cancelled())
+        return false;
     const double k = std::min({1.0, (double)width / w, (double)height / h});
     if (!f.load(0, std::max(1, (int)(std::max(w, h) * k)), false, &p, &ignored) || !read_bitmap(p.pixels.get(), &out->image))
         return false;
     out->checkers = p.alpha;
     return true;
+} catch (const std::bad_alloc&) {
+    return false;
 }
 
 static bool from_text(const std::wstring& path, Preview* out)
@@ -39,8 +51,10 @@ std::shared_ptr<Preview> make_preview(const std::wstring& path, Fmt format, int 
 {
     auto out = std::make_shared<Preview>();
     const FormatInfo& info = format_info(format);
+    Job job;
+    job.cancel = cancel;
     if (info.family == Family::Image && format != Fmt::Svg) {
-        from_image(path, format, width, height, out.get());
+        from_image(job, path, format, width, height, out.get());
         return out;
     }
     if (format == Fmt::Md || format == Fmt::Txt || format == Fmt::Csv || format == Fmt::Tsv || format == Fmt::Json || format == Fmt::Ndjson) {
@@ -52,9 +66,8 @@ std::shared_ptr<Preview> make_preview(const std::wstring& path, Fmt format, int 
     const bool as_text = format == Fmt::Xlsx || info.family == Family::Archive;
     if (info.family == Family::Audio || (as_text && file_size(path) > (20 << 20)))
         return out;
-    Job job;
     job.input = path;
-    job.cancel = cancel;
+    job.most_output = 256 << 20;
     job.output_dir = temp;
     job.from = format;
     job.to = as_text ? Fmt::Txt : Fmt::Png;
@@ -62,7 +75,7 @@ std::shared_ptr<Preview> make_preview(const std::wstring& path, Fmt format, int 
     job.options.max_side = as_text ? 0 : std::max(width, height);
     const Result r = convert(job);
     if (r.ok && !r.files.empty())
-        as_text ? from_text(r.files[0], out.get()) : from_image(r.files[0], Fmt::Png, width, height, out.get());
+        as_text ? from_text(r.files[0], out.get()) : from_image(job, r.files[0], Fmt::Png, width, height, out.get());
     out->full_width = out->full_height = 0;
     return out;
 }

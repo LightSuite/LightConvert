@@ -98,10 +98,13 @@ void remove_folder(const std::wstring& path)
             if (name == L"." || name == L"..")
                 continue;
             const std::wstring full = path + L"\\" + name;
-            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
-                DeleteFileW(long_path(full).c_str());
-            else
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
                 remove_folder(full);
+                continue;
+            }
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_READONLY)
+                SetFileAttributesW(long_path(full).c_str(), FILE_ATTRIBUTE_NORMAL);
+            DeleteFileW(long_path(full).c_str());
         } while (FindNextFileW(h, &fd));
         FindClose(h);
     }
@@ -297,7 +300,7 @@ bool place_result(std::vector<std::wstring>* files, const std::wstring& folder, 
         if (GetLastError() != ERROR_NOT_SAME_DEVICE)
             return failed();
         const std::wstring temp = join(folder, temp_name());
-        bool good = make_folder(temp);
+        bool good = CreateDirectoryW(long_path(temp).c_str(), nullptr);
         for (const std::wstring& f : *files)
             good = good && CopyFileExW(long_path(f).c_str(), long_path(temp + L"\\" + file_name(f)).c_str(), nullptr, nullptr, nullptr, COPY_FILE_FAIL_IF_EXISTS);
         if (!good || !move_to_free_name(temp, folder, stem, L"", &to)) {
@@ -314,11 +317,28 @@ bool place_result(std::vector<std::wstring>* files, const std::wstring& folder, 
     return true;
 }
 
+bool reserve_output(const Job& job, uint64_t bytes)
+{
+    if (!job.output)
+        return true;
+    if (job.output->refused)
+        return false;
+    const uint64_t before = job.output->bytes.fetch_add(bytes), after = before + bytes;
+    ULARGE_INTEGER left;
+    if (job.most_output && after > job.most_output)
+        job.output->refused = OutputCount::TooBig;
+    // The rest of Windows needs some space too. Small results do not ask.
+    else if (before >> 26 != after >> 26 && GetDiskFreeSpaceExW(long_path(job.output_dir).c_str(), &left, nullptr, nullptr) && left.QuadPart < bytes + (256 << 20))
+        job.output->refused = OutputCount::DiskFull;
+    return !job.output->refused;
+}
+
 static const size_t kWriteBuffer = 1 << 18;
 
-bool OutputFile::open(const std::wstring& folder, const std::wstring& stem, const std::wstring& ext, std::wstring* error, bool keep_open)
+bool OutputFile::open(const std::wstring& folder, const std::wstring& stem, const std::wstring& ext, std::wstring* error, bool keep_open, const Job* job)
 {
     discard();
+    job_ = job;
     folder_ = folder;
     stem_ = stem;
     ext_ = ext;
@@ -348,7 +368,7 @@ bool OutputFile::open(const std::wstring& folder, const std::wstring& stem, cons
 
 bool OutputFile::open(const Job& job, std::wstring* error, bool keep_open)
 {
-    return open(job.output_dir, file_stem(job.input), format_info(job.to).ext, error, keep_open);
+    return open(job.output_dir, file_stem(job.input), format_info(job.to).ext, error, keep_open, &job);
 }
 
 static bool write_all(HANDLE h, uint64_t at, const uint8_t* p, size_t size)
@@ -379,6 +399,7 @@ bool OutputFile::flush()
 
 bool OutputFile::write(const void* data, size_t size)
 {
+    failed_ = failed_ || (job_ && !reserve_output(*job_, size));
     if (size > kWriteBuffer - used_ && !flush())
         return false;
     if (size >= kWriteBuffer) {

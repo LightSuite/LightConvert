@@ -94,6 +94,56 @@ TEST_GROUP(internet_mark)
     CHECK(r.ok && r.files.size() == 1 && get(r.files[0] + mark) == "[ZoneTransfer]\r\nZoneId=3\r\n");
 }
 
+TEST_GROUP(output_limit)
+{
+    const std::wstring dir = test_folder();
+    Job job;
+    job.input = dir + L"\\a.csv";
+    job.output_dir = dir;
+    job.from = Fmt::Csv;
+    job.to = Fmt::Json;
+    std::string rows, row;
+    for (int i = 0; i < 20; i++) {
+        rows += (i ? "," : "") + std::string(50, (char)('a' + i));
+        row += i ? ",1" : "\n1";
+    }
+    for (int i = 0; i < 4000; i++)
+        rows += row;
+    CHECK(put(job.input, rows));
+    Result r = convert(job); // the name repeats in each row
+    CHECK(r.ok && !r.too_big && file_size(r.files[0]) > 4000000);
+    job.most_output = 1 << 20;
+    r = convert(job);
+    CHECK(!r.ok && r.too_big && r.files.empty() && r.error == L"The result is bigger than 1 MB" && count(dir) == 2);
+
+    // Several files count together.
+    OutputCount output;
+    job.output = &output;
+    OutputFile a, b;
+    std::wstring error;
+    CHECK(a.open(job, &error) && b.open(job, &error));
+    const std::string half(1 << 19, 'x');
+    CHECK(a.write(half.data(), half.size()) && b.write(half.data(), half.size()) && !a.write("x", 1) && !b.write("x", 1));
+    CHECK(!a.commit(&r) && !b.commit(&r) && output.refused == OutputCount::TooBig);
+}
+
+TEST_GROUP(clean_texts)
+{
+    const std::wstring dir = test_folder();
+    Job job;
+    job.input = dir + L"\\a.json";
+    job.output_dir = dir;
+    job.from = Fmt::Json;
+    job.to = Fmt::Csv;
+    CHECK(put(job.input, "{\"\\u001b[31m\\n\\u202e" + std::string(5000, 'k') + "\":[{\"a\":1}],\"c\":[{\"b\":1}],\"d\":5}"));
+    const Result r = convert(job);
+    bool good = true;
+    for (const std::wstring& n : r.notes)
+        for (const wchar_t c : n)
+            good = good && c >= 32 && c != 0x202E && n.size() <= 501;
+    CHECK(good && r.error.find(L'\n') == std::wstring::npos);
+}
+
 TEST_GROUP(place_results)
 {
     const std::wstring dir = test_folder(), from = dir + L"\\temp", to = dir + L"\\new\\folder";

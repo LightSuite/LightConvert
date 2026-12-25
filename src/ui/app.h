@@ -91,6 +91,7 @@ private:
     void save_batch(bool ask);
     void app_menu(const RECT& at);
     void drop_temp(Card& c);
+    void next_thumbs();
 
     Source* source(uint32_t id);
     Card* card(uint32_t source, uint32_t card);
@@ -124,6 +125,8 @@ private:
     RECT side_view_{}, page_view_{};     // the parts that scroll
     uint32_t want_focus_ = 0;            // for the next frame
     int adding_ = 0;
+    std::vector<uint32_t> thumbs_;       // files that wait for their thumbnail
+    int thumbs_running_ = 0;
     bool too_many_ = false;              // files, so some were left out
     std::atomic<int> tasks_{0}, saves_{0}; // the first counts everything
     std::atomic<bool> closing_{false};

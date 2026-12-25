@@ -49,12 +49,21 @@ struct Options {
     int font_pt = 11;              // 10, 11 or 12
 };
 
+// What a conversion has written. convert() makes one for each.
+struct OutputCount {
+    enum Reason { Fits, TooBig, DiskFull };
+    std::atomic<uint64_t> bytes{0};
+    std::atomic<int> refused{Fits};
+};
+
 struct Job {
     std::wstring input;
     std::wstring output_dir;       // created if it does not exist
     Fmt from = Fmt::None;
     Fmt to = Fmt::None;
     Options options;
+    uint64_t most_output = 0;      // bytes; 0 has no limit but the space of the disk
+    OutputCount* output = nullptr;
     const std::atomic<bool>* cancel = nullptr;
     std::function<void(double)> progress; // 0 to 1, from any thread
 
@@ -72,6 +81,7 @@ struct Result {
     std::vector<std::wstring> files;
     std::vector<std::wstring> notes; // what was lost or approximated, for the user
     std::wstring error;              // says what to do, never a bare HRESULT
+    bool too_big = false;            // it stopped because of Job::most_output
 
     // Each note only once, whatever the number of pages or cells that cause it.
     void note(const std::wstring& text)

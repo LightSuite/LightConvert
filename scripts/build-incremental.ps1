@@ -17,7 +17,8 @@ if ($open) {
 }
 
 # Size first. A file whose first line is "// build: -O2" adds that option, and must say why.
-$flags = @('-Os', '-s', '-ffunction-sections', '-fdata-sections', '-DUNICODE', '-D_UNICODE',
+# The stack protector (20 KB) is a second line of defense: every engine reads files of strangers.
+$flags = @('-Os', '-s', '-fstack-protector', '-ffunction-sections', '-fdata-sections', '-DUNICODE', '-D_UNICODE',
            '-D_WIN32_WINNT=0x0A00', '-DWINVER=0x0A00', '-DNTDDI_VERSION=0x0A00000B',
            '-Isrc', '-Isrc/core', '-Isrc/platform', '-Ithird_party')
 if ($env:LC_FLAGS) { $flags += $env:LC_FLAGS -split ' ' }
