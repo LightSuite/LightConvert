@@ -13,7 +13,8 @@ description: How the window of LightConvert is painted, and what to check after 
   That one list (`ui.controls`) gives the picture, the click, the keyboard and the screen
   reader. If you paint something by hand that can be clicked, call `ui.put` too.
 - `control_id("save", card.id)` identifies a control between frames. It must be the same in
-  each frame, and different for each control.
+  each frame, and different for each control. The options of a card share its number with its
+  buttons: a field called "start" took the clicks of "Convert again", that also was "start".
 - Actions run after the frame, and can change the lists. A lambda keeps numbers (`source_id`,
   `card_id`) and looks for them again. It never keeps a pointer or a reference to a `Card`.
 - Work that takes time goes to `queue_` (conversions) or `task` (the rest) and comes back with

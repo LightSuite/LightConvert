@@ -42,7 +42,11 @@ Try the setup by hand: install, open from the Start menu, convert one file, inst
 
 To update an action or Inno Setup, change the commit, or the version and its SHA-256, in `release.yml` and `ci.yml`. Take them from their official pages, never from memory. Before the first release, in the settings of the repository, protect the tags `v*` and ask for an approval in the environment `release`.
 
-With the approval of the user: commit, `git tag v<version>`, push the branch and the tag. `release.yml` checks the versions and that the commit is in main, builds and packages in a job that can only read, and attests and publishes in another one. A published release never changes: a mistake needs a new version. Then look at the release: four files, and the exe of the zip opens and shows the right version.
+With the approval of the user: commit, `git tag v<version>`, push the branch and the tag. `release.yml` checks the versions and that the commit is in main, builds and packages in a job that can only read, and attests and publishes in another one. A published release never changes: a mistake needs a new version. Push the branch first and wait for CI in both Windows: a tag cannot be taken back.
+
+The workflow writes the notes with the list of commits. Put the ones for people in their place: what is new, better and fixed, how to download it, and what is not tested. `gh release edit v<version> --notes-file dist\notes-v<version>.md`
+
+Then look at the release: four files, `gh attestation verify` for the zip and the setup, and the exe of the zip opens, converts and shows the right version.
 
 ## Mistakes to avoid
 
