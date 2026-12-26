@@ -265,16 +265,12 @@ public:
         for (int i = 0; i < 32; i++)
             special_[i] = i != '\n' && i != '\t';
         special_[(int)'&'] = special_[(int)'<'] = special_[(int)'>'] = special_[(int)'_'] = special_[0xEF] = true;
-        for (auto& kind : decimals_)
-            for (int& s : kind)
-                s = -1;
         styles_.get("");
         text_ = styles_.get("@");
         wrap_ = styles_.get("", false, true);
         text_wrap_ = styles_.get("@", false, true);
         head_ = styles_.get("", true);
         head_wrap_ = styles_.get("", true, true);
-        long_ = styles_.get("0");
     }
 
     bool write(const Sheet& s, const Part& part, const std::vector<Column>& columns, const std::function<bool(size_t)>& step)
@@ -284,10 +280,17 @@ public:
         std::vector<std::string> letters(n);
         for (size_t i = 0; i < n; i++)
             letters[i] = column_letters(i);
+        // Text that does not fit in its column goes on under it, and then all the row starts at the top.
+        tall_ = s.paragraphs && part.from < s.rows() && std::any_of(s.cells.begin() + (ptrdiff_t)s.row_start[part.from], s.cells.end(), [](const Cell& c) { return c.type == CellType::Text && c.size > 60; });
+        plain_ = tall_ ? wrap_ : 0;
+        long_ = styles_.get("0", false, tall_);
+        for (auto& kind : decimals_)
+            for (int& k : kind)
+                k = -1;
         dates_.assign(n, 0);
         for (size_t i = 0; i < n; i++)
             if (columns[i].kind == ColumnKind::Date)
-                dates_[i] = styles_.get(date_format(columns[i].date));
+                dates_[i] = styles_.get(date_format(columns[i].date), false, tall_);
 
         std::string& b = b_;
         b = kXml;
@@ -343,7 +346,7 @@ private:
     {
         int& s = decimals_[kind == ColumnKind::Points ? 2 : kind == ColumnKind::Comma][decimals];
         if (s < 0)
-            s = styles_.get(number_format(decimals, kind));
+            s = styles_.get(number_format(decimals, kind), false, tall_);
         return s;
     }
 
@@ -414,7 +417,7 @@ private:
             if (points)
                 style(decimals_style(decimals, kind));
             else if (!decimals)
-                style(c.size > 11 ? long_ : 0);
+                style(c.size > 11 ? long_ : plain_);
             else if (comma || column.decimals > 0 || c.size > 10 || c.data[c.size - 1] == '0')
                 style(decimals_style(decimals, kind));
             b += "><v>";
@@ -436,7 +439,7 @@ private:
         planned = planned && column.kind == ColumnKind::Date;
         if ((!planned && c.type != CellType::Date && c.type != CellType::DateTime) || !scan_date(c.data, c.size, column.date.month_first, &look, &m))
             return false;
-        style(planned ? dates_[i] : styles_.get(date_format(look)));
+        style(planned ? dates_[i] : styles_.get(date_format(look), false, tall_));
         b_ += "><v>";
         append_int(b_, (size_t)(days_from_1970(m.year, m.month, m.day) - kDay0));
         const int seconds = m.hour * 3600 + m.minute * 60 + m.second;
@@ -457,7 +460,7 @@ private:
         if (n < c.size)
             note(L"Excel has room for 32,767 characters in a cell: the longer texts were cut");
         const char* s = c.data;
-        const bool wrap = memchr(s, '\n', n) != nullptr;
+        const bool wrap = tall_ || memchr(s, '\n', n);
         // What Excel would take for something else if somebody edits the cell has the format of text.
         const bool fixed = n < 256 && (digit(s[0]) || strchr("=+-@.,'", s[0]));
         style(head ? wrap ? head_wrap_ : head_ : fixed ? wrap ? text_wrap_ : text_ : wrap ? wrap_ : 0);
@@ -474,7 +477,8 @@ private:
     bool stopped_ = false;
     bool special_[256] = {};
     int decimals_[3][18];
-    int text_, wrap_, text_wrap_, head_, head_wrap_, long_;
+    int text_, wrap_, text_wrap_, head_, head_wrap_, long_ = 0, plain_ = 0;
+    bool tall_ = false;
     std::vector<int> dates_;
 };
 }

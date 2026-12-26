@@ -204,6 +204,36 @@ TEST_GROUP(tables_xlsx_round_trip)
     CHECK(row[3].type == CellType::Number && row[3].str() == "1.50" && row[4].type == CellType::Date && row[4].str() == "2026-12-31" && row[6].str() == "2026-12-31T23:59:58" && row[8].type == CellType::Bool && row[8].str() == "true");
 }
 
+TEST_GROUP(tables_xlsx_paragraphs)
+{
+    // The long texts of a document go on under the first line, and then all the row starts at the top. The ones of a CSV do not.
+    Table t;
+    t.sheets.emplace_back();
+    Sheet& s = t.sheets[0];
+    for (const std::string& text : {std::string("1"), std::string("short"), std::string("12.50"), std::string("2"), std::string(90, 'x'), std::string("7.25")}) {
+        if (s.cells.size() % 3 == 0)
+            s.row_start.push_back(s.cells.size());
+        s.cells.push_back(t.make(CellType::Text, text));
+    }
+    const auto at_top = [&](const char* cell) {
+        const std::string z = xlsx(t), xml = part(z, "xl/worksheets/sheet1.xml"), styles = part(z, "xl/styles.xml");
+        const size_t at = xml.find("<c r=\"" + std::string(cell) + "\"");
+        const std::string head = at == std::string::npos ? "" : xml.substr(at, xml.find('>', at) - at);
+        const size_t style = head.find(" s=\"");
+        size_t x = styles.find("<cellXfs");
+        for (int n = style == std::string::npos ? 0 : atoi(head.c_str() + style + 4); n >= 0; n--)
+            x = styles.find("<xf ", x + 1);
+        return styles.substr(x, styles.find("<xf ", x + 1) - x).find("wrapText") != std::string::npos;
+    };
+    for (const char* cell : {"A1", "B1", "C1", "A2", "B2", "C2"})
+        CHECK_MSG(!at_top(cell), cell);
+    s.paragraphs = true;
+    for (const char* cell : {"A1", "B1", "C1", "A2", "B2", "C2"})
+        CHECK_MSG(at_top(cell), cell);
+    s.cells[4] = t.make(CellType::Text, "no long text");
+    CHECK(!at_top("B1") && !at_top("B2"));
+}
+
 TEST_GROUP(tables_points)
 {
     for (const char* s : {"6.200.000", "311.704 1.072.390 5", "1.000,50", "-1.234.567,8 12 0", "1.234 500,25", "1.234 0,125", "1.200.000.000", "192.168.100.101 6.200.000", "123.456.789.012.345"})

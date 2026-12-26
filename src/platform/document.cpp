@@ -201,6 +201,7 @@ static Result save_page_tables(const Job& job, Doc& doc)
         Sheet& s = t.sheets.back();
         s.name = "Table " + std::to_string(t.sheets.size());
         s.header = b.header;
+        s.paragraphs = true;
         for (size_t r = 0; r < g.rows.size(); r++) {
             if (job.cancelled())
                 return stopped();

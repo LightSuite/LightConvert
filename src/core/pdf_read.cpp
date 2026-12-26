@@ -61,6 +61,7 @@ struct About {
     bool bold = false, mono = false;
     bool full = false; // the last line reaches the end, so the text can go on in the next page
     int page = 0;
+    bool open_start = false, open_end = false; // a table without a line over its first row, or under the last one
 };
 
 struct Margin { // a line at the top or the bottom of the page, that can be in all the pages
@@ -90,6 +91,7 @@ struct Sheet1 { // a page that waits to know what is in the next ones
     std::vector<int> next;
     std::vector<Line> lines, others; // others: turned text
     std::vector<Lattice> tables;
+    std::vector<PdfRule> across; // horizontal lines that are not of a table
     std::vector<Margin> margins;
     bool ready = false;
 };
@@ -314,6 +316,7 @@ struct Reader {
             (r.vertical ? down : across).push_back(r);
         join_rules(across);
         join_rules(down);
+        s.across = across;
         if (across.empty() || down.empty() || across.size() * down.size() > 20000000)
             return;
         const size_t n = across.size();
@@ -352,7 +355,7 @@ struct Reader {
             }
             for (; e < sorted.size() && sorted[e].first == sorted[i].first; e++)
                 ;
-            if (t.x.size() > 300 || t.y.size() > 3000)
+            if (t.x.size() > 300 || t.y.size() > 3000 || x0 > x1) // one line between two columns says nothing of their rows
                 continue;
             // Many tables have no lines at their sides.
             for (const float at : {x0, x1})
@@ -437,6 +440,9 @@ struct Reader {
             if (s.tables.size() == before)
                 break;
         }
+        s.across.erase(std::remove_if(s.across.begin(), s.across.end(), [&](const PdfRule& r) {
+            return std::any_of(s.tables.begin(), s.tables.end(), [&](const Lattice& t) { return r.at > t.y[0] - 3 && r.at < t.y.back() + 3 && r.from < t.x.back() && r.to > t.x[0]; });
+        }), s.across.end());
     }
 
     // ---- Text ----
@@ -548,6 +554,8 @@ struct Reader {
                 About info;
                 info.x0 = i.x0, info.x1 = i.x1;
                 if (i.kind == Item::Table) {
+                    if ((size_t)i.index < open_.size())
+                        info.open_start = open_[(size_t)i.index].first, info.open_end = open_[(size_t)i.index].second;
                     out.push_back(std::move(tables[(size_t)i.index]));
                 } else {
                     const PdfPicture& p = s.page.pictures[(size_t)i.index];
@@ -974,8 +982,68 @@ struct Reader {
         return c;
     }
 
+    // True when the line before had room for the first word of this one, so it is not the same paragraph.
+    bool had_room(const Sheet1& s, const Line& a, const Line& b, const Span1& column) const
+    {
+        return is_amount(line_text(s, a)) || std::max(column.to - a.x1, a.x0 - column.from) > first_word(s, b) + 1.5f * b.size;
+    }
+
+    // Where the rows start when each one has paragraphs: the space between them is at the same height in all the columns, even
+    // if they do not have the same number of lines. Empty when it is not so.
+    std::vector<size_t> paragraph_rows(const Sheet1& s, const std::vector<Strip>& all, size_t from, size_t to, const std::vector<Span1>& between) const
+    {
+        const size_t columns = between.size() + 1;
+        std::vector<float> spaces;
+        std::vector<Span1> edges(columns, Span1{kEnd, -kEnd});
+        for (size_t i = from; i < to; i++) {
+            if (i > from)
+                spaces.push_back(all[i].top - all[i - 1].bottom);
+            for (const Item& t : all[i].items) {
+                if (t.kind != Item::Text)
+                    return {};
+                Span1& e = edges[column_of(between, (t.x0 + t.x1) / 2)];
+                e.from = std::min(e.from, t.x0), e.to = std::max(e.to, t.x1);
+            }
+        }
+        if (spaces.size() < 5)
+            return {};
+        std::nth_element(spaces.begin(), spaces.begin() + (ptrdiff_t)(spaces.size() / 4), spaces.end());
+        const float usual = spaces[spaces.size() / 4];
+        std::vector<size_t> starts;
+        size_t good = 0, uneven = 0, pairs = 0, room = 0, apart = 0;
+        for (size_t i = from, end; i < to; i = end) {
+            starts.push_back(i);
+            std::vector<const Line*> last(columns);
+            std::vector<size_t> lines(columns), at(columns);
+            for (end = i; end < to && (end == i || all[end].top - all[end - 1].bottom < usual + 0.45f * all[end].size); end++)
+                for (const Item& t : all[end].items) {
+                    const size_t c = column_of(between, (t.x0 + t.x1) / 2);
+                    const Line& l = s.lines[(size_t)t.index];
+                    if (last[c] && std::abs(last[c]->y - l.y) < 0.3f * l.size)
+                        continue;
+                    apart += last[c] && at[c] + 1 < end && l.y - last[c]->y - l.size > usual + 0.45f * l.size; // a space that the other columns do not have
+                    if (last[c] && last[c]->bold == l.bold) {
+                        pairs++;
+                        room += had_room(s, *last[c], l, edges[c]);
+                    }
+                    last[c] = &l;
+                    at[c] = end;
+                    lines[c]++;
+                }
+            size_t cells = 0, most = 0, least = (size_t)-1;
+            for (const size_t n : lines)
+                if (n)
+                    cells++, most = std::max(most, n), least = std::min(least, n);
+            good += cells > 1;
+            uneven += cells > 1 && most > 1 && least < most;
+        }
+        if (starts.size() < 3 || good * 10 < starts.size() * 7 || uneven < 2 || uneven * 4 < starts.size() || room * 4 > pairs || apart * 3 > starts.size())
+            return {};
+        return starts;
+    }
+
     // Rows that keep their columns, without lines.
-    bool loose_table(Sheet1& s, std::vector<Strip>& all, size_t from, size_t to, const std::vector<Span1>& between, Block& b)
+    bool loose_table(Sheet1& s, std::vector<Strip>& all, size_t from, size_t to, const std::vector<Span1>& between, const std::vector<size_t>& starts, Block& b)
     {
         const size_t columns = between.size() + 1;
         size_t good = 0, filled = 0, amounts = 0;
@@ -1003,15 +1071,12 @@ struct Reader {
                 edges[c].from = std::min(edges[c].from, t.x0);
                 edges[c].to = std::max(edges[c].to, t.x1);
                 const Line& l = s.lines[(size_t)t.index];
-                std::string words;
-                for (int w = l.first; w >= 0; w = s.next[(size_t)w])
-                    words.append(text(s, w), s.page.words[(size_t)w].count);
-                const bool amount = is_amount(words);
+                const bool amount = is_amount(line_text(s, l));
                 amounts += amount;
                 text_only = text_only && !amount;
             }
             // Text that did not fit goes on in the next line.
-            const bool more = !rows.empty() && row[0].empty() && text_only && cells < columns && all[i].bottom - ends.back() < std::min(1.45f * all[i].size, usual * 1.1f + 1) &&
+            const bool more = !starts.empty() ? !std::binary_search(starts.begin(), starts.end(), i) : !rows.empty() && row[0].empty() && text_only && cells < columns && all[i].bottom - ends.back() < std::min(1.45f * all[i].size, usual * 1.1f + 1) &&
                               std::all_of(row.begin(), row.end(), [&](const std::vector<int>& c) { return c.empty() || !rows.back()[(size_t)(&c - &row[0])].empty(); });
             if (more) {
                 for (size_t c = 0; c < columns; c++)
@@ -1019,10 +1084,13 @@ struct Reader {
                 ends.back() = all[i].bottom;
                 continue;
             }
-            good += cells > 1;
-            filled += cells;
             rows.push_back(std::move(row));
             ends.push_back(all[i].bottom);
+        }
+        for (const std::vector<std::vector<int>>& row : rows) {
+            const size_t cells = columns - (size_t)std::count_if(row.begin(), row.end(), [](const std::vector<int>& c) { return c.empty(); });
+            good += cells > 1;
+            filled += cells;
         }
         if (good < 2 || good * 2 < rows.size() || filled * 5 < rows.size() * columns * 2 || (columns == 2 && rows.size() < 3 && !amounts) || (!amounts && rows.size() < 3))
             return false;
@@ -1154,7 +1222,8 @@ struct Reader {
             }
             for (size_t k = i; k < end; k++)
                 divide(s, all[k], between);
-            if (is_text(s, all, i, end, between)) {
+            const std::vector<size_t> starts = paragraph_rows(s, all, i, end, between);
+            if (starts.empty() && is_text(s, all, i, end, between)) {
                 flush();
                 std::vector<std::vector<Item>> columns(between.size() + 1);
                 for (size_t k = i; k < end; k++)
@@ -1170,7 +1239,7 @@ struct Reader {
                 }
             } else {
                 Block b;
-                if (loose_table(s, all, i, end, between, b)) {
+                if (loose_table(s, all, i, end, between, starts, b)) {
                     flush();
                     About info;
                     info.x0 = kEnd, info.x1 = -kEnd;
@@ -1189,6 +1258,457 @@ struct Reader {
             i = end;
         }
         flush();
+    }
+
+    // ---- Tables with lines only between their rows ----
+
+    // The last one, because the next page can have only one more row of it.
+    struct Ruled {
+        float x0 = 0, x1 = 0;
+        std::string names; // its first row
+        std::vector<Span1> between;
+        std::vector<uint8_t> titled; // columns where the cells start with a title
+    };
+    Ruled ruled_;
+    std::vector<std::pair<bool, bool>> open_; // the tables of the page without a line over their first row, or under the last one
+
+    struct Band { // what is between two lines
+        std::vector<Item> items, titles; // titles: bigger or bolder than the rest, so they can go over the next column
+        float y0 = -kEnd, y1 = kEnd;     // the lines
+        float cut = kEnd;                // where something that is not of the table starts
+        bool good = true;
+        bool empty() const { return items.empty() && titles.empty(); }
+        std::vector<Item> all(float Item::*by) const
+        {
+            std::vector<Item> out = items;
+            out.insert(out.end(), titles.begin(), titles.end());
+            std::stable_sort(out.begin(), out.end(), By<Item>{by});
+            return out;
+        }
+        // Leaves what is before a height, and returns what is after it.
+        Band split(float at)
+        {
+            Band rest;
+            for (std::vector<Item> Band::*list : {&Band::items, &Band::titles})
+                for (size_t k = (this->*list).size(); k-- > 0;)
+                    if (((this->*list)[k].top + (this->*list)[k].bottom) / 2 > at) {
+                        (rest.*list).push_back((this->*list)[k]);
+                        (this->*list).erase((this->*list).begin() + (ptrdiff_t)k);
+                    }
+            rest.y1 = y1;
+            rest.good = good;
+            return rest;
+        }
+        // The distance from its first line to its text, and the largest one inside of it.
+        std::pair<float, float> room(float size) const
+        {
+            float first = 0.9f * size, inside = 0.6f * size, at = y0;
+            for (const Item& i : all(&Item::top)) {
+                float& most = at > y0 ? inside : first;
+                most = std::max(most, std::min(i.top - at + 1, 2.5f * size));
+                at = std::max(at, i.bottom);
+            }
+            return {first, inside};
+        }
+        // Where the text that is next to the line above ends, or where the one next to the line below starts.
+        float end_of(std::pair<float, float> room) const
+        {
+            float at = y0;
+            for (const Item& i : all(&Item::top)) {
+                if (i.top - at > (at > y0 ? room.second : room.first))
+                    return (at + i.top) / 2;
+                at = std::max(at, i.bottom);
+            }
+            return kEnd;
+        }
+        float start_of(std::pair<float, float> room) const
+        {
+            const std::vector<Item> list = all(&Item::bottom);
+            float at = y1;
+            for (size_t k = list.size(); k-- > 0; at = std::min(at, list[k].top))
+                if (at - list[k].bottom > (at < y1 ? room.second : room.first))
+                    return (at + list[k].bottom) / 2;
+            return -kEnd;
+        }
+    };
+
+    static std::vector<Span1> inner(std::vector<Span1> g, float least)
+    {
+        g.erase(std::remove_if(g.begin(), g.end(), [&](const Span1& x) { return x.from <= -kEnd || x.to >= kEnd || x.to - x.from < least; }), g.end());
+        return g;
+    }
+
+    static std::string line_text(const Sheet1& s, const Line& l)
+    {
+        std::string out;
+        for (int w = l.first; w >= 0; w = s.next[(size_t)w])
+            out.append(text(s, w), s.page.words[(size_t)w].count);
+        return out;
+    }
+
+    // Where nothing of the band is.
+    static std::vector<Span1> free_of(const Sheet1& s, const Band& b, float least)
+    {
+        std::vector<Span1> used;
+        const auto add = [&](const Item& i) {
+            for (int w = s.lines[(size_t)i.index].first; w >= 0; w = s.next[(size_t)w])
+                used.push_back({s.page.words[(size_t)w].x0, s.page.words[(size_t)w].x1});
+        };
+        for (const Item& i : b.items)
+            add(i);
+        const std::vector<Span1> free = inner(gaps(used, least), least);
+        for (const Item& i : b.titles)
+            if (std::none_of(free.begin(), free.end(), [&](const Span1& g) { return i.x0 < g.from + 1 && i.x1 > g.to - 1; }))
+                add(i);
+        return gaps(used, least);
+    }
+
+    // The lines of each column. A title goes to the one that it covers most.
+    static std::vector<std::vector<int>> cells_of(const Band& b, const std::vector<Span1>& between, const std::vector<Span1>& edges)
+    {
+        std::vector<std::vector<int>> out(between.size() + 1);
+        for (const Item& i : b.items)
+            out[column_of(between, (i.x0 + i.x1) / 2)].push_back(i.index);
+        for (const Item& i : b.titles) {
+            size_t best = column_of(between, i.x0);
+            float most = 0;
+            for (size_t c = 0; c < edges.size(); c++) {
+                const float both = std::min(i.x1, edges[c].to) - std::max(i.x0, edges[c].from);
+                if (both > most)
+                    most = both, best = c;
+            }
+            out[best].push_back(i.index);
+        }
+        return out;
+    }
+
+    static size_t filled(const std::vector<std::vector<int>>& cells)
+    {
+        return (size_t)std::count_if(cells.begin(), cells.end(), [](const std::vector<int>& c) { return !c.empty(); });
+    }
+
+    // Finds them, and puts each one in the place of its lines of text.
+    void ruled_tables(Sheet1& s, std::vector<Item>& items, std::vector<Block>& tables)
+    {
+        const std::vector<PdfRule>& rules = s.across; // from the top
+        if (rules.size() < 3 || rules.size() > 2000)
+            return;
+        struct Group {
+            PdfRule r;
+            std::vector<float> y;
+        };
+        std::vector<Group> groups;
+        for (const PdfRule& r : rules) {
+            auto g = std::find_if(groups.begin(), groups.end(), [&](const Group& o) { return std::abs(o.r.from - r.from) < 3 && std::abs(o.r.to - r.to) < 3; });
+            if (g == groups.end())
+                g = groups.insert(g, Group{r, {}});
+            g->y.push_back(r.at);
+        }
+        // The lines of a row can have a cut between its columns.
+        for (size_t i = 0; i < groups.size(); i++)
+            for (size_t k = 0; k < groups.size(); k++) {
+                Group &a = groups[i], &b = groups[k];
+                const size_t n = std::min(a.y.size(), b.y.size());
+                const float gap = std::max(a.r.from, b.r.from) - std::min(a.r.to, b.r.to);
+                if (i == k || n < 3 || gap < 0 || gap > 40 || !std::equal(a.y.begin(), a.y.begin() + (ptrdiff_t)n, b.y.begin(), [](float u, float v) { return std::abs(u - v) < 1.5f; }))
+                    continue;
+                a.r.from = std::min(a.r.from, b.r.from), a.r.to = std::max(a.r.to, b.r.to);
+                if (b.y.size() > n)
+                    a.y = b.y;
+                b.y.clear();
+                k = (size_t)-1;
+            }
+        std::vector<Span1> over; // tops of the pictures that have text on them, and where they start
+        for (const PdfPicture& i : s.page.pictures)
+            if (i.y1 - i.y0 < 0.6f * s.page.height && std::any_of(items.begin(), items.end(), [&](const Item& t) { return t.kind == Item::Text && t.x0 > i.x0 && t.x1 < i.x1 && t.top > i.y0 && t.bottom < i.y1; }))
+                over.push_back({i.y0, i.x0});
+        for (const Group& g : groups) {
+            const PdfRule r = g.r;
+            const std::vector<float>& y = g.y;
+            if (y.size() < 3 || y.size() > 500 || r.to - r.from < 60)
+                continue;
+            // The names of the columns can be before the first line, and the last row after the last one.
+            std::vector<Band> bands(y.size() + 1);
+            std::vector<float> sizes;
+            size_t bold = 0;
+            for (const Item& i : items) {
+                if (i.x1 < r.from - 3 || i.x0 > r.to + 3)
+                    continue;
+                const float at = (i.top + i.bottom) / 2;
+                Band& b = bands[(size_t)(std::upper_bound(y.begin(), y.end(), at) - y.begin())];
+                if (i.kind != Item::Text || i.x0 < r.from - 6 || i.x1 > r.to + 6) {
+                    b.cut = std::min(b.cut, i.top);
+                    continue;
+                }
+                if (b.items.size() < 1000)
+                    b.items.push_back(i);
+                else
+                    b.good = false;
+                if (at > y[0] && at < y.back()) {
+                    const Line& l = s.lines[(size_t)i.index];
+                    sizes.insert(sizes.end(), std::min(l.chars, 200u), l.size);
+                    bold += l.bold ? std::min(l.chars, 200u) : 0;
+                }
+            }
+            if (sizes.empty())
+                continue;
+            std::nth_element(sizes.begin(), sizes.begin() + (ptrdiff_t)(sizes.size() / 2), sizes.end());
+            const float size = sizes[sizes.size() / 2];
+            for (const Span1& o : over)
+                if (o.to < r.to) {
+                    Band& b = bands[(size_t)(std::upper_bound(y.begin(), y.end(), o.from + 1) - y.begin())];
+                    b.cut = std::min(b.cut, o.from);
+                }
+            for (size_t k = 0; k < bands.size(); k++) {
+                Band& b = bands[k];
+                b.y0 = k ? y[k - 1] : -kEnd, b.y1 = k < y.size() ? y[k] : kEnd;
+                if (!k || b.cut >= kEnd)
+                    continue;
+                for (const PdfRule& o : rules) // the box of what is there
+                    if (o.at > y[k - 1] + 2 && o.at < b.cut && std::min(o.to, r.to) - std::max(o.from, r.from) > 0.5f * (r.to - r.from))
+                        b.cut = o.at;
+                b.items.erase(std::remove_if(b.items.begin(), b.items.end(), [&](const Item& i) { return i.bottom > b.cut + 1; }), b.items.end());
+                b.good = !b.items.empty();
+            }
+            for (Band& b : bands)
+                for (size_t k = b.items.size(); k-- > 0;) {
+                    const Line& l = s.lines[(size_t)b.items[k].index];
+                    if (l.size > 1.08f * size || (l.bold && bold * 3 < sizes.size() * 2)) {
+                        b.titles.push_back(b.items[k]);
+                        b.items.erase(b.items.begin() + (ptrdiff_t)k);
+                    }
+                }
+            // Over the first line and under the last one, only what is next to them.
+            std::pair<float, float> after = bands[1].room(size);
+            after.first = std::max(after.first, 1.3f * size);
+            bands[0] = bands[0].split(bands[0].start_of(after));
+            bands.back().split(bands.back().end_of(bands[bands.size() - 2].room(size)));
+            for (size_t i = 0; i < bands.size();)
+                i = bands[i].empty() || !bands[i].good ? i + 1 : ruled_table(s, bands, i, size, r, items, tables);
+        }
+    }
+
+    // The table that starts in a band. Returns the band where to go on.
+    size_t ruled_table(Sheet1& s, std::vector<Band>& bands, size_t from, float size, const PdfRule& r, std::vector<Item>& items, std::vector<Block>& tables)
+    {
+        // The first one can have the names, that do not always keep inside of their columns.
+        if (from && from + 1 < bands.size()) { // what is between two tables
+            const float at = bands[from].start_of({kEnd, bands[from + 1].room(size).second + 0.3f * size});
+            const float cut = bands[from].cut;
+            if (at > -kEnd)
+                bands[from] = bands[from].split(at);
+            bands[from].cut = cut;
+        }
+        Band& head = bands[from];
+        const bool real = !head.titles.empty() && !head.items.empty() && from; // titles over their text: it is a row as the others
+        std::vector<int> big_ones;
+        for (const Item& i : head.titles)
+            big_ones.push_back(i.index);
+        head.titles.insert(head.titles.end(), head.items.begin(), head.items.end());
+        head.items.clear();
+        std::stable_sort(head.titles.begin(), head.titles.end(), By<Item>{&Item::x0});
+        std::string names;
+        for (const Item& i : head.titles)
+            names += line_text(s, s.lines[(size_t)i.index]) + '\t';
+        const bool known = head.titles.size() > 1 && names == ruled_.names && std::abs(ruled_.x0 - r.from) < 3 && std::abs(ruled_.x1 - r.to) < 3;
+
+        const float least = std::max(5.0f, 0.75f * size), thin = known ? 3 : 0.4f * size;
+        std::vector<Span1> between(1, Span1{-kEnd, kEnd});
+        if (known)
+            between = ruled_.between;
+        size_t to = from + 1;
+        for (size_t have = between.size(), rows = 0; to < bands.size() && bands[to].good && bands[to - 1].cut >= kEnd; to++) {
+            const Band& b = bands[to];
+            if (b.items.size() + b.titles.size() < 2) // a name for the rows that come
+                continue;
+            std::vector<Span1> now = meet(between, free_of(s, b, thin), thin);
+            size_t left = known ? now.size() : inner(now, least).size();
+            const auto bad = [&] { return !left || (left < have && (known || rows > 1)); };
+            if (to > from + 1) { // it can be the last row, with what comes after the table
+                Band row = b, rest = row.split(b.end_of(bands[to - 1].room(size)));
+                const std::vector<Item> first = rest.all(&Item::top);
+                if (!row.empty() && !first.empty() && (bad() || std::any_of(rest.titles.begin(), rest.titles.end(), [&](const Item& i) { return i.index == first[0].index; }))) {
+                    now = meet(between, free_of(s, row, thin), thin);
+                    left = known ? now.size() : inner(now, least).size();
+                    if (!bad()) {
+                        rest.cut = row.cut;
+                        row.cut = 0;
+                        bands[to] = std::move(row);
+                        bands.insert(bands.begin() + (ptrdiff_t)to + 1, std::move(rest));
+                    }
+                }
+            }
+            if (bad())
+                break;
+            between.swap(now);
+            have = left;
+            rows++;
+        }
+        if (!known)
+            between = inner(between, least);
+        if (between.empty())
+            return from + 1;
+        // What crosses from a column to the next one is text, not names.
+        std::vector<Span1> own, over;
+        for (const Item& i : bands[from].titles) {
+            own.clear();
+            for (int w = s.lines[(size_t)i.index].first; w >= 0; w = s.next[(size_t)w])
+                own.push_back({s.page.words[(size_t)w].x0, s.page.words[(size_t)w].x1});
+            const std::vector<Span1> free = gaps(own, 0.4f * size);
+            for (const Span1& g : between)
+                if (i.x0 < g.from && i.x1 > g.to && std::none_of(free.begin(), free.end(), [&](const Span1& f) { return f.from < g.to && f.to > g.from; }))
+                    return from + 1;
+            over.insert(over.end(), own.begin(), own.end());
+        }
+        // A whole name can be between two columns of amounts: it is of the first one that has none.
+        over = gaps(over, 0.4f * size);
+        float named = -kEnd; // where the column before ends
+        for (Span1& g : between) {
+            const Span1 whole = g;
+            for (const Span1& f : over)
+                if (std::min(f.to, whole.to) - std::max(f.from, whole.from) > 1) {
+                    g = {std::max(f.from, whole.from), std::min(f.to, whole.to)};
+                    if (f.from > named) // there is something between both
+                        break;
+                }
+            named = g.to;
+        }
+        {
+            Strip t;
+            t.items = bands[from].titles;
+            divide(s, t, between);
+            if (t.items.size() > bands[from].titles.size()) { // the page has the new pieces too, whatever this is
+                items.erase(std::remove_if(items.begin(), items.end(), [&](const Item& i) { return i.kind == Item::Text && std::any_of(t.items.begin(), t.items.end(), [&](const Item& o) { return o.index == i.index; }); }), items.end());
+                items.insert(items.end(), t.items.begin(), t.items.end());
+                bands[from].titles.swap(t.items);
+            }
+        }
+
+        std::vector<Span1> edges;
+        std::vector<std::vector<std::vector<int>>> cells;
+        const auto arrange = [&] {
+            edges.assign(between.size() + 1, Span1{kEnd, -kEnd});
+            for (size_t k = from; k < to; k++)
+                for (const Item& i : bands[k].items) {
+                    Span1& e = edges[column_of(between, (i.x0 + i.x1) / 2)];
+                    e.from = std::min(e.from, i.x0), e.to = std::max(e.to, i.x1);
+                }
+            cells.clear();
+            for (size_t k = from; k < to; k++)
+                cells.push_back(cells_of(bands[k], between, edges));
+        };
+        arrange();
+        // A name that is not over its amounts would have a column for itself.
+        for (size_t c = 0; !known && c <= between.size() && !between.empty(); c++) {
+            size_t n = 0, row = 0;
+            for (size_t k = 0; k < cells.size(); k++)
+                if (!cells[k][c].empty())
+                    n++, row = k;
+            if (n > 1 || cells.size() < 4)
+                continue;
+            const bool right = c < between.size() && (!n || cells[row][c + 1].empty());
+            if (!right && (!c || (n && !cells[row][c - 1].empty())))
+                continue;
+            between.erase(between.begin() + (ptrdiff_t)(right ? c : c - 1));
+            arrange();
+            c = (size_t)-1;
+        }
+        const size_t columns = between.size() + 1;
+        // It starts and ends with a row that has several things.
+        while (!cells.empty() && filled(cells.back()) < 2)
+            cells.pop_back(), to--;
+        while (!cells.empty() && filled(cells[0]) < 2)
+            cells.erase(cells.begin()), from++;
+
+        size_t rows = 0, good = 0, closed = 0, several = 0, loose = 0;
+        std::vector<size_t> titled(columns), texts(columns);
+        const auto is_title = [&](size_t k, int line) { return k == from && real ? std::find(big_ones.begin(), big_ones.end(), line) != big_ones.end() : std::any_of(bands[k].titles.begin(), bands[k].titles.end(), [&](const Item& t) { return t.index == line; }); };
+        for (size_t k = from; k < to; k++) {
+            const std::vector<std::vector<int>>& row = cells[k - from];
+            const size_t n = filled(row);
+            rows += n > 0;
+            good += n > 1;
+            closed += n > 1 && k > from && k + 1 < bands.size();
+            std::vector<std::pair<float, bool>> starts; // of what can be more rows: their height, and if the one before had room
+            for (size_t c = 0; c < columns; c++) {
+                std::vector<int> mine = row[c];
+                std::stable_sort(mine.begin(), mine.end(), [&](int a, int b) { return s.lines[(size_t)a].y < s.lines[(size_t)b].y; });
+                const size_t big = (size_t)std::count_if(mine.begin(), mine.end(), [&](int i) { return is_title(k, i); });
+                texts[c] += (k > from || real) && big < mine.size();
+                titled[c] += (k > from || real) && big && big < mine.size();
+                // Several rows between two lines: they have the same height in all the columns, and some does not fill its own.
+                for (size_t j = 1; j < mine.size(); j++) {
+                    const Line &a = s.lines[(size_t)mine[j - 1]], &b = s.lines[(size_t)mine[j]];
+                    bool also = false;
+                    for (size_t o = 0; o < columns && !also; o++)
+                        for (const int i : row[o])
+                            also = also || (o != c && std::abs(s.lines[(size_t)i].y - b.y) < 0.3f * b.size);
+                    if (!also || a.bold != b.bold || std::abs(a.size - b.size) > 0.05f * b.size)
+                        continue;
+                    const bool room = had_room(s, a, b, edges[c]);
+                    auto at = std::find_if(starts.begin(), starts.end(), [&](const std::pair<float, bool>& o) { return std::abs(o.first - b.y) < 0.3f * b.size; });
+                    if (at == starts.end())
+                        at = starts.insert(at, {b.y, false});
+                    at->second = at->second || room;
+                }
+            }
+            several += starts.size();
+            loose += (size_t)std::count_if(starts.begin(), starts.end(), [](const std::pair<float, bool>& o) { return o.second; });
+        }
+        if (loose * 4 > several)
+            return std::max(to, from + 1);
+        if (!good || (!known && (rows < 3 || closed < 2 || good * 10 < rows * 6)))
+            return from + 1;
+        if (!known) {
+            ruled_.titled.clear();
+            for (size_t c = 0; c < columns; c++)
+                ruled_.titled.push_back(titled[c] > 1 && titled[c] * 10 >= texts[c] * 7);
+            ruled_.x0 = r.from, ruled_.x1 = r.to;
+            ruled_.names = names;
+        }
+        ruled_.between = between;
+
+        Block b;
+        std::vector<int> used;
+        float top = kEnd, bottom = -kEnd;
+        for (size_t k = from; k < to; k++) {
+            if (bands[k].empty())
+                continue;
+            Strip t;
+            t.items.swap(bands[k].items);
+            divide(s, t, between);
+            bands[k].items.swap(t.items);
+            std::vector<std::vector<int>> row = cells_of(bands[k], between, edges);
+            for (const std::vector<Item>* list : {&bands[k].items, &bands[k].titles})
+                for (const Item& i : *list) {
+                    count_size(table_sizes_, s.lines[(size_t)i.index].size, s.lines[(size_t)i.index].chars);
+                    used.push_back(i.index);
+                    top = std::min(top, i.top), bottom = std::max(bottom, i.bottom);
+                }
+            b.rows.emplace_back();
+            std::vector<TableCell>& out = b.rows.back();
+            for (size_t c = 0; c < columns; c++) {
+                if (what.tables && ruled_.titled[c]) { // in a workbook, a column of its own
+                    std::vector<int> title;
+                    for (size_t j = row[c].size(); (k > from || real) && j-- > 0;)
+                        if (is_title(k, row[c][j])) {
+                            title.push_back(row[c][j]);
+                            row[c].erase(row[c].begin() + (ptrdiff_t)j);
+                        }
+                    out.push_back(make_cell(s, title, edges[c].from, edges[c].to, b.rows.size() - 1, out.size(), out.size()));
+                }
+                out.push_back(make_cell(s, row[c], edges[c].from, edges[c].to, b.rows.size() - 1, out.size(), out.size()));
+                in.used += 2 * kCellBytes;
+            }
+        }
+        finish_table(b);
+        open_.resize(tables.size() + 1);
+        open_.back() = {!from, to == bands.size()};
+        std::sort(used.begin(), used.end());
+        items.erase(std::remove_if(items.begin(), items.end(), [&](const Item& i) { return i.kind == Item::Text && std::binary_search(used.begin(), used.end(), i.index); }), items.end());
+        tables.push_back(std::move(b));
+        items.push_back({r.from, r.to, top, bottom, Item::Table, (int)tables.size() - 1});
+        return to;
     }
 
     // ---- Pages ----
@@ -1349,6 +1869,8 @@ struct Reader {
                 continue;
             items.push_back({p.x0, p.x1, p.y0, p.y1, Item::Picture, (int)i});
         }
+        open_.clear();
+        ruled_tables(s, items, tables);
         flow(s, std::move(items), blocks, seen, tables, 0);
         // Turned text, that has no place among the others.
         s.lines.swap(s.others);
@@ -1367,6 +1889,8 @@ struct Reader {
                 }
         if (!blocks.empty())
             join_pages(s, blocks, seen, more);
+        if (what.tables)
+            join_numbered(s, blocks, seen);
         for (size_t i = 0; i < blocks.size(); i++) {
             seen[i].page = s.number;
             in.doc.blocks.push_back(std::move(blocks[i]));
@@ -1403,6 +1927,52 @@ struct Reader {
         return true;
     }
 
+    static size_t columns_of(const Block& b)
+    {
+        size_t most = 0;
+        for (const auto& row : b.rows) {
+            size_t n = 0;
+            for (const TableCell& c : row)
+                n += c.colspan;
+            most = std::max(most, n);
+        }
+        return most;
+    }
+
+    static void append_rows(Block& to, Block& from, size_t first)
+    {
+        to.rows.insert(to.rows.end(), std::make_move_iterator(from.rows.begin() + (ptrdiff_t)first), std::make_move_iterator(from.rows.end()));
+    }
+
+    // In a workbook, a table with the same names whose numbers go on is the same one, whatever is between. The names can be
+    // missing, because what repeats at the top of the pages is left out.
+    void join_numbered(const Sheet1& s, std::vector<Block>& blocks, std::vector<About>& seen)
+    {
+        const auto number = [](const std::vector<TableCell>& row) {
+            const std::string t = row.empty() ? std::string() : plain_text(row[0].spans);
+            return t.empty() || t.size() > 9 || t.find_first_not_of("0123456789") != std::string::npos ? -1 : atoi(t.c_str());
+        };
+        for (size_t i = 0; i < blocks.size(); i++) {
+            Block& b = blocks[i];
+            const size_t start = b.header;
+            if (b.kind != BlockKind::Table || b.rows.size() <= start || number(b.rows[start]) < 2)
+                continue;
+            for (size_t k = in.doc.blocks.size(); k-- > 0;) {
+                Block& a = in.doc.blocks[k];
+                if (a.kind != BlockKind::Table || a.rows.empty() || a.rows[0].size() != b.rows[0].size() || std::abs(about[k].x0 - seen[i].x0) > 3 || std::abs(about[k].x1 - seen[i].x1) > 3 || (start && row_text(a.rows[0]) != row_text(b.rows[0])))
+                    continue;
+                if (number(a.rows.back()) + 1 == number(b.rows[start])) {
+                    append_rows(a, b, start);
+                    about[k].page = s.number;
+                    blocks.erase(blocks.begin() + (ptrdiff_t)i);
+                    seen.erase(seen.begin() + (ptrdiff_t)i);
+                    i--;
+                }
+                break;
+            }
+        }
+    }
+
     // A paragraph or a table that goes on from the page before.
     void join_pages(const Sheet1& s, std::vector<Block>& blocks, std::vector<About>& seen, bool more)
     {
@@ -1412,20 +1982,24 @@ struct Reader {
         size_t at = in.doc.blocks.size() - 1;
         if (first.kind == BlockKind::Table) {
             Block& last = in.doc.blocks[at];
-            const auto columns = [](const Block& b) {
-                size_t n = 0;
-                for (const auto& row : b.rows) {
-                    size_t k = 0;
-                    for (const TableCell& c : row)
-                        k += c.colspan;
-                    n = std::max(n, k);
-                }
-                return n;
-            };
-            if (last.kind == BlockKind::Table && about[at].page == s.number - 1 && columns(last) == columns(first) && std::abs(about[at].x0 - seen[0].x0) < 12) {
-                const bool again = row_text(first.rows[0]) == row_text(last.rows[0]);
+            if (last.kind == BlockKind::Table && about[at].page == s.number - 1 && columns_of(last) == columns_of(first) && std::abs(about[at].x0 - seen[0].x0) < 12) {
+                size_t skip = row_text(first.rows[0]) == row_text(last.rows[0]);
                 about[at].page = s.number;
-                last.rows.insert(last.rows.end(), std::make_move_iterator(first.rows.begin() + again), std::make_move_iterator(first.rows.end()));
+                // Without a line at the end of a page nor at the start of the next one, it is a row that was cut.
+                std::vector<TableCell>&up = last.rows.back(), &down = first.rows[0];
+                const bool goes_on = up.size() == down.size() && std::any_of(down.begin(), down.end(), [&](const TableCell& c) {
+                    return c.spans.empty() ? !up[(size_t)(&c - &down[0])].spans.empty() : c.spans[0].text[0] >= 'a' && c.spans[0].text[0] <= 'z';
+                });
+                if (!skip && seen[0].open_start && about[at].open_end && goes_on) {
+                    for (size_t c = 0; c < up.size(); c++) {
+                        if (!up[c].spans.empty() && !down[c].spans.empty())
+                            up[c].spans.back().text += ' ';
+                        append_spans(up[c].spans, std::move(down[c].spans));
+                    }
+                    skip = 1;
+                }
+                about[at].open_end = seen[0].open_end;
+                append_rows(last, first, skip);
                 blocks.erase(blocks.begin());
                 seen.erase(seen.begin());
                 return;
@@ -1451,6 +2025,17 @@ struct Reader {
 
     // ---- The whole document ----
 
+    static void count_size(std::vector<std::pair<int, size_t>>& sizes, float size, size_t chars)
+    {
+        const int n = (int)(size * 10 + 0.5f);
+        auto k = std::find_if(sizes.begin(), sizes.end(), [&](const std::pair<int, size_t>& p) { return std::abs(p.first - n) <= 2; });
+        if (k == sizes.end() && sizes.size() < 1000)
+            sizes.push_back({n, chars});
+        else if (k != sizes.end())
+            k->second += chars;
+    }
+    std::vector<std::pair<int, size_t>> table_sizes_; // the ones of the tables with lines between their rows
+
     void find_headings()
     {
         std::vector<std::pair<int, size_t>> sizes; // in tenths of a point, and their letters
@@ -1458,18 +2043,18 @@ struct Reader {
         for (const About& a : about) {
             if (!a.chars)
                 continue;
-            const int size = (int)(a.size * 10 + 0.5f);
-            auto k = std::find_if(sizes.begin(), sizes.end(), [&](const std::pair<int, size_t>& p) { return std::abs(p.first - size) <= 2; });
-            if (k == sizes.end() && sizes.size() < 1000)
-                sizes.push_back({size, a.chars});
-            else if (k != sizes.end())
-                k->second += a.chars;
+            count_size(sizes, a.size, a.chars);
             all += a.chars;
             mono += a.mono ? a.chars : 0;
             bold += a.bold ? a.chars : 0;
         }
         if (sizes.empty())
             return;
+        size_t in_tables = 0;
+        for (const auto& k : table_sizes_)
+            in_tables += k.second;
+        for (size_t i = 0; i < table_sizes_.size() && in_tables > 4 * all; i++) // almost all of it is a table
+            count_size(sizes, (float)table_sizes_[i].first / 10, table_sizes_[i].second);
         const float body = (float)std::max_element(sizes.begin(), sizes.end(), [](const std::pair<int, size_t>& a, const std::pair<int, size_t>& b) { return a.second < b.second; })->first / 10;
         const bool code = mono * 2 < all, strong = bold * 3 < all;
         std::vector<float> levels;

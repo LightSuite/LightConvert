@@ -204,6 +204,119 @@ TEST_GROUP(pdf_tables_read)
     CHECK_MSG(long_one.doc.blocks.size() == 1 && seen == all, std::to_string(long_one.doc.blocks.size()) + " " + seen);
 }
 
+static std::string across(int y, int x0 = 40, int x1 = 560)
+{
+    return std::to_string(x0) + " " + std::to_string(y) + " m " + std::to_string(x1) + " " + std::to_string(y) + " l S\n";
+}
+
+// Cards with a number, a title and two texts, with lines only between them.
+static std::string cards(int first, int count, bool names = true)
+{
+    std::string page = names ? put(80, 712, "WHAT IT IS", "B", 8) + put(330, 712, "HOW TO USE IT", "B", 8) + across(700) : "";
+    for (int i = 0; i < count; i++) {
+        const int y = 680 - 100 * i;
+        const std::string n = std::to_string(first + i);
+        page += put(40, y, n) + put(80, y, "Title of the card " + n, "B", 14);
+        page += put(80, y - 22, "The first line of the text goes to the") + put(80, y - 36, "end, and the card " + n + " ends here.");
+        page += put(330, y - 22, "Another text that is at the right and") + put(330, y - 36, "that needs three lines to say what") + put(330, y - 50, "it has to say of " + n + ".");
+        page += across(y - 80);
+    }
+    return page;
+}
+
+static std::string cell(const Got& g, size_t block, size_t row, size_t column)
+{
+    if (block >= g.doc.blocks.size() || row >= g.doc.blocks[block].rows.size() || column >= g.doc.blocks[block].rows[row].size())
+        return "nothing";
+    std::string out;
+    for (const Span& p : g.doc.blocks[block].rows[row][column].spans)
+        out += p.text;
+    return out;
+}
+
+TEST_GROUP(pdf_rows)
+{
+    PdfRead sheet;
+    sheet.tables = true;
+
+    // Each card is a row, and its paragraphs are whole.
+    const std::string right = "Another text that is at the right and that needs three lines to say what it has to say of ", left = "The first line of the text goes to the end, and the card ";
+    const Got g = get(one(cards(1, 5)));
+    CHECK_MSG(g.text.find("| 2 | **Title of the card 2**<br>" + left + "2 ends here. | " + right + "2. |\n") != std::string::npos, g.text);
+
+    // In a sheet the title has its own column, and what goes on after other pages is the same table.
+    Maker m;
+    m.page(cards(1, 5));
+    m.page(cards(6, 3));
+    m.page(put(50, 700, "A page that is between two chapters, only with text."));
+    m.page(cards(9, 4));
+    const Got all = get(m.file(), sheet);
+    CHECK_MSG(all.doc.blocks.size() == 1 && all.doc.blocks[0].header && all.doc.blocks[0].rows.size() == 13, std::to_string(all.doc.blocks.size()));
+    for (size_t i = 1; i <= 12; i++) {
+        const std::string n = std::to_string(i);
+        CHECK_MSG(cell(all, 0, i, 0) == n && cell(all, 0, i, 1) == "Title of the card " + n && cell(all, 0, i, 2) == left + n + " ends here." && cell(all, 0, i, 3) == right + n + ".", n + ": " + cell(all, 0, i, 1) + " / " + cell(all, 0, i, 2) + " / " + cell(all, 0, i, 3));
+    }
+
+    // Numbers that start again are of another table.
+    Maker again;
+    again.page(cards(1, 4));
+    again.page(put(50, 700, "Another chapter."));
+    again.page(cards(1, 4));
+    CHECK(get(again.file(), sheet).doc.blocks.size() == 2);
+
+    // A row that is cut by the end of the page: there is no line under it, nor over what is left.
+    Maker cut;
+    std::string top = put(40, 712, "No", "B") + put(80, 712, "What", "B") + put(330, 712, "How", "B") + across(700);
+    for (int i = 1; i < 6; i++)
+        top += put(40, 720 - 40 * i, std::to_string(i)) + put(80, 720 - 40 * i, "Something that is here.") + put(330, 720 - 40 * i, "Something else.") + across(700 - 40 * i);
+    cut.page(top + put(40, 480, "6") + put(80, 480, "This row has a text that is cut by the") + put(330, 480, "This one is also cut when the page"));
+    cut.page(put(80, 752, "end of the page, and it ends here.") + put(330, 752, "comes to its end.") + across(740) + put(40, 720, "7") + put(80, 720, "The next one is whole.") + put(330, 720, "Also this one.") + across(700) + put(40, 680, "8") + put(80, 680, "And the last.") + put(330, 680, "The end.") + across(660));
+    const Got c = get(cut.file(), sheet);
+    CHECK_MSG(c.doc.blocks.size() == 1 && c.doc.blocks[0].rows.size() == 9 && cell(c, 0, 6, 0) == "6" && cell(c, 0, 6, 1) == "This row has a text that is cut by the end of the page, and it ends here." && cell(c, 0, 6, 2) == "This one is also cut when the page comes to its end." && cell(c, 0, 7, 0) == "7", c.text);
+
+    // Several rows between two lines stay as they are.
+    std::string page = across(714) + put(55, 700, "City", "B") + put(155, 700, "Country", "B") + put(305, 700, "People", "B") + across(692);
+    for (int i = 0; i < 8; i++)
+        page += put(55, 676 - 16 * i, "City " + std::to_string(i)) + put(155, 676 - 16 * i, "Country " + std::to_string(i)) + put(305, 676 - 16 * i, std::to_string(100 + i));
+    const Got few = get(one(page + across(550)), sheet);
+    CHECK_MSG(few.doc.blocks.size() == 1 && few.doc.blocks[0].rows.size() == 9 && cell(few, 0, 8, 1) == "Country 7", few.text);
+
+    // Without lines, the space between the rows is at the same height in all the columns.
+    static const char* const texts[][3] = {{"Construct the floor and the walls as", "separate pieces of the same size.", ""}, {"Open the view of the scene and look at", "the colors of the surfaces, that say", "what is missing."}, {"Move the light and look under the table.", "", ""}, {"Turn the camera to know which errors", "are only of what is on the screen.", ""}};
+    page.clear();
+    for (int r = 0; r < 4; r++)
+        for (int k = 0; k < 3; k++) {
+            const int y = 700 - 80 * r - 14 * k;
+            if (*texts[r][k])
+                page += put(50, y, texts[r][k]);
+            if (*texts[(r + 1) % 4][k])
+                page += put(320, y, texts[(r + 1) % 4][k]);
+        }
+    const Got loose = get(one(page), sheet);
+    CHECK_MSG(loose.doc.blocks.size() == 1 && loose.doc.blocks[0].rows.size() == 4 && cell(loose, 0, 0, 1) == "Open the view of the scene and look at the colors of the surfaces, that say what is missing." && cell(loose, 0, 2, 0) == texts[2][0], loose.text);
+
+    // Text of one column with lines between its parts is only text.
+    page.clear();
+    for (int i = 0; i < 5; i++)
+        page += across(720 - 90 * i) + put(50, 700 - 90 * i, "A part of the text that goes from one side of the page to the other one, as any") + put(50, 686 - 90 * i, "other text, and that has a line over it.");
+    CHECK(get(one(page), sheet).doc.blocks.empty());
+
+    // Two lists of names with the lines of each one cut between them are one table, and what comes after it is not a part of it.
+    page.clear();
+    for (int i = 0; i < 6; i++)
+        page += put(50, 706 - 20 * i, "Name " + std::to_string(i)) + put(260, 706 - 20 * i, std::to_string(10 + i)) + put(310, 706 - 20 * i, "Other " + std::to_string(i)) + put(520, 706 - 20 * i, std::to_string(20 + i)) + across(700 - 20 * i, 50, 290) + across(700 - 20 * i, 310, 550);
+    page += put(50, 550, "The next part", "B", 16) + put(50, 520, "It has its own text.");
+    const Got lists = get(one(page));
+    CHECK_MSG(lists.doc.blocks.size() == 3 && lists.doc.blocks[0].rows.size() == 6 && cell(lists, 0, 5, 0) == "Name 5" && cell(lists, 0, 5, 3) == "25", lists.text);
+
+    // A picture that is larger than what is seen of it does not cover the last card.
+    Maker shown;
+    const int image = shown.stream("/Type/XObject/Subtype/Image/Width 1/Height 1/ColorSpace/DeviceGray/BitsPerComponent 8", "x");
+    shown.page(cards(1, 5) + "q 300 60 260 100 re W n 400 0 0 400 200 0 cm /I Do Q\n" + put(320, 70, "Name of the picture", "C", 7), "", "/XObject<</I " + std::to_string(image) + " 0 R>>");
+    const Got photo = get(shown.file(), sheet);
+    CHECK_MSG(photo.doc.blocks.size() == 1 && cell(photo, 0, 5, 0) == "5" && cell(photo, 0, 5, 3) == right + "5.", photo.text);
+}
+
 TEST_GROUP(pdf_letters)
 {
     // Names of letters, and the table that says which ones the codes are.

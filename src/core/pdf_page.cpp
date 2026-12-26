@@ -59,6 +59,7 @@ struct Painter {
         double size = 0, spacing = 0, word_spacing = 0, stretch = 1, leading = 0, rise = 0;
         int mode = 0;
         bool white = false, white_line = false; // what is painted cannot be seen on the paper
+        float x0 = -1e9f, y0 = -1e9f, x1 = 1e9f, y1 = 1e9f; // what is out of here is not painted
     } s;
     Matrix tm, line;
 
@@ -68,6 +69,7 @@ struct Painter {
     std::vector<Tag> tags;
     struct Point { float x, y; bool start, curve; };
     std::vector<Point> path;
+    bool clip = false; // the path that comes to its end is also the limit for what is next
     uint64_t steps = 0, work = 0;
     bool stopped = false;
 
@@ -272,6 +274,21 @@ struct Painter {
             }
             page.drawn += curve || (fill && !box);
         }
+        end_path();
+    }
+
+    void end_path()
+    {
+        if (clip && !path.empty() && std::none_of(path.begin(), path.end(), [](const Point& p) { return p.curve; })) {
+            float x0 = path[0].x, x1 = x0, y0 = path[0].y, y1 = y0;
+            for (const Point& p : path) {
+                x0 = std::min(x0, p.x), x1 = std::max(x1, p.x);
+                y0 = std::min(y0, p.y), y1 = std::max(y1, p.y);
+            }
+            s.x0 = std::max(s.x0, x0), s.x1 = std::min(s.x1, x1);
+            s.y0 = std::max(s.y0, y0), s.y1 = std::min(s.y1, y1);
+        }
+        clip = false;
         path.clear();
     }
 
@@ -413,8 +430,9 @@ struct Painter {
                 if (file.get(what, "Subtype").is("Image")) {
                     const Matrix& m = s.m;
                     const double x[] = {m.x(0, 0), m.x(1, 0), m.x(0, 1), m.x(1, 1)}, y[] = {m.y(0, 0), m.y(1, 0), m.y(0, 1), m.y(1, 1)};
-                    if (ref.kind == PdfKind::Ref && page.pictures.size() < kMostPictures)
-                        page.pictures.push_back({(uint32_t)ref.number, (float)*std::min_element(x, x + 4), (float)*std::min_element(y, y + 4), (float)*std::max_element(x, x + 4), (float)*std::max_element(y, y + 4)});
+                    const PdfPicture seen = {(uint32_t)ref.number, std::max(s.x0, (float)*std::min_element(x, x + 4)), std::max(s.y0, (float)*std::min_element(y, y + 4)), std::min(s.x1, (float)*std::max_element(x, x + 4)), std::min(s.y1, (float)*std::max_element(y, y + 4))};
+                    if (ref.kind == PdfKind::Ref && page.pictures.size() < kMostPictures && seen.x0 < seen.x1 && seen.y0 < seen.y1)
+                        page.pictures.push_back(seen);
                 } else {
                     draw(what, resources, depth);
                 }
@@ -471,7 +489,9 @@ struct Painter {
             case op("B*"):
             case 'b':
             case op("b*"): paint(true, true); break;
-            case 'n': path.clear(); break;
+            case 'W':
+            case op("W*"): clip = true; break;
+            case 'n': end_path(); break;
             case 'g':
             case op("rg"):
             case 'k':

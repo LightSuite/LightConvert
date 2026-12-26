@@ -33,6 +33,7 @@ struct Sheet {
     std::vector<Cell> cells;         // all the rows, one after the other
     std::vector<size_t> row_start;   // where each row starts in cells
     bool header = false;             // the first row has the names of the columns
+    bool paragraphs = false;         // it comes from a document: its long texts are to be read, not only kept
 
     size_t rows() const { return row_start.size(); }
     size_t row_size(size_t r) const { return (r + 1 < row_start.size() ? row_start[r + 1] : cells.size()) - row_start[r]; }
