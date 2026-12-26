@@ -440,7 +440,8 @@ static void write_document(const Job& job, Doc& doc, Result* result)
     switch (job.to) {
     case Fmt::Pdf: save_pdf(job, doc, result); return;
     case Fmt::Png:
-    case Fmt::Jpg: save_images(job, doc, result); return;
+    case Fmt::Jpg:
+    case Fmt::Webp: save_images(job, doc, result); return;
     case Fmt::Docx: {
         OutputFile f;
         if (!f.open(job, &result->error))

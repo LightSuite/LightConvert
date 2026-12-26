@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstring>
 
 #include "deflate.h"
@@ -143,6 +144,12 @@ TEST_GROUP(detection_and_routes)
     }
     CHECK(common_targets({Fmt::Png, Fmt::Svg}) == std::vector<Fmt>({Fmt::Jpg, Fmt::Webp, Fmt::Pdf, Fmt::Ico, Fmt::Bmp, Fmt::Png}));
     CHECK(suggested_targets(Fmt::Jpg) == std::vector<Fmt>({Fmt::Png, Fmt::Webp, Fmt::Pdf, Fmt::Gif, Fmt::Ico, Fmt::Tiff, Fmt::Bmp, Fmt::Jpg}) && route_targets(Fmt::Jpg).back() == Fmt::Dds);
+    CHECK(!find_route(Fmt::Png, Fmt::Webp).heavy && find_route(Fmt::Mp4, Fmt::Gif).heavy);
+    for (const Fmt f : {Fmt::Pdf, Fmt::Html, Fmt::Md, Fmt::Txt, Fmt::Docx, Fmt::Epub}) {
+        const std::vector<Fmt> all = route_targets(f);
+        CHECK(find_route(f, Fmt::Webp).engine == (f == Fmt::Pdf ? Engine::PdfRender : Engine::Document) && std::count(all.begin(), all.end(), Fmt::Webp) == 1);
+        CHECK(find_route(f, Fmt::Webp).heavy && !find_route(f, Fmt::Png).heavy); // only when asked
+    }
 }
 
 TEST_GROUP(pdf_values)

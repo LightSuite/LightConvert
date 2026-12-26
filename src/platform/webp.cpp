@@ -86,9 +86,12 @@ HRESULT encode_webp(const Picture& p, int quality, IStream* to, const Job* job)
     WebPPicture w;
     if (!WebPConfigInit(&c) || !WebPPictureInit(&w))
         return E_FAIL;
-    c.lossless = quality >= 100;
-    c.quality = c.lossless ? 50.0f : (float)quality; // without loss, it is only the effort
-    c.method = 2; // with 4, a photo has the same quality and size but takes from two to three times longer
+    // A page of text without loss is half the size and takes half the time than with loss, that
+    // also blurs the letters: at 150 dpi, 169 KB and 21 ms instead of 293 KB and 47 ms.
+    const bool quick = p.flat && quality < 100;
+    c.lossless = quick || quality >= 100;
+    c.quality = quick ? 20.0f : c.lossless ? 50.0f : (float)quality; // without loss, it is only the effort
+    c.method = quick ? 1 : 2; // with 4, a photo has the same quality and size but takes from two to three times longer
     w.use_argb = c.lossless;
     w.colorspace = p.alpha ? WEBP_YUV420A : WEBP_YUV420;
     w.width = p.width;

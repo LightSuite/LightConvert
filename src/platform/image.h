@@ -28,6 +28,7 @@ struct Picture {
     bool gray = false;
     bool indexed = false;  // up to 256 colors, still with its palette
     bool deep = false;     // more than 8 bits per channel
+    bool flat = false;     // few colors in long runs, as a page of text: WebP keeps it without loss
     bool lost_depth = false; // it had more, and keeping them was possible without the changes
     double dpi_x = 0, dpi_y = 0; // 0 when the file does not say
 };

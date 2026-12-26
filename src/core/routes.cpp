@@ -4,8 +4,8 @@
 
 // Order of the cards. For documents it is the order people ask for; the rest goes from the
 // same family to the others.
-static const Fmt kDocumentOrder[] = {Fmt::Pdf, Fmt::Html, Fmt::Docx, Fmt::Md, Fmt::Txt, Fmt::Png, Fmt::Xlsx, Fmt::Csv, Fmt::Tsv, Fmt::Json, Fmt::Jpg};
-static const Fmt kPdfOrder[] = {Fmt::Docx, Fmt::Xlsx, Fmt::Jpg, Fmt::Png, Fmt::Txt, Fmt::Md, Fmt::Html, Fmt::Csv, Fmt::Tsv, Fmt::Json};
+static const Fmt kDocumentOrder[] = {Fmt::Pdf, Fmt::Html, Fmt::Docx, Fmt::Md, Fmt::Txt, Fmt::Png, Fmt::Xlsx, Fmt::Csv, Fmt::Tsv, Fmt::Json, Fmt::Jpg, Fmt::Webp};
+static const Fmt kPdfOrder[] = {Fmt::Docx, Fmt::Xlsx, Fmt::Jpg, Fmt::Png, Fmt::Txt, Fmt::Md, Fmt::Html, Fmt::Csv, Fmt::Webp, Fmt::Tsv, Fmt::Json};
 static const Fmt kSheetOrder[] = {Fmt::Xlsx, Fmt::Csv, Fmt::Json, Fmt::Html, Fmt::Pdf, Fmt::Md, Fmt::Tsv, Fmt::Ndjson, Fmt::Txt, Fmt::Docx};
 static const Fmt kImageOrder[] = {Fmt::Jpg, Fmt::Png, Fmt::Webp, Fmt::Pdf, Fmt::Gif, Fmt::Ico, Fmt::Tiff, Fmt::Bmp, Fmt::Dds, Fmt::Mp4, Fmt::Wmv};
 static const Fmt kAudioOrder[] = {Fmt::Mp3, Fmt::M4a, Fmt::Wav, Fmt::Flac, Fmt::Wma};
@@ -32,11 +32,11 @@ static Engine engine_for(Fmt from, Fmt to)
             return Engine::Media;
         return b.family == Family::Image ? Engine::Image : Engine::None;
     case Family::Document:
-        if (from == Fmt::Pdf && (to == Fmt::Png || to == Fmt::Jpg))
-            return Engine::PdfRender;
+        if (one_of(to, {Fmt::Png, Fmt::Jpg, Fmt::Webp}))
+            return from == Fmt::Pdf ? Engine::PdfRender : Engine::Document;
         if ((from == Fmt::Html || from == Fmt::Pdf) && one_of(to, {Fmt::Xlsx, Fmt::Csv, Fmt::Tsv, Fmt::Json}))
             return Engine::Document;
-        return (b.family == Family::Document && from != to) || to == Fmt::Png || to == Fmt::Jpg ? Engine::Document : Engine::None;
+        return b.family == Family::Document && from != to ? Engine::Document : Engine::None;
     case Family::Sheet:
         if (from == to)
             return Engine::None;
@@ -59,7 +59,10 @@ Route find_route(Fmt from, Fmt to)
     r.to = to;
     r.engine = engine_for(from, to);
     const Family target = format_info(to).family;
-    r.heavy = (r.engine == Engine::Media && (target == Family::Video || to == Fmt::Gif)) || (r.engine == Engine::Archive && target == Family::Archive);
+    // The pages of a document are already drawn for PNG and JPG. With 121 pages, all that is not
+    // heavy takes 17 s of processor, and WebP would add 9.
+    const bool pages = format_info(from).family == Family::Document && to == Fmt::Webp;
+    r.heavy = pages || (r.engine == Engine::Media && (target == Family::Video || to == Fmt::Gif)) || (r.engine == Engine::Archive && target == Family::Archive);
     return r;
 }
 

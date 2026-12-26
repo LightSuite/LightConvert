@@ -694,7 +694,7 @@ int App::options_view(Ui& ui, const RECT& r, uint32_t id, Fmt from, Fmt to, Opti
         toggle("strip", L"Remove camera data", &Options::strip_metadata); // of the pictures inside
     if (engine == Engine::PdfRender || (engine == Engine::Document && image_out)) {
         numbers("dpi", L"Resolution", {72, 96, 150, 200, 300, 400, 600}, L"", L" dpi", &Options::dpi);
-        if (to == Fmt::Jpg)
+        if (to == Fmt::Jpg || to == Fmt::Webp)
             quality();
     }
     if (from == Fmt::Pdf || (engine == Engine::Document && image_out))

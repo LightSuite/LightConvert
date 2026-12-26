@@ -13,6 +13,7 @@
 #include "image.h"
 #include "pdf_pages.h"
 #include "pdf_process.h"
+#include "webp.h"
 
 // Windows.Data.Pdf, declared by hand because MinGW has no header for it.
 struct PdfAsyncOp : IInspectable {
@@ -135,10 +136,12 @@ private:
 
 static const IID kIidRandomAccessStream = {0x905a0fe1, 0xbc53, 0x11df, {0x8c, 0x49, 0x00, 0x1e, 0x4f, 0xc6, 0x86, 0xda}};
 
-// Direct2D cannot draw more than this in one direction, and the total keeps the memory of a
-// page under a gigabyte.
-static const double kMostSide = 16384, kMostPixels = 110e6;
+// Direct2D cannot draw more than 16384 in one direction, nor WebP have more than this one. The
+// total keeps the memory of a page under a gigabyte.
+static const double kMostSide = 16383, kMostPixels = 110e6;
 static const int kPixelBytes = 8; // measured: 4 of the target, 3 of the result and a bit more
+// WebP without loss needs from 17 to 42 more for each pixel, so its pages are smaller.
+static const double kMostLosslessPixels = 50e6;
 
 // Only one page is drawn at a time in a process. Windows.Data.Pdf creates decoders and color
 // profiles when a page first needs them, and not safely: when threads do it together the program
@@ -163,13 +166,41 @@ HRESULT wait(PdfAsyncOp* op)
     return hr;
 }
 
+// Looks for pages of text and simple drawings: up to 256 colors, and most pixels as the one before.
+class FlatLook {
+public:
+    void row(const uint32_t* p, UINT w)
+    {
+        for (UINT x = 0; x < w; x++)
+            if (!x || p[x] != p[x - 1]) {
+                changes_++;
+                if (count_ <= 256)
+                    add(p[x] | 0xFF000000);
+            }
+    }
+    bool flat(double pixels) const { return count_ <= 256 && (double)changes_ < pixels * 0.3; }
+
+private:
+    void add(uint32_t color)
+    {
+        uint32_t at = color * 0x9E3779B1u >> 22;
+        while (colors_[at] && colors_[at] != color)
+            at = (at + 1) % 1024;
+        count_ += !colors_[at];
+        colors_[at] = color;
+    }
+    uint32_t colors_[1024] = {}; // 0 is a free place
+    int count_ = 0;
+    uint64_t changes_ = 0;
+};
+
 // A document with its own device. Each thread has one.
 class PdfView {
 public:
     bool open(HANDLE pdf, const std::wstring& password, std::wstring* error);
     bool start(std::wstring* error);
     int pages() const { return (int)count_; }
-    bool draw(int index, const Options& o, Picture* out, bool* smaller, std::wstring* error);
+    bool draw(int index, const Job& job, Picture* out, bool* smaller, std::wstring* error);
 
     // The page and its size in pixels.
     struct Size {
@@ -177,7 +208,7 @@ public:
         double dpi = 0;
         bool smaller = false; // than the options ask for
     };
-    bool measure(int index, const Options& o, Com<IInspectable>* page, Size* size, std::wstring* error);
+    bool measure(int index, const Job& job, Com<IInspectable>* page, Size* size, std::wstring* error);
 
 private:
     Com<PdfDocument> doc_;
@@ -274,8 +305,9 @@ bool PdfView::start(std::wstring* error)
     return SUCCEEDED(hr);
 }
 
-bool PdfView::measure(int index, const Options& o, Com<IInspectable>* any, Size* out, std::wstring* error)
+bool PdfView::measure(int index, const Job& job, Com<IInspectable>* any, Size* out, std::wstring* error)
 {
+    const Options& o = job.options;
     Com<PdfPage> page;
     PdfPageSize size{};
     HRESULT hr = doc_->GetPage((UINT32)index, any->put());
@@ -288,7 +320,8 @@ bool PdfView::measure(int index, const Options& o, Com<IInspectable>* any, Size*
         return false;
     }
     double k = std::min(std::max(o.dpi, 10), 2400) / 96.0;
-    const double side = std::max(size.width, size.height), most = std::min(kMostSide / side, std::sqrt(kMostPixels / ((double)size.width * size.height)));
+    const double pixels = webp_memory(job) > 1 ? kMostLosslessPixels : kMostPixels;
+    const double side = std::max(size.width, size.height), most = std::min(kMostSide / side, std::sqrt(pixels / ((double)size.width * size.height)));
     if (o.max_side > 0)
         k = std::min(k, o.max_side / side);
     out->smaller = k > most;
@@ -299,11 +332,11 @@ bool PdfView::measure(int index, const Options& o, Com<IInspectable>* any, Size*
     return true;
 }
 
-bool PdfView::draw(int index, const Options& o, Picture* out, bool* smaller, std::wstring* error)
+bool PdfView::draw(int index, const Job& job, Picture* out, bool* smaller, std::wstring* error)
 {
     Com<IInspectable> page;
     Size size;
-    if (!measure(index, o, &page, &size, error))
+    if (!measure(index, job, &page, &size, error))
         return false;
     const UINT w = size.w, h = size.h;
     *smaller = size.smaller;
@@ -367,8 +400,12 @@ bool PdfView::draw(int index, const Options& o, Picture* out, bool* smaller, std
         hr = lock->GetDataPointer(&room, &to);
     if (SUCCEEDED(hr) && room < (size_t)stride * (h - 1) + (size_t)w * bytes)
         hr = E_UNEXPECTED;
+    FlatLook look;
+    const bool may_be_flat = job.to == Fmt::Webp && (double)w * h <= kMostLosslessPixels;
     for (UINT y = 0; y < h && (p = row(y)); y++) {
         uint8_t* q = to + (size_t)y * stride;
+        if (may_be_flat)
+            look.row(p, w);
         if (gray) {
             for (UINT x = 0; x < w; x++)
                 q[x] = (uint8_t)p[x];
@@ -397,6 +434,7 @@ bool PdfView::draw(int index, const Options& o, Picture* out, bool* smaller, std
     out->width = (int)w;
     out->height = (int)h;
     out->gray = gray;
+    out->flat = may_be_flat && look.flat((double)w * h);
     out->dpi_x = out->dpi_y = size.dpi;
     return true;
 }
@@ -442,7 +480,7 @@ struct PdfPages {
                 const HANDLE file = reinterpret_cast<HANDLE>(t.file);
                 Com<IStream> to;
                 *to.put() = new HandleStream(file);
-                if (t.page >= (uint32_t)view.pages() || !view.draw((int)t.page, job.options, &p, &smaller, &error) || !encode_picture(p, job.to, job.options, to.get(), &error)) {
+                if (t.page >= (uint32_t)view.pages() || !view.draw((int)t.page, job, &p, &smaller, &error) || !encode_picture(p, job.to, job.options, to.get(), &error)) {
                     fail(error);
                     return;
                 }
@@ -502,7 +540,7 @@ bool draw_for_parent(HANDLE pipe)
         return false;
     Job job;
     job.from = Fmt::Pdf;
-    job.to = ask.to == (int)Fmt::Jpg ? Fmt::Jpg : Fmt::Png;
+    job.to = ask.to == (int)Fmt::Jpg ? Fmt::Jpg : ask.to == (int)Fmt::Webp ? Fmt::Webp : Fmt::Png;
     job.options.dpi = ask.dpi;
     job.options.max_side = ask.max_side;
     job.options.quality = ask.quality;
@@ -539,7 +577,7 @@ bool draw_for_parent(HANDLE pipe)
         PdfView::Size size;
         if (page >= (uint32_t)view.pages())
             return false;
-        if (!view.measure((int)page, job.options, &any, &size, &error)) {
+        if (!view.measure((int)page, job, &any, &size, &error)) {
             all.fail(error);
             return true;
         }
@@ -720,13 +758,14 @@ void render_pdf(const Job& job, const std::wstring& pdf, Result* result)
     }
 
     // Fewer threads when the pages are huge, or when other PDF files already use the processor.
-    const int most = std::min({4, (int)(pages.size() / parts.size()), 1 + (int)(60e6 / std::max(biggest, 1.0))});
+    const int times = job.to == Fmt::Webp ? std::max(3, webp_memory(job)) : 1; // text goes without loss
+    const int most = std::min({4, (int)(pages.size() / parts.size()), 1 + (int)(60e6 / std::max(biggest * times, 1.0))});
     uint32_t threads = 1;
     while ((int)threads < most && rendering < cores / 2) {
         threads++;
         now.add((int)parts.size());
     }
-    const PixelMemory memory(job, (uint64_t)(std::min(biggest, kMostPixels) * kPixelBytes) * threads * parts.size());
+    const PixelMemory memory(job, (uint64_t)(std::min(biggest, kMostPixels) * kPixelBytes) * times * threads * parts.size());
     std::vector<HANDLE> events;
     for (const auto& p : parts) {
         if (!p->process.send(job, &threads, sizeof threads))

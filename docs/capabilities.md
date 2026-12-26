@@ -70,6 +70,7 @@ says what is missing.
 | | Result |
 |---|---|
 | PDF to image (`Windows.Data.Pdf`) | works, also with a software target |
+| Pages to WebP | with libwebp. Text without loss: at 150 dpi, 114 KB for each page instead of 223 KB in PNG and 530 KB in JPG |
 | Microsoft Print to PDF without a dialog | not reliable (`0x80070003`), so the app writes PDF itself |
 | Font subsets (`fontsub.dll`) | works |
 | Text and tables of a PDF | Windows has nothing for it, so the app reads the PDF itself, with the ciphers of `bcrypt.dll` |

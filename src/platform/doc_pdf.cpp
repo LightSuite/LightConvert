@@ -288,7 +288,7 @@ private:
     void progress(double inside)
     {
         const double done = ((double)block_ + inside) / (double)std::max<size_t>(doc_.blocks.size(), 1);
-        job_.report(0.5 + done * (job_.to == Fmt::Png || job_.to == Fmt::Jpg ? 0.25 : 0.5));
+        job_.report(0.5 + done * (job_.to == Fmt::Pdf ? 0.5 : 0.25));
     }
     void note(const wchar_t* text)
     {

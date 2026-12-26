@@ -4,6 +4,7 @@
 
 #include "deflate.h"
 #include "document_io.h"
+#include "engines.h"
 #include "files.h"
 #include "image.h"
 #include "jpeg_info.h"
@@ -452,4 +453,123 @@ TEST_GROUP(pdf_to_images)
     r = Result();
     render_pdf(job, job.input, &r);
     CHECK(!r.ok && r.cancelled);
+}
+
+// What the header of a WebP file says.
+struct WebpInfo {
+    bool lossless = false;
+    int w = 0, h = 0;
+};
+static WebpInfo webp_info(const std::wstring& path)
+{
+    WebpInfo i;
+    Buffer b;
+    if (!read_start(path, &b, 64) || b.size < 30 || memcmp(b.data.get(), "RIFF", 4) || memcmp(b.data.get() + 8, "WEBPVP8", 7))
+        return i;
+    const uint8_t* d = b.data.get();
+    i.lossless = d[15] == 'L';
+    const uint32_t bits = i.lossless ? d[21] | d[22] << 8 | d[23] << 16 | (uint32_t)d[24] << 24 : 0;
+    i.w = i.lossless ? (int)(bits & 0x3FFF) + 1 : (d[26] | d[27] << 8) & 0x3FFF;
+    i.h = i.lossless ? (int)(bits >> 14 & 0x3FFF) + 1 : (d[28] | d[29] << 8) & 0x3FFF;
+    return i;
+}
+
+// A page with one content, and a gradient with the name S.
+static std::string page_of(const std::string& box, const std::string& content)
+{
+    std::string pdf = "%PDF-1.4\n", table = "xref\n0 5\n0000000000 65535 f \n";
+    const std::string objects[] = {
+        "<</Type/Catalog/Pages 2 0 R>>",
+        "<</Type/Pages/Kids[3 0 R]/Count 1>>",
+        "<</Type/Page/Parent 2 0 R/MediaBox[" + box + "]/Contents 4 0 R/Resources<</Shading<</S<</ShadingType 2/ColorSpace/DeviceRGB/Coords[0 0 300 300]/Extend[true true]/Function<</FunctionType 2/Domain[0 1]/C0[1 0 0]/C1[0 1 1]/N 1>>>>>>>>>>",
+        "<</Length " + std::to_string(content.size()) + ">>stream\n" + content + "\nendstream"};
+    for (int i = 0; i < 4; i++) {
+        char row[32];
+        snprintf(row, sizeof row, "%010d 00000 n \n", (int)pdf.size());
+        table += row;
+        pdf += std::to_string(i + 1) + " 0 obj" + objects[i] + "endobj\n";
+    }
+    const size_t at = pdf.size();
+    return pdf + table + "trailer<</Size 5/Root 1 0 R>>\nstartxref\n" + std::to_string(at) + "\n%%EOF\n";
+}
+
+TEST_GROUP(pdf_to_webp)
+{
+    Job job;
+    job.output_dir = test_folder();
+    job.input = job.output_dir + L"\\doc.pdf";
+    job.from = Fmt::Pdf;
+    job.to = Fmt::Webp;
+    job.options.dpi = 72;
+    write_file(job.input, make(sample(), job));
+    const auto run = [&] {
+        Result r = convert(job);
+        CHECK_MSG(r.ok && !r.files.empty(), narrow(r.error));
+        r.files.resize(std::max<size_t>(r.files.size(), 1));
+        return r;
+    };
+
+    // Text loses nothing with any quality: the same pixels as in PNG.
+    Result r = run();
+    CHECK(r.files.size() == 2 && r.files[0] == job.output_dir + L"\\doc\\doc - page 1.webp");
+    const WebpInfo text = webp_info(r.files[0]);
+    CHECK_MSG(text.lossless && text.w == 595 && text.h == 842, std::to_string(text.w) + " " + std::to_string(text.h));
+    job.to = Fmt::Png;
+    const Result png = run();
+    for (size_t i = 0; i < std::min(r.files.size(), png.files.size()); i++) {
+        ImageFile a, b;
+        Picture p, q;
+        Bitmap x, y;
+        std::wstring error;
+        CHECK(b.open(png.files[i], Fmt::Png, &error) && b.load(0, 0, false, &q, &error) && read_bitmap(q.pixels.get(), &y));
+        if (!a.open(r.files[i], Fmt::Webp, &error)) // this Windows does not have the extension
+            continue;
+        CHECK(a.load(0, 0, false, &p, &error) && read_bitmap(p.pixels.get(), &x) && x.pixels.size == y.pixels.size && !memcmp(x.pixels.data.get(), y.pixels.data.get(), x.pixels.size));
+    }
+
+    // A page of many colors is a photo: it loses, except with quality 100.
+    job.to = Fmt::Webp;
+    write_file(job.input, page_of("0 0 300 300", "/S sh"));
+    for (const int quality : {90, 100}) {
+        job.options.quality = quality;
+        const WebpInfo i = webp_info(run().files[0]);
+        CHECK(i.lossless == (quality == 100) && i.w == 300 && i.h == 300);
+    }
+
+    // As big as the format can have, and it says so.
+    write_file(job.input, page_of("0 0 14400 36", "0 0 7000 20 re f"));
+    job.options.dpi = 600;
+    for (const int quality : {90, 100}) {
+        job.options.quality = quality;
+        r = run();
+        const WebpInfo i = webp_info(r.files[0]);
+        CHECK_MSG(i.w == 16383 && i.h == 41 && r.notes.size() == 1 && r.notes[0].find(L"81 dpi") != std::wstring::npos, std::to_string(i.w) + " " + std::to_string(i.h) + " " + narrow(r.notes.empty() ? L"" : r.notes[0]));
+    }
+
+    // Without loss it needs more memory, so a page has fewer pixels.
+    write_file(job.input, page_of("0 0 1440 1440", "0 0 700 700 re f"));
+    r = run();
+    const WebpInfo big = webp_info(r.files[0]);
+    CHECK_MSG(big.w == big.h && big.w > 7000 && big.w < 7100 && r.notes.size() == 1, std::to_string(big.w));
+}
+
+// Every document goes through its pages.
+TEST_GROUP(document_to_webp)
+{
+    Job job;
+    job.output_dir = test_folder();
+    job.to = Fmt::Webp;
+    job.options.dpi = 72;
+    const std::pair<Fmt, const wchar_t*> kinds[] = {{Fmt::Md, L"a.md"}, {Fmt::Html, L"b.html"}, {Fmt::Txt, L"c.txt"}};
+    for (const auto& k : kinds) {
+        job.input = job.output_dir + L"\\" + k.second;
+        job.from = k.first;
+        write_file(job.input, k.first == Fmt::Html ? "<h1>Title</h1><p>Some text</p>" : "# Title\n\nSome text\n");
+        const Result r = convert(job);
+        CHECK_MSG(r.ok && r.files.size() == 1, narrow(r.error));
+        if (r.ok && r.files.size() == 1) {
+            const WebpInfo i = webp_info(r.files[0]);
+            CHECK(i.lossless && i.w == 595 && i.h == 842);
+        }
+    }
 }
