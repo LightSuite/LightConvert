@@ -29,6 +29,7 @@ static const wchar_t kHelp[] =
     L"  --start S, --end S   seconds of audio and video\n"
     L"  --bitrate KBPS, --rate HZ, --channels 1|2\n"
     L"  --height N, --fps N, --mute\n"
+    L"  --size MB|whatsapp   the most that an MP4 can weigh\n"
     L"  --letter, --margin MM, --font 10|11|12    text to PDF\n"
     L"  --formats, --version, --help\n\n"
     L"Writes the path of each new file. Never replaces a file.\n"
@@ -132,6 +133,9 @@ int run_cli(const std::vector<std::wstring>& args)
             if (f == Fmt::None)
                 return wrong(L"Unknown format: " + v);
             (a == L"--to" ? base.to : base.from) = f;
+        } else if (a == L"--size" && (v == L"whatsapp" || (numeric && number >= 1 && number <= 1e6))) {
+            o.size_for = v == L"whatsapp" ? SizeFor::WhatsApp : SizeFor::Chosen;
+            o.size_mb = v == L"whatsapp" ? o.size_mb : (int)number;
         } else if (a == L"--out") {
             base.output_dir = v;
         } else if (a == L"--background" && (v == L"white" || v == L"black")) {
@@ -158,6 +162,8 @@ int run_cli(const std::vector<std::wstring>& args)
         return wrong(L"No files to convert");
     if (base.options.end > 0 && base.options.end <= base.options.start)
         return wrong(L"--end must be after --start");
+    if (base.options.size_for != SizeFor::Original && base.to != Fmt::Mp4)
+        return wrong(L"--size is only for MP4");
 
     struct Outcome { Result result; ULONGLONG ms = 0; };
     std::vector<Outcome> outcomes(files.size());

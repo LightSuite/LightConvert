@@ -17,7 +17,7 @@ bool same_options(const Options& a, const Options& b)
 {
     return a.quality == b.quality && a.max_side == b.max_side && a.black_background == b.black_background && a.strip_metadata == b.strip_metadata && a.dpi == b.dpi && a.pages == b.pages &&
            a.password == b.password && a.delimiter == b.delimiter && a.encoding == b.encoding && a.detect_types == b.detect_types && a.date_order == b.date_order && a.audio_kbps == b.audio_kbps &&
-           a.sample_rate == b.sample_rate && a.channels == b.channels && a.start == b.start && a.end == b.end && a.video_height == b.video_height && a.fps == b.fps && a.mute == b.mute &&
+           a.sample_rate == b.sample_rate && a.channels == b.channels && a.start == b.start && a.end == b.end && a.video_height == b.video_height && a.fps == b.fps && a.size_for == b.size_for && a.size_mb == b.size_mb && a.mute == b.mute &&
            a.letter == b.letter && a.margin_mm == b.margin_mm && a.font_pt == b.font_pt;
 }
 

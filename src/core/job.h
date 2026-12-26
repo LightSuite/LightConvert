@@ -15,6 +15,8 @@ enum class DateOrder : uint8_t { Auto, Dmy, Mdy };
 
 // One set of options for every engine. Each one reads only what it understands.
 // Zero means "keep what the original has" unless it says something else.
+enum class SizeFor { Original, WhatsApp, Chosen };
+
 struct Options {
     // Images
     int quality = 90;              // 30 to 100. JPEG, WebP (100 loses nothing), and video as a share of the usual bitrate
@@ -41,6 +43,8 @@ struct Options {
     double end = 0.0;              // 0 is the end of the file
     int video_height = 0;
     int fps = 0;
+    SizeFor size_for = SizeFor::Original; // MP4: the most that it can weigh. What the user does not choose is chosen to fit
+    int size_mb = 100;             // when it is Chosen
     bool mute = false;
 
     // Text to PDF

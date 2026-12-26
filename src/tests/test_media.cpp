@@ -485,6 +485,104 @@ TEST_GROUP(media_limit)
     CHECK(RemoveDirectoryW(job.output_dir.c_str())); // nothing is left
 }
 
+TEST_GROUP(media_size_plan)
+{
+    Options o;
+    CHECK(size_limit(o) == 0);
+    o.size_mb = 25;
+    o.size_for = SizeFor::WhatsApp;
+    CHECK(size_limit(o) == 64e6);
+    o.size_for = SizeFor::Chosen;
+    CHECK(size_limit(o) == 25e6);
+
+    // With room for everything, nothing changes, and there are no more bits than the usual ones.
+    SizeAsk a;
+    a.bytes = 1e9;
+    a.seconds = 60;
+    a.width = 1920, a.height = 1080, a.fps = 30, a.channels = 6;
+    SizePlan p;
+    CHECK(plan_size(a, o, &p) && p.height == 1080 && p.fps == 30 && p.video == video_bitrate(1920, 1080, 30, 90, false) && p.kbps == 192 && p.channels == 2);
+    a.bitrate = 1e6; // it is a class: it needs less
+    CHECK(plan_size(a, o, &p) && p.video == 1e6);
+
+    // It always fits, and with more room the picture is never smaller.
+    for (const double bitrate : {0.0, 1e6})
+        for (const double seconds : {5.0, 300.0, 2500.0, 9000.0})
+            for (const double fps : {0.0, 25.0, 60.0}) {
+                int height = 0;
+                a.seconds = seconds, a.bitrate = bitrate, a.fps = fps;
+                for (a.bytes = 1e6; a.bytes < 6e9; a.bytes *= 1.5) {
+                    const bool good = plan_size(a, o, &p);
+                    CHECK(!good || ((p.video + p.kbps * 1000) * seconds / 8 < a.bytes * 0.99 && p.video >= 24e3 && p.height >= height && p.height <= 1080));
+                    CHECK(good || (!height && p.least > a.bytes));
+                    height = good ? p.height : 0;
+                    if (!good) { // what it says that it needs is right
+                        SizeAsk more = a;
+                        more.bytes = p.least + 1e6;
+                        CHECK(plan_size(more, o, &p));
+                    }
+                }
+                CHECK(height == 1080);
+            }
+
+    // The speed goes down before the size, and a tall video goes by its width.
+    a.seconds = 60, a.bitrate = 0, a.fps = 60, a.bytes = 25e6;
+    CHECK(plan_size(a, o, &p) && p.height == 1080 && p.fps == 30);
+    a.width = 1080, a.height = 1920, a.fps = 30, a.bytes = 12e6;
+    CHECK_MSG(plan_size(a, o, &p) && p.height == 1280, std::to_string(p.height));
+    a.below = 1280;
+    CHECK(plan_size(a, o, &p) && p.height == 960);
+    a.below = 1;
+    CHECK(!plan_size(a, o, &p) && p.least == 0);
+    a.below = 0;
+    o.video_height = 1600, o.fps = 20, o.audio_kbps = 128, o.channels = 1;
+    CHECK(plan_size(a, o, &p) && p.height == 1600 && p.fps == 20 && p.kbps == 128 && p.channels == 1);
+    a.channels = 0;
+    CHECK(plan_size(a, o, &p) && !p.kbps && !p.channels);
+}
+
+TEST_GROUP(media_size)
+{
+    if (!system_function(L"mfplat.dll", "MFStartup"))
+        return;
+    // Squares that change in each picture are hard for an encoder: alone it goes well over what it is asked.
+    const std::wstring dir = test_folder();
+    std::string gif;
+    const int w = 640, h = 480;
+    GifWriter g([&](const uint8_t* p, size_t n) { gif.append((const char*)p, n); return true; }, w, h);
+    std::vector<uint8_t> px((size_t)w * h * 4);
+    uint32_t seed = 7;
+    for (int i = 0; i < 220; i++) {
+        uint8_t row[w / 16] = {};
+        for (int p = 0; p < w * h; p++) {
+            if (p % (w * 16) < w && p % 16 == 0)
+                row[p % w / 16] = (uint8_t)((seed = seed * 1664525 + 1013904223) >> 24 & 0xC0);
+            memset(&px[(size_t)p * 4], row[p % w / 16], 3);
+        }
+        CHECK(g.add(px.data(), w * 4, i * 10));
+    }
+    CHECK(g.finish(2200) && save(dir + L"\\squares.gif", gif));
+    Options o;
+    Result r = run(dir + L"\\squares.gif", Fmt::Gif, Fmt::Mp4, o);
+    CHECK_MSG(r.ok && file_size(r.files[0]) > 1000000, r.ok ? std::to_string(file_size(r.files[0])) : narrow(r.error));
+    o.size_for = SizeFor::Chosen;
+    o.size_mb = 1;
+    r = run(dir + L"\\squares.gif", Fmt::Gif, Fmt::Mp4, o);
+    CHECK_MSG(r.ok && r.files.size() == 1, narrow(r.error));
+    if (!r.ok)
+        return;
+    const int64_t size = file_size(r.files[0]);
+    CHECK_MSG(size <= 1000000 && size > 500000, std::to_string(size));
+    // What already fits is copied. A part of it is made again, and also fits.
+    o.size_for = SizeFor::WhatsApp;
+    const Result same = run(r.files[0], Fmt::Mp4, Fmt::Mp4, o);
+    CHECK_MSG(same.ok && same.notes.empty() && std::llabs(file_size(same.files[0]) - size) < 5000, narrow(same.error));
+    o.start = 3;
+    o.end = 6;
+    const Result part = run(r.files[0], Fmt::Mp4, Fmt::Mp4, o);
+    CHECK_MSG(part.ok && part.notes.empty() && file_size(part.files[0]) < size, narrow(part.error));
+}
+
 TEST_GROUP(media_convert)
 {
     const std::wstring dir = test_folder(), wav = dir + L"\\tone.wav";

@@ -150,6 +150,9 @@ CopyStatus copy_media(const Job& job, Result* r)
     const bool sound_same = !o.audio_kbps && !o.sample_rate && !o.channels;
     if (only_sound ? !sound_same : job.to != Fmt::Mp4 || o.video_height || o.fps || o.quality < 90)
         return CopyStatus::No;
+    const double most = only_sound ? 0 : size_limit(o);
+    if (most > 0 && !o.mute && file_size(job.input) > most * 1.02)
+        return CopyStatus::No;
 
     const Mp4Edits original = edits_of(job);
     Mp4Edits edits;
@@ -278,6 +281,8 @@ CopyStatus copy_media(const Job& job, Result* r)
     if (FAILED(hr))
         return CopyStatus::No;
     if (container == MFTranscodeContainerType_MPEG4 && !patch_edits(out.temp_path(), edits))
+        return CopyStatus::No;
+    if (most > 0 && file_size(out.temp_path()) > most)
         return CopyStatus::No;
     if (only_sound) {
         const Tags tags = read_tags(job, r);

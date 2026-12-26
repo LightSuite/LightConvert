@@ -721,13 +721,28 @@ int App::options_view(Ui& ui, const RECT& r, uint32_t id, Fmt from, Fmt to, Opti
         numbers("font", L"Letter size", {10, 11, 12}, L"", L" points", &Options::font_pt);
         numbers("margin", L"Margin", {10, 15, 20, 25, 30}, L"", L" mm", &Options::margin_mm);
     }
-    if (engine == Engine::Media) {
+    if (engine == Engine::Media || (mixed && b.family == Family::Video)) {
         const bool video = b.family == Family::Video, gif = to == Fmt::Gif, still = image_out && !gif, sound = b.family == Family::Audio;
-        if (video || gif || still)
+        const bool fit = to == Fmt::Mp4 && o.size_for != SizeFor::Original;
+        if (to == Fmt::Mp4) {
+            choice("size", L"File size", {L"Original", L"For WhatsApp, 64 MB", L"Choose the MB"}, (int)o.size_for, [](Options& o, int i) {
+                o.size_for = (SizeFor)i;
+                if (i) { // these are chosen to fit
+                    o.video_height = o.fps = 0;
+                    o.quality = Options().quality;
+                }
+            });
+            if (o.size_for == SizeFor::Chosen)
+                field("mb", L"Most, in MB", std::to_wstring(o.size_mb), L"100", [](Options& o, const std::wstring& v) {
+                    const double n = wcstod(v.c_str(), nullptr);
+                    o.size_mb = n >= 1 && n <= 1e6 ? (int)n : Options().size_mb;
+                });
+        }
+        if ((video && !fit) || gif || still)
             numbers("height", L"Height", {0, 2160, 1440, 1080, 720, 480, 360, 240}, L"Original", L" pixels", &Options::video_height);
-        if (video || gif)
+        if ((video && !fit) || gif)
             numbers("fps", L"Frames per second", {0, 60, 30, 25, 24, 15, 12, 10}, gif ? L"Automatic" : L"Original", L"", &Options::fps);
-        if (video)
+        if (video && !fit)
             quality();
         if (sound && to != Fmt::Wav && to != Fmt::Flac)
             numbers("bitrate", L"Bitrate", {0, 320, 256, 192, 160, 128, 96, 64}, L"Automatic", L" kbps", &Options::audio_kbps);
@@ -736,9 +751,9 @@ int App::options_view(Ui& ui, const RECT& r, uint32_t id, Fmt from, Fmt to, Opti
             choice("channels", L"Channels", {L"Original", L"Mono", L"Stereo"}, o.channels, [](Options& o, int i) { o.channels = i; });
         }
         if (from != Fmt::Gif) {
-            seconds("start", still ? L"Moment, in seconds" : L"Start, in seconds", still ? L"Automatic" : L"From the start", &Options::start);
+            seconds("cut_from", still ? L"Moment, in seconds" : L"Start, in seconds", still ? L"Automatic" : L"From the start", &Options::start);
             if (!still)
-                seconds("end", L"End, in seconds", L"Until the end", &Options::end);
+                seconds("cut_to", L"End, in seconds", L"Until the end", &Options::end);
         }
         if (video && from != Fmt::Gif)
             toggle("mute", L"Remove the sound", &Options::mute);

@@ -61,6 +61,12 @@ software target: Direct3D is not needed.
 | MOV, MKV, AVI, 3GP | yes | no |
 | HEVC | with the graphics card, or with HEVC Video Extensions | no |
 
+The H.264 encoder does not keep the size that it is asked: with variable bitrate it ended up to 50%
+over, and only with constant bitrate it takes changes on the way. So, for a limit of size, the app
+looks each second at what was used and gives the rest to what is left. The result takes between 93%
+and 99% of the limit in one pass, with the same processor and memory as without a limit. When the
+encoder cannot use so few bits, it stops and tries with a smaller picture.
+
 The app reads the AIFF and Ogg containers itself. Windows N has no Media Foundation until the
 Media Feature Pack is installed: the DLLs load only when a conversion needs them, and the app
 says what is missing.

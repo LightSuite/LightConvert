@@ -397,19 +397,12 @@ bool FrameShaper::to_bgra(const FramePixels& p, uint8_t* out, int stride)
 
 // ---- Writing ----
 
-double video_bitrate(int width, int height, double fps, int quality, bool wmv)
-{
-    // 8 Mbps for 1080p at 30 with the usual quality. Bigger pictures need less for each pixel.
-    const double size = std::pow(width * (double)height / (1920 * 1080), 0.8), speed = std::pow(std::max(1.0, fps) / 30, 0.6);
-    return std::max(100e3, 8e6 * size * speed * std::pow(2, (quality - 90) / 18.0) * (wmv ? 1.4 : 1));
-}
-
 Com<IMFSample> new_frame(int width, int height, Com<IMFMediaBuffer>* buffer, BYTE** data)
 {
     return new_sample((DWORD)(width * height * 3 / 2), buffer, data);
 }
 
-HRESULT VideoWriter::open(const std::wstring& path, int width, int height, double fps, double bitrate, const AudioPlan& plan, bool hardware)
+HRESULT VideoWriter::open(const std::wstring& path, int width, int height, double fps, double bitrate, const AudioPlan& plan, bool hardware, double seconds)
 {
     const bool wmv = job_.to == Fmt::Wmv;
     HRESULT hr = writer_.open(path, wmv ? MFTranscodeContainerType_ASF : MFTranscodeContainerType_MPEG4, false, hardware);
@@ -435,7 +428,8 @@ HRESULT VideoWriter::open(const std::wstring& path, int width, int height, doubl
         mf()->create_attributes(params.put(), 4);
         // With B frames the sink moves the video one frame later and the sound stays. They save 8%.
         params->SetUINT32(CODECAPI_AVEncMPVDefaultBPictureCount, 0);
-        params->SetUINT32(CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_UnconstrainedVBR);
+        // The bitrate can only change on the way with CBR. Alone, the other one ends up to 50% over what it is asked.
+        params->SetUINT32(CODECAPI_AVEncCommonRateControlMode, seconds > 0 ? eAVEncCommonRateControlMode_CBR : eAVEncCommonRateControlMode_UnconstrainedVBR);
         params->SetUINT32(CODECAPI_AVEncCommonMeanBitRate, (UINT32)bitrate);
         params->SetUINT32(CODECAPI_AVEncMPVGOPSize, (UINT32)std::max(1.0, std::round(fps * 4)));
     }
@@ -443,7 +437,39 @@ HRESULT VideoWriter::open(const std::wstring& path, int width, int height, doubl
         return hr;
     if (audio_ && FAILED(hr = writer_.add_audio(plan)))
         return hr;
-    return writer_.get()->BeginWriting();
+    if (FAILED(hr = writer_.get()->BeginWriting()) || !(seconds > 0))
+        return hr;
+    writer_.get()->GetServiceForStream(stream_, GUID{}, IID_ICodecAPI, (void**)encoder_.put());
+    bytes_ = bitrate / 8 * seconds;
+    seconds_ = seconds;
+    bitrate_ = bitrate;
+    return S_OK;
+}
+
+// Each second, what is left of the size goes to what is left of the video.
+HRESULT VideoWriter::steer(int64_t time)
+{
+    if (!(seconds_ > 0) || time < steered_ + kSecond)
+        return S_OK;
+    steered_ = time;
+    MF_SINK_WRITER_STATISTICS now = {};
+    now.cb = sizeof(now);
+    if (FAILED(writer_.get()->GetStatistics(stream_, &now)))
+        return S_OK;
+    const double used = (double)now.qwByteCountProcessed, at = (double)now.llLastTimestampProcessed / kSecond;
+    if (used > bytes_ * 1.01) {
+        over_ = used * std::max(1.0, seconds_ / std::max(1.0, at));
+        return E_ABORT;
+    }
+    VARIANT v;
+    VariantInit(&v);
+    v.vt = VT_UI4;
+    // What is still inside of the encoder is going to use as much as the rest did.
+    const double now_at = (double)time / kSecond, inside = at > 0 ? used / at * (now_at - at) : 0;
+    v.ulVal = (ULONG)std::max(bitrate_ / 5, std::min(bitrate_ * 3, (bytes_ - used - inside) * 8 / std::max(1.0, seconds_ - now_at)));
+    if (encoder_)
+        encoder_->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
+    return S_OK;
 }
 
 HRESULT VideoWriter::sound_until(int64_t time)
@@ -491,7 +517,9 @@ HRESULT VideoWriter::flush(int64_t until, bool keep)
 
 HRESULT VideoWriter::add(Com<IMFSample> sample, int64_t time, int64_t duration)
 {
-    const HRESULT hr = flush(time);
+    HRESULT hr = flush(time);
+    if (SUCCEEDED(hr))
+        hr = steer(time);
     held_ = std::move(sample);
     held_time_ = time;
     held_duration_ = duration;
@@ -525,6 +553,76 @@ void VideoWriter::sound_notes(Result* r) const
         r->note(L"Part of the sound was lost. " + audio_->error());
 }
 
+// ---- A size to fit in ----
+
+bool SizeTry::fits(const OutputFile& out)
+{
+    size = most > 0 ? (double)file_size(out.temp_path()) : 0;
+    over = size > most;
+    return !over;
+}
+
+bool SizeTry::missed(const VideoWriter& w, double bytes)
+{
+    over = w.over() > 0;
+    size = over ? w.over() / std::max(1.0, bytes) * most : 0;
+    return over;
+}
+
+static std::wstring megabytes(double bytes) { return std::to_wstring((int64_t)(bytes / 1e6)) + L" MB"; }
+
+static Result too_much(double most)
+{
+    return fail(L"This video does not fit in " + megabytes(most) + L". Choose a bigger size, or only a part of it");
+}
+
+bool SizeTry::plan(SizeAsk ask, Options* o, SizePlan* p, Result* r)
+{
+    if (ask.seconds <= 0) {
+        r->error = L"Windows does not know how long this video is, so it cannot be made to fit in a size. Choose the original size";
+        return false;
+    }
+    ask.bytes = most;
+    ask.below = below;
+    if (!plan_size(ask, *o, p)) {
+        r->error = !(p->least > 0) || share < 1 ? too_much(most).error : L"This video is too long for " + megabytes(most) + L". Choose " + megabytes(p->least + 1e6) + L" or more, or only a part of it";
+        return false;
+    }
+    std::wstring now;
+    if (p->height != ask.height && !o->video_height)
+        now = std::to_wstring(p->height) + L" pixels of height";
+    if (ask.fps > 0 && p->fps < ask.fps - 0.01 && !o->fps)
+        now += (now.empty() ? L"" : L", ") + std::to_wstring((int)std::lround(p->fps)) + L" pictures for each second";
+    if (p->channels == 1 && ask.channels > 1 && !o->channels)
+        now += (now.empty() ? L"" : L", ") + std::wstring(L"one channel of sound");
+    if (!now.empty())
+        r->note(L"To fit in " + megabytes(most) + L" it has now " + now);
+    height = o->video_height ? 0 : p->height;
+    p->video *= share;
+    video = p->video / 8 * ask.seconds;
+    o->audio_kbps = p->kbps;
+    o->channels = p->channels;
+    return true;
+}
+
+Result fit_size(const Job& job, Result (*make)(const Job&, SizeTry&))
+{
+    SizeTry t;
+    t.most = job.to == Fmt::Mp4 ? size_limit(job.options) : 0;
+    for (int tries = 0; tries < 5; tries++) {
+        Result r = make(job, t);
+        if (!t.over || r.cancelled)
+            return r;
+        // The encoder cannot use less than some bits for each picture size. By a little, it can use less.
+        if (t.height && (t.size > t.most * 1.2 || t.share < 1))
+            t.below = t.height, t.share = 1;
+        else
+            t.share *= std::max(0.3, 1 - (t.size - t.most * 0.985) / t.video);
+        t.over = false;
+    }
+    return too_much(t.most);
+}
+
 // ---- Engines ----
 
 // Length of the output in seconds; 0 when it is not known.
@@ -545,10 +643,10 @@ static bool worth_hardware(int width, int height, double frames)
     return n <= 8 && (double)width * height * frames > n * n * 3e7;
 }
 
-static Result encode_video(const Job& job, bool allow_hardware)
+static Result encode_video(const Job& job, SizeTry& fit, bool allow_hardware)
 {
     Result r;
-    const Options& o = job.options;
+    Options o = job.options;
     const bool wmv = job.to == Fmt::Wmv;
     VideoSource video;
     bool missing = false;
@@ -559,19 +657,37 @@ static Result encode_video(const Job& job, bool allow_hardware)
     const int64_t end = o.end > 0 ? std::llround((o.end - o.start) * kSecond) : INT64_MAX;
 
     std::unique_ptr<AudioTrack> audio;
+    std::unique_ptr<AudioSource> source;
     AudioPlan plan;
     if (!o.mute) {
         std::wstring why;
-        std::unique_ptr<AudioSource> source = open_audio(job, &why, &missing);
+        source = open_audio(job, &why, &missing);
         if (!source && !missing)
             r.note(L"The video has no sound now. " + why);
-        if (source) {
-            if (!plan_audio(job.to, *source, o, &plan, &r))
-                return r;
-            if (plan.channels < source->channels && !o.channels)
-                r.note(L"The sound was mixed to two channels");
-            audio.reset(new AudioTrack(job, std::move(source), plan.rate, plan.channels));
-        }
+    }
+    // More than what the original has would only make the file bigger.
+    const bool better = video.codec == MFVideoFormat_HEVC || video.codec == MFVideoFormat_AV1 || video.codec == MFVideoFormat_VP90;
+    const double as_now = video.bitrate * (better ? 2 : 1.25);
+    SizePlan small_one;
+    if (fit.most > 0) {
+        SizeAsk ask;
+        ask.seconds = seconds;
+        ask.width = video.show_width;
+        ask.height = video.show_height;
+        ask.fps = video.fps;
+        ask.bitrate = as_now;
+        ask.channels = source ? source->channels : 0;
+        if (!fit.plan(ask, &o, &small_one, &r))
+            return r;
+        o.video_height = small_one.height == video.show_height ? 0 : small_one.height;
+        o.fps = (int)std::lround(small_one.fps);
+    }
+    if (source) {
+        if (!plan_audio(job.to, *source, o, &plan, &r))
+            return r;
+        if (plan.channels == 2 && source->channels > 2 && !job.options.channels)
+            r.note(L"The sound was mixed to two channels");
+        audio.reset(new AudioTrack(job, std::move(source), plan.rate, plan.channels));
     }
 
     FrameShaper shape;
@@ -592,13 +708,14 @@ static Result encode_video(const Job& job, bool allow_hardware)
         r.note(L"The video has now " + std::to_wstring((int)std::lround(fps)) + L" pictures for each second: the encoder of Windows does not go faster with this size");
     }
     FramePicker picker(video.fps <= 0 || fps < video.fps - 0.01 ? fps : 0);
-    // More than what the original has would only make the file bigger.
     double bitrate = video_bitrate(shape.width, shape.height, fps > 0 ? fps : 30, o.quality, wmv);
     if (video.bitrate > 0) {
-        const bool better = video.codec == MFVideoFormat_HEVC || video.codec == MFVideoFormat_AV1 || video.codec == MFVideoFormat_VP90;
         const double size = std::pow(std::min(1.0, shape.width * (double)shape.height / ((double)video.width * video.height)), 0.8);
-        bitrate = std::min(bitrate, std::max(150e3, video.bitrate * size * (better ? 2 : 1.25) * std::pow(2, (std::min(90, o.quality) - 90) / 18.0)));
+        bitrate = std::min(bitrate, std::max(150e3, as_now * size * std::pow(2, (std::min(90, o.quality) - 90) / 18.0)));
     }
+
+    if (fit.most > 0) // the sound can have other bits than the ones of the plan
+        bitrate = std::max(24e3, small_one.video + (audio ? small_one.kbps - plan.kbps : 0) * 1000.0);
 
     OutputFile out;
     if (!out.open(job, &r.error, false))
@@ -606,7 +723,7 @@ static Result encode_video(const Job& job, bool allow_hardware)
     reserve_video(job, video.pixels(), (uint64_t)shape.width * shape.height);
     VideoWriter writer(job, std::move(audio));
     const bool hardware = allow_hardware && !wmv && worth_hardware(shape.width, shape.height, seconds * (fps > 0 ? fps : 30));
-    HRESULT hr = writer.open(out.temp_path(), shape.width, shape.height, fps, bitrate, plan, hardware);
+    HRESULT hr = writer.open(out.temp_path(), shape.width, shape.height, fps, bitrate, plan, hardware, fit.most > 0 ? seconds : 0);
     VideoFrame f;
     int64_t last = 0;
     while (SUCCEEDED(hr) && video.next(&f) && f.time < end) {
@@ -635,12 +752,16 @@ static Result encode_video(const Job& job, bool allow_hardware)
         hr = writer.finish(last);
     if (job.cancelled())
         return stopped();
+    if (fit.missed(writer, bitrate / 8 * seconds))
+        return r;
     if (FAILED(hr) && hardware && !(job.output && job.output->refused)) // its driver may fail where the encoder of Windows does not
-        return encode_video(job, false);
+        return encode_video(job, fit, false);
     if (FAILED(hr)) {
         r.error = writer_error(hr);
         return r;
     }
+    if (!fit.fits(out))
+        return r;
     if (!video.note.empty())
         r.note(video.note);
     writer.sound_notes(&r);
@@ -650,5 +771,5 @@ static Result encode_video(const Job& job, bool allow_hardware)
 
 Result convert_video(const Job& job)
 {
-    return encode_video(job, true);
+    return fit_size(job, [](const Job& j, SizeTry& t) { return encode_video(j, t, true); });
 }

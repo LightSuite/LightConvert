@@ -5,6 +5,7 @@
 #include "color_map.h"
 #include "media_mf.h"
 #include "pixels.h"
+#include "video_plan.h"
 
 static const int64_t kSecond = 10000000; // units of Media Foundation
 
@@ -118,13 +119,16 @@ class VideoWriter {
 public:
     // audio can be empty.
     VideoWriter(const Job& job, std::unique_ptr<AudioTrack> audio) : job_(job), audio_(std::move(audio)), writer_(job) {}
-    HRESULT open(const std::wstring& path, int width, int height, double fps, double bitrate, const AudioPlan& plan, bool hardware);
+    // With seconds, the video keeps that bitrate as a whole: what an easy part does not use is for the others.
+    HRESULT open(const std::wstring& path, int width, int height, double fps, double bitrate, const AudioPlan& plan, bool hardware, double seconds = 0);
     // The pictures must come in order. Each one lasts until the next.
     HRESULT add(Com<IMFSample> sample, int64_t time, int64_t duration);
     HRESULT finish(int64_t end); // of the last picture; 0 uses its duration
     void sound_notes(Result* r) const;
+    double over() const { return over_; } // bytes that the video was going to have, when it is too much
 
 private:
+    HRESULT steer(int64_t time);
     HRESULT flush(int64_t until, bool keep = false); // keep leaves the same picture for what follows
     HRESULT sound_until(int64_t time);
     const Job& job_;
@@ -134,10 +138,27 @@ private:
     Com<IMFSample> held_;
     int64_t held_time_ = 0, held_duration_ = 0, usual_ = 0;
     bool sound_done_ = false;
+    Com<ICodecAPI> encoder_;
+    double bytes_ = 0, seconds_ = 0, bitrate_ = 0, over_ = 0;
+    int64_t steered_ = 0;
     std::vector<float> block_;
 };
 
 // The custom is BT.601 for small pictures and BT.709 for the others.
 inline bool usual_bt709(int height) { return height >= 720; }
-double video_bitrate(int width, int height, double fps, int quality, bool wmv);
+
+// A result that has to fit in a size. When it does not, it is made again with less.
+struct SizeTry {
+    double most = 0;               // bytes; 0 has no limit
+    double share = 1;              // of the bits that should fit
+    double video = 0;              // bytes for the pictures in the last try
+    int height = 0, below = 0;     // of the last try, and the one that was too much
+    bool over = false;             // it did not fit
+    double size = 0;               // what it was going to weigh then
+    bool fits(const OutputFile& out);
+    bool missed(const VideoWriter& w, double bytes); // it was going to have more than the bytes of its plan
+    // The size, speed and bits of the video. It puts in o what the sound needs.
+    bool plan(SizeAsk ask, Options* o, SizePlan* p, Result* r);
+};
+Result fit_size(const Job& job, Result (*make)(const Job&, SizeTry&));
 Com<IMFSample> new_frame(int width, int height, Com<IMFMediaBuffer>* buffer, BYTE** data);

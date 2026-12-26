@@ -149,10 +149,10 @@ static UINT gif_number(IWICMetadataQueryReader* q, const wchar_t* name)
     return n;
 }
 
-Result gif_to_video(const Job& job)
+static Result encode_gif(const Job& job, SizeTry& fit)
 {
     Result r;
-    const Options& o = job.options;
+    Options o = job.options;
     const bool wmv = job.to == Fmt::Wmv;
     Com<IWICBitmapDecoder> decoder;
     HRESULT hr = wic()->CreateDecoderFromFilename(long_path(job.input).c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, decoder.put());
@@ -170,19 +170,6 @@ Result gif_to_video(const Job& job)
     }
     if (!w || !h || (uint64_t)w * h > kMostVideoPixels)
         return fail(L"The picture is too big for a video");
-
-    // Encoders need some size, and even numbers: tiny ones grow by whole pixels, and odd ones
-    // repeat their last line.
-    int times = 1;
-    while (std::min(w, h) * times < 64)
-        times++;
-    double scale = times;
-    if (o.video_height)
-        scale = (double)o.video_height / h;
-    scale = std::min(scale, std::min(4096.0 / std::max(w, h), 2304.0 / std::min(w, h)));
-    const bool whole = scale == std::floor(scale);
-    const int ow = ((int)std::lround(w * scale) + 1) & ~1, oh = ((int)std::lround(h * scale) + 1) & ~1;
-    const bool bt709 = usual_bt709(oh);
 
     // The times first: they decide the length and the speed.
     std::vector<UINT> delays(count);
@@ -202,17 +189,44 @@ Result gif_to_video(const Job& job)
         if (job.cancelled())
             return stopped();
     }
-    OutputFile out;
-    if (!out.open(job, &r.error, false))
-        return r;
     const double fps = std::min(60.0, std::max(1.0, 100.0 / shortest));
     const int64_t start = std::llround(o.start * 100), end = o.end > 0 ? std::llround(o.end * 100) : INT64_MAX;
     const double seconds = (std::min(total, (double)end) - (double)start) / 100;
     if (seconds <= 0)
         return fail(L"The file is shorter than the start that was chosen");
+
+    // Encoders need some size, and even numbers: tiny ones grow by whole pixels, and odd ones
+    // repeat their last line.
+    int times = 1;
+    while (std::min(w, h) * times < 64)
+        times++;
+    double scale = times, bitrate = 0;
+    if (fit.most > 0) {
+        SizeAsk ask;
+        ask.seconds = seconds;
+        ask.width = (int)w * times;
+        ask.height = (int)h * times;
+        ask.fps = fps;
+        SizePlan p;
+        if (!fit.plan(ask, &o, &p, &r))
+            return r;
+        bitrate = p.video;
+        o.video_height = p.height == ask.height ? 0 : p.height;
+        o.fps = (int)std::lround(p.fps);
+    }
+    if (o.video_height)
+        scale = (double)o.video_height / h;
+    scale = std::min(scale, std::min(4096.0 / std::max(w, h), 2304.0 / std::min(w, h)));
+    const bool whole = scale == std::floor(scale);
+    const int ow = ((int)std::lround(w * scale) + 1) & ~1, oh = ((int)std::lround(h * scale) + 1) & ~1;
+    const bool bt709 = usual_bt709(oh);
+
+    OutputFile out;
+    if (!out.open(job, &r.error, false))
+        return r;
     reserve_video(job, (uint64_t)w * h, (uint64_t)ow * oh); // four pictures of the GIF are like a decoder
     VideoWriter writer(job, nullptr);
-    hr = writer.open(out.temp_path(), ow, oh, fps, video_bitrate(ow, oh, fps, o.quality, wmv), AudioPlan(), false);
+    hr = writer.open(out.temp_path(), ow, oh, fps, bitrate > 0 ? bitrate : video_bitrate(ow, oh, fps, o.quality, wmv), AudioPlan(), false, bitrate > 0 ? seconds : 0);
 
     const size_t bytes = (size_t)w * h * 4;
     std::vector<uint8_t> canvas(bytes), saved, piece, flat((size_t)ow * oh * 4), solid(bytes);
@@ -295,12 +309,21 @@ Result gif_to_video(const Job& job)
         hr = writer.finish(last);
     if (job.cancelled())
         return stopped();
+    if (fit.missed(writer, bitrate / 8 * seconds))
+        return r;
     if (FAILED(hr)) {
         r.error = writer_error(hr);
         return r;
     }
+    if (!fit.fits(out))
+        return r;
     if (see_through)
         r.note(std::wstring(L"Videos have no transparency: it is ") + (o.black_background ? L"black" : L"white") + L" now");
     out.commit(&r);
     return r;
+}
+
+Result gif_to_video(const Job& job)
+{
+    return fit_size(job, encode_gif);
 }
