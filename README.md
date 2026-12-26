@@ -35,6 +35,9 @@ LightConvert turns a file into another format with what Windows already has, plu
   <img src="docs/screenshots/pdf.png" alt="A PDF report with a preview of what comes out as Word, Excel, text, Markdown and CSV" width="900">
 </p>
 <p align="center">
+  <img src="docs/screenshots/video.png" alt="A video of 165 MB made to fit in the 64 MB of WhatsApp: the result has 60 MB" width="900">
+</p>
+<p align="center">
   <img src="docs/screenshots/options.png" alt="The options of JPG next to a big preview, in the dark theme" width="900">
 </p>
 
@@ -43,6 +46,7 @@ LightConvert turns a file into another format with what Windows already has, plu
 - **See it before you save it**: each format shows how the result looks and how much it takes.
 - **PDF in both directions**: to Word, Excel, text, Markdown, HTML and images, and from documents, tables and photos.
 - **Videos that fit where you send them**: choose WhatsApp, or how many MB an MP4 can take, and it finds the picture size and the quality.
+- **Photos and videos of iPhone**: HEIC and HEVC open with the graphics card, without buying an extension.
 - **Many files at once**: add them all, choose one format, and they are converted at the same time, as many as your PC can take.
 - **Tables you can trust**: codes, phone numbers and dates that are not clear stay as they are. Nothing becomes a formula.
 - **Honest**: when a conversion loses something, it says what.
@@ -113,7 +117,7 @@ Formats are different, and a conversion cannot keep what the new one does not ha
 - **Documents** keep the text, headings, lists, tables, links and images, not the exact design. Complex web pages and Word files will look different. A PDF made here is a new document, not a copy of what Word prints.
 - **Books** (EPUB) keep the order of their pages, their pictures, and the bold and italics of simple styles. The ones that a shop protects against copies (DRM) are not opened.
 - **Spreadsheets** keep the values, not the formulas, charts or styles. CSV has no types: what is not clearly a number or a date stays as text, so codes such as `00123` do not change. Amounts with points, such as `6.200.000`, become numbers when some column of their table leaves no doubt about the point. Then `1.234` is also one thousand and something in the rest of the table, and a note says so: check it if the table has decimals with a point too.
-- **Audio and video** are encoded again, which loses some quality, except to WAV and FLAC. Those do not bring back what an MP3 already lost. An MP4 with a limit of size loses more: the picture gets smaller when there is little room, and a note says it. If nothing that can be watched fits, it says how many MB it needs. For WhatsApp the limit is 64 MB, the one of its help page for videos.
+- **Audio and video** are encoded again, which loses some quality, except to WAV and FLAC. Those do not bring back what an MP3 already lost. An MP4 with a limit of size loses more: the picture gets smaller when there is little room, and a note says it. If nothing that can be watched fits, it says how many MB it needs. In a long one with small text, such as a class, some of it can be hard to read. For WhatsApp the limit is 64 MB, the one of its help page for videos.
 - **Archives** keep names, folders, dates and contents. Links and special files are skipped. ZIP keeps dates to two seconds and no Unix permissions. Names that are dangerous or not valid in Windows are changed. Archives with a password are not opened.
 
 Check important results before you delete the original.
